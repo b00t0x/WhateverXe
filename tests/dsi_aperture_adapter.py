@@ -14,16 +14,22 @@ code=r'''
 using namespace Display13FBMemory;
 using IOByteCount=uint64_t;
 unsigned depth=0;struct IOLock{};void IOLockLock(IOLock*){assert(!depth++);}void IOLockUnlock(IOLock*){assert(depth--==1);}
-struct OSObject {alignas(8) uint8_t data[0x4B90]{};unsigned refs=1;
+struct OSObject {alignas(8) uint8_t data[0x4B90]{};unsigned refs=1;uint64_t length=0x10000000,address=0x80000000;
  OSObject *getMetaClass(){return this;}unsigned getClassSize(){return sizeof(data);}
- uint64_t getLength(){return 0x10000000;}uint64_t getPhysicalSegment(uint64_t off,uint64_t *span,unsigned){*span=getLength();return 0x80000000+off;}
+ uint64_t getLength(){return length;}uint64_t getPhysicalSegment(uint64_t off,uint64_t *span,unsigned){*span=getLength()-off;return address+off;}
  void retain(){++refs;}void release(){assert(refs>1);--refs;}
 };
 using IOService=OSObject;using IOMemoryDescriptor=OSObject;
 #define OSDynamicCast(T,p) static_cast<T*>(p)
 #define OSSafeReleaseNULL(p) do{if(p)(p)->release();p=nullptr;}while(0)
 constexpr unsigned kIODirectionInOut=1,kIOMemoryThreadSafe=2,kIOMemoryMapperNone=0;
-struct IOSubMemoryDescriptor {static IOMemoryDescriptor *withSubRange(IOMemoryDescriptor*,unsigned,unsigned,unsigned){assert(false);return nullptr;}};
+IOMemoryDescriptor child;unsigned returnedBytes=0;
+struct IOSubMemoryDescriptor {
+ static IOMemoryDescriptor *withSubRange(IOMemoryDescriptor *parent,unsigned base,unsigned bytes,unsigned options){
+  assert(!depth && parent->refs==2 && options==(kIODirectionInOut|kIOMemoryThreadSafe));
+  returnedBytes=bytes;child.length=bytes;child.address=parent->address+base;child.retain();return &child;
+ }
+};
 struct {IOLock *lock;void *controller;bool memoryFaulted=false;
  struct {IOService *memoryFramebuffer=nullptr;struct {Pool pool;}memory;}pipe[3];}display13FBPower;
 bool associationOK=true,target=true,pending=false;
@@ -53,7 +59,27 @@ int main(){
   assert(!xe.wrapAlderLakeNAperture(&fb,0) && !depth && parent.refs==1);
   assert(c.memoryFaulted==(problem>=2));
  }
- puts("PASS production DSI aperture: zero unpublished range before/after private surface stays unavailable; invalid nonzero/backing/target/stop still faults");
+ // Reproduce the reported byte count at the native producer and check its last page.
+ constexpr unsigned pitch=8960, height=1896, bytes=pitch*height;
+ static_assert(bytes==0x1033800,"dimensions");
+ for(unsigned i=0;i<5;++i) {
+  IOService fb,ctl,parent;IOLock lock;XE xe;callbackXE=&xe;auto &c=display13FBPower;c={};
+  c.lock=&lock;c.controller=&ctl;c.pipe[0].memoryFramebuffer=&fb;
+  const unsigned base=4096,pages=(bytes+4095)/4096,rounded=pages*4096;
+  put(&fb,0x1e0,uint8_t(1));put(&fb,0x4314,bytes);put(&fb,0x4330,base);
+  put(&fb,0x4334,pitch);put(&fb,0x4324,height+(i==3));
+  put(&ctl,0xdf0,1U);put(&ctl,0xdf4,uint8_t(1));put(&ctl,0xdf5,uint8_t(3));
+  put(&ctl,0x1a10,1U);put(&ctl,0x1a14,base);
+  put(&ctl,0x1a30,rounded-(i==1?4096:0));put(&ctl,0x1a34,pages-(i==1));
+  parent.length=uint64_t(base)+rounded-(i==2);
+  put(&ctl,0xc80,&parent);c.pipe[0].memory.pool=pool(&ctl);
+  if(i==4)put(&fb,0x4324,UINT32_MAX);
+  returnedBytes=0;auto result=xe.wrapAlderLakeNAperture(&fb,0);
+  if(!i){assert(result==&child && returnedBytes==bytes && child.length==bytes);result->release();}
+  else assert(!result && !returnedBytes);
+  assert(parent.refs==1 && child.refs==1 && !depth && c.memoryFaulted==(i!=0));
+ }
+ puts("PASS production DSI aperture: zero unpublished range before/after private surface stays unavailable; byte-exact partial-page subrange; pool/BAR bounds, mismatched dimensions and reference balance");
 }
 '''.replace('BODY',body)
 with tempfile.TemporaryDirectory(prefix='dsi-aperture-') as directory:

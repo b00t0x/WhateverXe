@@ -42,6 +42,7 @@
 #include "kern_tgl_gmbus.hpp"
 #include "kern_alderlake_n_gpu.hpp"
 #include "kern_display13_fb_memory.hpp"
+#include "kern_display13_handoff.hpp"
 #include "kern_display13_fb_gtt.hpp"
 #include "kern_display13_fb_sysmem.hpp"
 #include "kern_display13_fb_topology.hpp"
@@ -4697,6 +4698,8 @@ struct Display13FBPowerContext {
     Display13Panel::State panel;
     bool panelFaulted {};
     bool bootPanel {};
+    OSObject *firmwareLink {}; // Borrowed from the adopted path. Cleared before port stop.
+    Display13FBMemory::Readout firmwarePlane; // Complete only while the original slot is eligible.
     bool bootDP {}; // Board protocol captured with the protected boot reference.
     Display13TC::DPRetainedLink tcDPLink[4];
     Display13FBPipeContext pipe[3];
@@ -5575,6 +5578,18 @@ bool XE::processDisplay13Framebuffer(KernelPatcher &patcher,size_t index,mach_vm
 	display13FBLifecycleHooksReady=processDisplay13FramebufferLifecycle(patcher,index,address,size);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBLifecycleHooksReady",display13FBLifecycleHooksReady);
 	display13FBOutputHooksReady=processDisplay13FramebufferOutput(patcher,index,address,size);
+    if(display13FBOutputHooksReady && !adlnOutputWiring.dsi) {
+        const char *symbol="__ZN31AppleIntelFramebufferController16hwRegsNeedUpdateEP21AppleIntelFramebufferP21AppleIntelDisplayPathP10CRTCParamsPK29IODetailedTimingInformationV2PN16AppleIntelScaler12SCALERPARAMSE";
+        const uint8_t call[]={0xe8,0x9e,0xf3,0xff,0xff,0x84,0xc0,0x74,0x3d};
+        const auto target=patcher.solveSymbol(index,symbol,address,size);
+        const bool known=size>0x4fcaa && target==address+0x4f044 &&
+            !memcmp(reinterpret_cast<void *>(address+0x4fca1),call,sizeof(call));
+        patcher.clearError();
+        KernelPatcher::RouteRequest route(symbol,wrapBootModeCompare,orgBootModeCompare);
+        if(known && patcher.routeMultiple(index,&route,1,address,size))bootModeCaller=address+0x4fca6;
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXBootLinkHookReady",bool(bootModeCaller));
+        patcher.clearError();
+    }
     if(adlnOutputWiring.panel)processDisplay13Panel(patcher,index,address,size);
     display13FBTCHooksReady=processDisplay13FramebufferTC(patcher,index,address,size);
     processDisplay13Training(patcher,index,address,size);
@@ -7168,6 +7183,79 @@ uint32_t XE::wrapDisplay13TCLightUp(void *controller,void *rawFB,void *rawPath,c
     return result.status;
 }
 
+// Only hwSetMode consumes the stream. The donor also calls this comparator
+// from a query path, which must never transfer ownership or change its input.
+bool XE::wrapBootModeCompare(void *ctl,void *fb,void *path,void *params,const void *timing,void *scaler) {
+    if(reinterpret_cast<uintptr_t>(__builtin_return_address(0))!=callbackXE->bootModeCaller)
+        return FunctionCast(wrapBootModeCompare,callbackXE->orgBootModeCompare)(ctl,fb,path,params,timing,scaler);
+    return selectBootMode(ctl,fb,path,params,timing,scaler);
+}
+
+bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *timing,void *scaler) {
+    using namespace Display13Handoff;
+    auto &c=display13FBPower;
+    const auto native=FunctionCast(wrapBootModeCompare,callbackXE->orgBootModeCompare);
+    const auto original=[&]{return native(ctl,fb,path,params,timing,scaler);};
+    if(!c.lock || !params || !timing)return original();
+    IOLockLock(c.lock);
+    if(ctl!=c.controller || fb!=c.pipe[0].memoryFramebuffer || !path ||
+       c.bridge.bootPath!=reinterpret_cast<uintptr_t>(path)) {
+        IOLockUnlock(c.lock);return original();
+    }
+    auto plane=field<OSObject *>(path,0x32c8);
+    if(c.firmwarePlane.status==Display13FBMemory::Status::Complete &&
+       (!plane || plane->getMetaClass()->getClassSize()<0x1c8 || !samePlane(c.firmwarePlane,plane)))
+        c.firmwarePlane={};
+    auto port=c.firmwareLink;
+    if(!port){IOLockUnlock(c.lock);return original();}
+    const auto ddi=c.bridge.bootPort;
+    const bool panel=c.bootPanel;
+    Display13FBBootIO io{c.map};
+    const auto owned=[&] {
+        if(c.firmwareLink!=port || c.pipe[0].destroyingPath || Display13FBMemory::singlePath<void *>(fb)!=path ||
+           field<void *>(path,0x3648)!=port || !display13SSTPort(port) || !display13AUXReady(port,false) || field<uint32_t>(path,0x3640)!=0 ||
+           field<uint32_t>(path,0x3644)!=2 || !c.bridge.outputHeld(io,ddi,0))return false;
+        if(ddi>=3) {Display13FBTCIO tc{port,ddi-3};return tc.owned(ddi) && tc.linkHeld();}
+        return ddi<2 && c.mainLink[ddi].owner==reinterpret_cast<uintptr_t>(port) &&
+            Display13Power::held(io,c.bridge.state,c.mainLink[ddi].lease.domains);
+    };
+    Stream before{},after{};
+    if(!owned()) {
+        c.firmwareLink=nullptr;
+        IOLockUnlock(c.lock);
+        return true;
+    }
+    const bool source=stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,before);
+    port->retain();
+    IOLockUnlock(c.lock);
+    Receiver sink{},confirmed{};
+    const auto read=[&](uint32_t reg,void *data,uint32_t n){return wrapDisplay13ReadAUX(port,reg,data,n)==0;};
+    uint32_t proposed[0xf0/4];
+    memcpy(proposed,params,sizeof(proposed));
+    const auto wanted=proposed[1];
+    const bool trained=source && receiver(read,before.lanes(),panel,sink);
+    const bool compatible=trained && normalize(before,sink,timing,proposed);
+    // Preserve native forced-update, color/SDP and scaler decisions.
+    const bool partial=compatible && !native(ctl,fb,path,proposed,timing,scaler);
+    const bool stable=partial && receiver(read,before.lanes(),panel,confirmed) &&
+        sink.symbolKHz==confirmed.symbolKHz && sink.enhanced==confirmed.enhanced && sink.alternateReset==confirmed.alternateReset;
+    IOLockLock(c.lock);
+    const bool keep=stable && owned() && stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,after) &&
+        !memcmp(&before,&after,sizeof(before));
+    if(keep) {
+        // hwSetMode copies these params into the path cache in BOTH partial
+        // branches. setupClocks recomputes the plan for the next mode.
+        memcpy(params,proposed,sizeof(proposed));
+        const uint64_t clock=uint64_t(sink.symbolKHz)*1000;
+        memcpy(static_cast<uint8_t *>(fb)+0x4358,&clock,sizeof(clock));
+    } else if(c.firmwareLink==port)c.firmwareLink=nullptr;
+    IOLockUnlock(c.lock);port->release();
+    uint32_t record[]={1,ddi,source,trained,compatible,partial,keep,before.symbolKHz,
+        sink.symbolKHz,before.lanes(),((wanted>>1)&7)+1};
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXBootLinkDecision",record,sizeof(record));
+    return !keep;
+}
+
 uint32_t XE::wrapDisplay13TCSetMode(void *controller,void *fb,const void *timing) {
     auto self=callbackXE;
     // The GOP-preserving surface adapter must replace this refusal before
@@ -7757,6 +7845,10 @@ uint32_t XE::wrapDisplay13DisablePort(void *port) {
  if(!s->adlnOutputWiring.links() || display13HDMIPort(port))
   return FunctionCast(wrapDisplay13DisablePort,s->orgDisplay13DisablePort)(port);
  if(!display13MainLinkAUX(port,true,true))return kIOReturnNotReady;
+ auto &c=display13FBPower;
+ IOLockLock(c.lock);
+ if(port==c.firmwareLink)c.firmwareLink=nullptr;
+ IOLockUnlock(c.lock);
  const auto result=FunctionCast(wrapDisplay13DisablePort,s->orgDisplay13DisablePort)(port);
  if(!result && s->display13ClockOrderReady && !display13StopTranscoder(port))return kIOReturnNotReady;
  const bool released=display13MainLinkAUX(port,false,true);
@@ -8532,7 +8624,10 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
 		Display13FBMemory::field<IOWorkLoop *>(controller,0xE00)==workLoop;
 	uint64_t record[32] {};Display13Power::Result result;
 	IOLockLock(c.lock);
-	if(sourceBound && !c.workLoop) {workLoop->retain();c.workLoop=workLoop;}
+	if(c.bridge.bootAdopted && sourceBound && workLoop==c.workLoop && controller==c.controller) {
+        IOLockUnlock(c.lock);return;
+    }
+    if(sourceBound && !c.workLoop) {workLoop->retain();c.workLoop=workLoop;}
 	auto fb=c.pipe[0].memoryFramebuffer;
 	auto pci=controller ? OSDynamicCast(IOPCIDevice,controller->getProvider()) : nullptr;
 	// Controller start can publish PCI-backed FB children before the controller
@@ -8644,7 +8739,13 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
                         if(linked)port->retain(); // Released only after real buffer stop/idle.
                     }
                 }
-                if(linked)result=c.bridge.adoptBootPath(reinterpret_cast<uintptr_t>(path),0,ddi);
+                if(linked) {
+                    result=c.bridge.adoptBootPath(reinterpret_cast<uintptr_t>(path),0,ddi);
+                    if(result.status==Display13Power::Status::Complete) {
+                        c.firmwarePlane=r;
+                        if(dp)c.firmwareLink=port;
+                    }
+                }
                 else result.status=Display13Power::Status::NotReady;
             }
 			else if(c.bridge.bootPath==reinterpret_cast<uintptr_t>(path))result.status=Display13Power::Status::Complete;
@@ -8869,6 +8970,7 @@ void XE::wrapAlderLakeNScanoutFree(IOService *fb) {
 			// state1 this native branch only returns the FB index: FreeSysMem
 			// neither rewrites PTEs nor frees backing. Keep live WM/DDB/IRQ and
 			// the entire stolen reservation until the native mode switch.
+			c.firmwarePlane={};
 			handoff[1]=1;handoff[2]=index;handoff[3]=mask;handoff[4]=pool.pages;
 			FunctionCast(wrapAlderLakeNScanoutFree,callbackXE->orgAlderLakeNScanoutFree)(fb);
 			freed=Display13FBMemory::field<uint8_t>(fb,0x4288)==0xFF &&
@@ -8887,6 +8989,7 @@ void XE::wrapAlderLakeNScanoutFree(IOService *fb) {
 			}
 			record[18]=stopped;
 			if(stopped) {
+				c.firmwarePlane={};
 				if(surface)__atomic_store_n(&c.pipe[0].publishedScanout,uintptr_t(0),__ATOMIC_RELEASE);
 				// Native surface release takes accelerator locks. The FB mutex
 				// serializes resource lifetime; our owner lock cannot span it.
@@ -8995,6 +9098,7 @@ bool XE::adlnFreeStoppedPipe(IOService *fb) {
         }
     }
     if(ready) {
+        if(!pipe)c.firmwarePlane={};
         // Only the native FB mutex and the separate release serializer span
         // the original GPU allocator callbacks; the display owner lock drops.
         IOLockUnlock(c.lock);
@@ -9031,6 +9135,14 @@ bool XE::adlnFreeStoppedPipe(IOService *fb) {
 
 uint32_t XE::releaseDisplay13Path(IOService *fb,OSObject *path) {
     if(!Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring) && !callbackXE->adlnOutputWiring.dsi) {
+        auto &c=display13FBPower;
+        if(c.lock) {
+            IOLockLock(c.lock);
+            if(fb==c.pipe[0].memoryFramebuffer && c.bridge.forgetBootPath(reinterpret_cast<uintptr_t>(path))) {
+                c.firmwareLink=nullptr;c.firmwarePlane={};
+            }
+            IOLockUnlock(c.lock);
+        }
         FunctionCast(wrapAlderLakeNFreePath,callbackXE->orgAlderLakeNFreePath)(fb,path);return 0;
     }
     auto &c=display13FBPower;
@@ -9085,7 +9197,9 @@ uint32_t XE::releaseDisplay13Path(IOService *fb,OSObject *path) {
     if(selected) {
         if(released && detached && removed && Display13FBMemory::boundPipe(c.pipe,fb)==pipe) {
             __atomic_store_n(&c.pipe[pipe].publishedScanout,uintptr_t(0),__ATOMIC_RELEASE);
-            c.bridge.forgetBootPath(reinterpret_cast<uintptr_t>(path));
+            if(c.bridge.forgetBootPath(reinterpret_cast<uintptr_t>(path))) {
+                c.firmwareLink=nullptr;c.firmwarePlane={};
+            }
             withdrawn=__atomic_exchange_n(&c.pipe[pipe].memoryFramebuffer,static_cast<IOService *>(nullptr),__ATOMIC_ACQ_REL);
             c.pipe[pipe].powerPath={};
             __atomic_fetch_and(&display13FBIRQ.admittedPipes,~(1U<<pipe),__ATOMIC_RELEASE);
@@ -9136,8 +9250,12 @@ IOMemoryDescriptor *XE::wrapAlderLakeNAperture(IOService *fb,int apertureIndex) 
 		   dsiModeTarget(fb) && !callbackXE->dsiStopAttempted) {
 			IOLockUnlock(c.lock);return nullptr;
 		}
-		if(!parent || !backing ||
-			!Display13FBMemory::apertureRange(c.pipe[pipe].memory.pool,base,bytes,parent->getLength()))parent=nullptr;
+		// computeTransformAndSetDimensions publishes pitch * physical height
+        // at +4314. Check its full product before admitting a partial page.
+        const bool lengthValid=!(bytes&4095) || bytes==
+            uint64_t(Display13FBMemory::field<uint32_t>(fb,0x4334))*Display13FBMemory::field<uint32_t>(fb,0x4324);
+        if(!parent || !backing || !lengthValid ||
+            !Display13FBMemory::apertureRange(c.pipe[pipe].memory.pool,base,bytes,parent->getLength()))parent=nullptr;
 		if(parent)parent->retain();else {
 			uint64_t record[] {1,f[0x1E0],Display13FBMemory::field<uint8_t>(fb,0x4288),Display13FBMemory::field<uint32_t>(c.controller,0xDF0),base,bytes,
 				backing,c.pipe[pipe].memory.pool.state,c.pipe[pipe].memory.pool.pages};
@@ -10415,6 +10533,7 @@ bool XE::restoreDisplay13ResourcesLocked(void *power,bool waking) {
     const bool lost=!(driver&3) || c.bridge.state.suspended;
     if(!lost && !c.restorePending && !c.bridge.state.suspended && c.engineEnabled && !c.clockStopped)return true;
     if(lost && !c.restorePending) {
+        c.firmwareLink=nullptr;c.firmwarePlane={};
         ++c.restoreEpoch;c.restorePending=true;
         c.dbuf.restorePending|=c.dbuf.selected;
         for(unsigned tc=0;tc<4;++tc) {
@@ -11400,6 +11519,62 @@ bool XE::processAlderLakeNTaskBoundary(KernelPatcher &patcher, size_t index, mac
 	return ready;
 }
 
+// initFramebufferResource has acquired the backing but its caller has not
+// published the resource yet. Serialize with slot return under the owner lock.
+void *XE::wrapBootResourceInit(void *pipe,uint32_t index,void *resource) {
+    using Display13FBMemory::field;
+    const auto result=FunctionCast(wrapBootResourceInit,callbackXE->orgBootResourceInit)(pipe,index,resource);
+    auto &c=display13FBPower;
+    if(!result || index || !c.lock || !pipe || !resource)return result;
+    IOLockLock(c.lock);
+    auto fb=c.pipe[0].memoryFramebuffer;
+    auto &boot=c.firmwarePlane;
+    uint32_t record[5] {};
+    const auto accel=field<void *>(pipe,0x88);
+    if(boot.status==Display13FBMemory::Status::Complete && fb && accel && adlnSharedBinding(c.controller,accel) &&
+       field<void *>(pipe,0x98)==fb && field<uint32_t>(pipe,0x284)==field<uint32_t>(fb,0x1dc)) {
+        record[0]=1;record[1]=boot.surface;record[2]=field<uint32_t>(resource,0x194);
+        // A successful resource creation for this FB transfers ownership even
+        // when its layout has already changed. Never retry by GPU address.
+        Display13FBBootIO io{c.map};
+        auto path=Display13FBMemory::singlePath<void *>(fb);
+        auto plane=path && uintptr_t(path)==c.bridge.bootPath ? field<OSObject *>(path,0x32c8) : nullptr;
+        if(!c.memoryFaulted && !c.clockStopped && !c.bridge.state.suspended && !c.bridge.state.faulted &&
+           c.bridge.pipeHeld(io,0) && c.bridge.bootPath && !c.pipe[0].destroyingPath &&
+           plane && plane->getMetaClass()->getClassSize()>=0x1c8 && Display13Handoff::samePlane(boot,plane) &&
+           Display13FBMemory::allocatedSlot(c.controller,fb)==0 &&
+           Display13FBMemory::same(boot.pool,Display13FBMemory::pool(c.controller)) &&
+           !field<void *>(fb,0x4348) && field<uint32_t>(fb,0x4330)==boot.surface &&
+           field<void *>(pipe,0x388)==result && field<uint64_t>(pipe,0x12d0)==boot.surface &&
+           (field<uint32_t>(accel,0xf28)==2 || (!field<void *>(pipe,0x12a0) && !field<void *>(pipe,0x12b8))) &&
+           io.read(0x7019c)==boot.surface && io.read(0x701ac)==boot.surface &&
+           io.read(0x70180)==boot.control && io.read(0x70188)==boot.stride && io.read(0x70190)==boot.size) {
+            record[3]=1;
+            const auto geometry=XELPGeometry::linear(boot.control,boot.stride,boot.size,io.read(0x7018c),io.read(0x701a4));
+            const auto bytes=field<uint32_t>(fb,0x4314);
+            const auto format=(boot.control>>23)&31;
+            const auto tile=field<uint32_t>(resource,0x194);
+            if(geometry.valid && !(boot.control&(1U<<20)) && field<uint8_t>(resource,0xd8)==4 &&
+               field<uint32_t>(resource,0x190)==(format==8?0xc0U:0xd1U) &&
+               (tile==2 || tile==3) && field<uint16_t>(resource,0xb0)==geometry.width &&
+               field<uint16_t>(resource,0xb2)==geometry.height && field<uint64_t>(resource,0xb8)==geometry.pitch &&
+               field<uint32_t>(pipe,0x128c)==geometry.pitch &&
+               bytes>=geometry.pitch*geometry.height && Display13FBMemory::apertureRange(boot.pool,boot.surface,bytes,0x10000000)) {
+                // Reproduce initResourceInfo's LINEAR arm: no Y flag or
+                // auxiliary layout, pitch in 512-byte units. X shares that pitch.
+                auto r=static_cast<uint8_t *>(resource);
+                const uint32_t zero=0,pitch=(geometry.pitch+511)/512,flags=field<uint32_t>(r,0x108)&~(1U<<27);
+                memcpy(r+0x108,&flags,4);memcpy(r+0x188,&pitch,4);memcpy(r+0x194,&zero,4);
+                memcpy(r+0x1bc,&zero,4);memcpy(r+0x1c0,&zero,4);r[0x1ca]|=8;record[4]=1;
+            }
+        }
+        boot={};
+    }
+    IOLockUnlock(c.lock);
+    if(record[0])IORegistryEntry::getRegistryRoot()->setProperty("WEXBootResourceDecision",record,sizeof(record));
+    return result;
+}
+
 bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
  if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
  // Framebuffer-only mode must never enter the donor accelerator probe.
@@ -11415,6 +11590,22 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
   if (ready) ready=patcher.routeMultiple(index,&route,1,address,size);
   IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeNoAccelGuardReady",ready);
   patcher.clearError();return ready;
+ }
+ if(display13FramebufferRequested && !adlnOutputWiring.dsi) {
+    const char *symbol="__ZN18IGAccelDisplayPipe23initFramebufferResourceEjP16IOAccelResource2";
+    const auto target=patcher.solveSymbol(index,symbol,address,size);
+    const uint8_t call[]={0xe8,0xb8,0xfb,0xff,0xff};
+    const uint8_t layout[]={0x45,0x89,0xaf,0x94,0x01,0,0,0x41,0x89,0x87,0x90,0x01,0,0};
+    const uint8_t aperture[]={0x31,0xf6,0xff,0x90,0xa8,0x09,0,0};
+    const bool known=size>0x7f435 && target==address+0x7f160 &&
+        !memcmp(reinterpret_cast<void *>(address+0x7f2dd),call,sizeof(call)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x7ef87),layout,sizeof(layout)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x7f34c),aperture,sizeof(aperture));
+    patcher.clearError();
+    KernelPatcher::RouteRequest route(symbol,wrapBootResourceInit,orgBootResourceInit);
+    const bool ready=known && patcher.routeMultiple(index,&route,1,address,size);
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXBootResourceHookReady",ready);
+    patcher.clearError();
  }
  const bool surfaceABIReady=tglInstallSonomaSurfaceABI(patcher,index,address,size,false);
  IORegistryEntry::getRegistryRoot()->setProperty("TGLSonomaSurfaceAcceleratorReady",surfaceABIReady);

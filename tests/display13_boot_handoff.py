@@ -6,7 +6,7 @@ boundaries here. Actual port/path associations, source readout, power bridge,
 AUX lease transfer and stop/enable wrappers are production code.
 """
 from pathlib import Path
-import re,subprocess,tempfile
+import hashlib,re,subprocess,sys,tempfile
 r=Path(__file__).resolve().parents[1];s=(r/'WhateverXe/kern_xe.cpp').read_text()
 def fn(sig):return re.search(re.escape(sig)+r'.*?\n\}',s,re.S).group()
 base=(r/'tests/display13_sst_fixture.cpp').read_text().split('int main(')[0]
@@ -25,25 +25,35 @@ constexpr unsigned kIOReturnSuccess=0;
 struct IORegistryEntry {static IORegistryEntry*getRegistryRoot(){static IORegistryEntry r;return &r;}
  template<class... T>void setProperty(T...){} };
 ''')
+base='#include "kern_display13_handoff.hpp"\n'+base
 base=base.replace('return regs.at(reg);','return regs[reg];')
 base=base.replace('struct Context {','''struct Context {
- IOWorkLoop *workLoop=nullptr;AlderLakeN::DisplayReadout displayScratch;
- struct {IOService *memoryFramebuffer=nullptr;Display13FBMemory::Readout memory;} pipe[3];
+ IOWorkLoop *workLoop=nullptr;AlderLakeN::DisplayReadout displayScratch;Display13FBMemory::Readout firmwarePlane;
+ bool bootPanel=true;struct {unsigned refKHz=24000;}clock;
+ struct {bool destroyingPath=false;IOService *memoryFramebuffer=nullptr;Display13FBMemory::Readout memory;} pipe[3];
 ''')
 base=base.replace('struct XE {','''struct XE {
  bool display13FBIRQReady=true,display13FBBootHandoffHookReady=true;
- uintptr_t orgAlderLakeNSetupWorkLoop=0;
+ uintptr_t orgAlderLakeNSetupWorkLoop=0,orgBootModeCompare=0,orgBootResourceInit=0,bootModeCaller=0;
+ static bool wrapBootModeCompare(void*,void*,void*,void*,const void*,void*);
+ static bool selectBootMode(void*,void*,void*,void*,const void*,void*);
+ static void *wrapBootResourceInit(void*,uint32_t,void*);
+ static bool display13AUXReady(void*,bool){return true;}
+ static uint32_t wrapDisplay13ReadAUX(void*,uint32_t,void*,uint32_t);
+
  static void wrapAlderLakeNSetupWorkLoop(IOService*,IOWorkLoop*);
  static unsigned wrapDisplay13FBEnableIRQ(IOService*){assert(!locked);return 0;}
  static void wrapDisplay13FBDisableIRQ(IOService*){assert(!locked);}
  bool adoptDSIBootPath(IOService*,OSObject*){assert(false);return false;}
 ''')
 base=base.replace('// BINDING',fn('static TGLFBBinding::Readout adlnInspectPathBinding('))
-methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(', 'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(', 'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(', 'void XE::wrapAlderLakeNSetupWorkLoop('])
+methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(', 'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(', 'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(', 'void XE::wrapAlderLakeNSetupWorkLoop(', 'bool XE::wrapBootModeCompare(', 'bool XE::selectBootMode(', 'void *XE::wrapBootResourceInit('])
 boundaries='''
 struct Display13FBBootIO:Display13FBPowerIO {
  bool readable(uint32_t r){return r<0x1000000;}
 };
+void *accelOwner=nullptr;
+bool adlnSharedBinding(void *ctl,void *accel){return ctl==display13FBPower.controller && accel==accelOwner;}
 bool adlnIRQOwner(IOService*p){return p==display13FBPower.controller;}
 Display13FBMemory::Readout memoryResult;
 Display13FBMemory::Readout display13FBInspectMemory(IOService*){return memoryResult;}
@@ -54,16 +64,135 @@ void adlnPublishPowerRecord(const char*,uint64_t*){}
 base=base.replace('// FUNCTIONS',boundaries+methods)
 main=r'''
 void nativeSetup(IOService *controller,IOWorkLoop*loop){assert(!locked);put(controller,0xe00,loop);}
-int main(){
- for(unsigned ddi:{0U,1U})for(unsigned mode:{0U,1U,3U,4U})for(bool foreign:{false,true}) {
+unsigned fault=0,comparisons=0,sinkReads=0;
+uint8_t *donor=nullptr,*accelerator=nullptr;
+uint32_t XE::wrapDisplay13ReadAUX(void*,uint32_t reg,void *out,uint32_t n) {
+ assert(!locked);auto bytes=static_cast<uint8_t*>(out);memset(out,0,n);
+ switch(reg){
+ case 0x100:assert(n==3);++sinkReads;bytes[0]=10;bytes[1]=0x84;
+  if(fault==1 || (fault==7 && sinkReads>1))bytes[1]=0x82;
+  if(fault==8)bytes[0]=0;
+  break;
+ case 0x202:assert(n==3);bytes[0]=bytes[1]=0x77;bytes[2]=fault==2?0:1;break;
+ case 0:bytes[0]=0x14;break;
+ case 0x60:bytes[0]=1;break;
+ case 0x160:bytes[0]=fault==3;break;
+ case 0x10a:bytes[0]=fault==10;break;
+ case 0x115:bytes[0]=1;break;
+ case 0x12:assert(n==2);bytes[0]=0xbc;bytes[1]=0x34;break; // 13500 * 20 kHz
+ default:assert(false);
+ }
+ return 0;
+}
+bool nativeCompare(void *ctl,void *fb,void *path,void *params,const void*t,void*scaler) {
+ assert(!locked);++comparisons;
+ if(fault==6)display13FBPower.map->regs[0x46010]=0;
+ if(donor){
+  put(donor,0x138c50+0x120,uintptr_t(fault==4));
+  return reinterpret_cast<decltype(&nativeCompare)>(donor+0x4f044)(ctl,fb,path,params,t,scaler);
+ }
+ return fault==4 || memcmp(params,static_cast<uint8_t*>(path)+0x128,0x48);
+}
+void *nativeResource(void *pipe,uint32_t,void*resource) {
+ assert(!locked);
+ if(accelerator){
+  uint8_t pixels[0xac]{};put(pixels,0,7680U);
+  memcpy(pixels+0x58,accelerator+0x9bb53,64);
+  reinterpret_cast<void(*)(void*,void*,const void*,bool)>(accelerator+0x7ee9a)(pipe,resource,pixels,false);
+ }
+ return Display13FBMemory::field<void*>(pipe,0x388);
+}
+void resources(Fixture &f,Map &m) {
+ auto &c=display13FBPower;
+ assert(c.firmwarePlane.status==Display13FBMemory::Status::Complete);
+ alignas(8) uint8_t pipe[0x1300]{},accel[0x1500]{},resource[0x200]{};
+ accelOwner=accel;put(pipe,0x88,accel+0);put(pipe,0x388,resource+0);put(pipe,0x98,f.fb+0);put(pipe,0x128c,7680U);
+ put(pipe,0x12d0,uint64_t(memoryResult.surface));
+ put(f.ctl,0xDF0,1U);put(f.ctl,0xDF4,uint8_t(1));put(f.ctl,0xDF5,uint8_t(3));
+ put(f.fb,0x4314,7680U*1080);put(f.fb,0x4330,memoryResult.surface);
+ m.regs[0x7019c]=m.regs[0x701ac]=memoryResult.surface;
+ m.regs[0x70180]=memoryResult.control;m.regs[0x70188]=120;m.regs[0x70190]=memoryResult.size;
+ put(resource,0xb0,uint16_t(1920));put(resource,0xb2,uint16_t(1080));put(resource,0xb8,uint64_t(7680));
+ put(resource,0xd8,uint8_t(4));put(resource,0x190,0xc0U);
+ state.orgBootResourceInit=reinterpret_cast<uintptr_t>(nativeResource);
+ const unsigned tile=fault%2?2:3;
+ put(accel,0x1470,tile);put(resource,0x108,0x88000000U);put(resource,0x194,tile);
+ // A foreign FB can make its resource first without consuming pipe A.
+ put(pipe,0x284,1U);assert(XE::wrapBootResourceInit(pipe,0,resource)==resource);
+ assert(Display13FBMemory::field<unsigned>(resource,0x194)==tile);
+ put(pipe,0x284,0U);
+ if(fault==4)m.regs[0x70180]|=0x1000;
+ if(fault==5)put(resource,0xb8,uint64_t(4096));
+ if(fault==6)put(f.plane,0x100,memoryResult.control|0x1000U); // queued, not yet live
+ assert(XE::wrapBootResourceInit(pipe,0,resource)==resource);
+ const bool linear=fault!=4 && fault!=5 && fault!=6;
+ assert(Display13FBMemory::field<unsigned>(resource,0x194)==(linear?0:tile));
+ if(linear){assert(Display13FBMemory::field<unsigned>(resource,0x188)==15);
+  assert(Display13FBMemory::field<unsigned>(resource,0x108)==0x80000000U && (resource[0x1ca]&8));}
+ assert(c.firmwarePlane.status==Display13FBMemory::Status::Unavailable);
+ // Reuse even the same object and address while MMIO still shows the old
+ // linear surface. The second producer owns the native tiling.
+ if(accelerator){
+  reinterpret_cast<void(*)(void*,uint32_t,void*)>(accelerator+0x7f436)(pipe,0,resource);
+  assert(!Display13FBMemory::field<void*>(pipe,0x388) && !Display13FBMemory::field<uint64_t>(pipe,0x12d0));
+  put(pipe,0x388,resource+0);put(pipe,0x12d0,uint64_t(memoryResult.surface));
+ }
+ put(accel,0x1470,3U);put(resource,0x194,3U);assert(XE::wrapBootResourceInit(pipe,0,resource)==resource);
+ assert(Display13FBMemory::field<unsigned>(resource,0x194)==3);
+}
+void firstMode(Fixture &f,Map &m) {
+ alignas(8) uint8_t timing[0xa0]{};uint32_t params[0xf0/4]{},original[0xf0/4]{};
+ state.orgBootModeCompare=reinterpret_cast<uintptr_t>(nativeCompare);
+ params[1]=m.regs[0x60400];params[10]=m.regs[0x6001c];
+ for(unsigned i=0;i<6;++i)params[4+i]=m.regs[0x60000+4*i];
+ params[14]=m.regs[0x60040];params[15]=m.regs[0x60044];
+ params[16]=m.regs[0x60030];params[17]=m.regs[0x60034];
+ memcpy(f.path+0x128,params,sizeof(params));
+ params[1]=(params[1]&~0x10eU)|2;params[14]/=2;
+ if(fault==5)params[4]++;
+ put(timing,0x28,uint64_t(135000000));put(timing,0x88,uint16_t(1));put(timing,0x8a,uint16_t(2));
+ if(fault==9)put(timing,0x28,uint64_t(270000000));
+ memcpy(original,params,sizeof(params));sinkReads=comparisons=0;
+ // The non-modeset caller must see exactly the unmodified donor plan.
+ assert(XE::wrapBootModeCompare(f.ctl,f.fb,f.path,params,timing,nullptr));
+ assert(!sinkReads && !memcmp(original,params,sizeof(params)));
+ bool full=XE::selectBootMode(f.ctl,f.fb,f.path,params,timing,nullptr);
+ bool keep=fault==0 || fault==8;
+ assert(full==!keep);
+ assert(bool(display13FBPower.firmwareLink)==keep);
+ if(keep){assert(!memcmp(params,f.path+0x128,sizeof(params)));
+  assert(Display13FBMemory::field<uint64_t>(f.fb,0x4358)==270000000);}
+ else assert(!memcmp(original,params,sizeof(params)));
+}
+unsigned noMode(void*,int,void*,void*){return 1;}
+bool noSDP(void*,void*,const void*){return false;}
+int main(int argc,char **argv){
+ if(argc>1){
+  std::ifstream input(argv[1],std::ios::binary);std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)),{});
+  donor=static_cast<uint8_t*>(mmap(nullptr,0x400000,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_ANON|MAP_PRIVATE,-1,0));
+  assert(donor!=MAP_FAILED && bytes.size()<0x400000);memcpy(donor,bytes.data(),bytes.size());
+  jump(donor+0x30de2,reinterpret_cast<uintptr_t>(noMode));jump(donor+0x4eefc,reinterpret_cast<uintptr_t>(noSDP));
+ }
+
+ if(argc>2){
+  std::ifstream input(argv[2],std::ios::binary);std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)),{});
+  accelerator=static_cast<uint8_t*>(mmap(nullptr,0x400000,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_ANON|MAP_PRIVATE,-1,0));
+  assert(accelerator!=MAP_FAILED && bytes.size()<0x400000);memcpy(accelerator,bytes.data(),bytes.size());
+  redirect(accelerator,0x7ef0f,0x300000,reinterpret_cast<uintptr_t>(strncmp));
+ }
+ for(fault=0;fault<=10;++fault)for(unsigned ddi:{0U,1U})for(unsigned mode:{0U,1U,3U,4U})for(bool foreign:{false,true}) {
   objectRefs.clear();Fixture f(0,0,ddi);Map map;setup(f,map,ddi,0,4,20,true);
   auto &c=display13FBPower;c.bridge.~NativeBridge();new(&c.bridge)Display13Power::NativeBridge;
   map.regs[0x45404]=0xfc0f;map.regs[0x45454]=15;
   map.regs[0x45444]=1U<<(2*ddi);map.regs[0x42000]=0x8e380000;
   map.regs[0x60400]=0x82030006|((ddi+1)<<27);map.regs[0x70008]=0xc0000000;
   map.regs[0x64000+ddi*0x100]=0x80000006;map.regs[0x46140]=(ddi+1)<<28;
-  map.regs[0x60540]=0x80040300;map.regs[0x60030]=0x7e100000;
-  map.regs[0x60034]=map.regs[0x60044]=0x800000;map.regs[0x60040]=0x100000;
+  map.regs[0x60540]=0x80040300;map.regs[0x60030]=0x7e300000;
+  map.regs[0x60034]=map.regs[0x60044]=0x800000;map.regs[0x60040]=0x400000;
+  map.regs[0x46010]=0xcc000000;map.regs[0x164284]=(0x4000U<<10)|0x151;
+  map.regs[0x164288]=(2U<<2)|(2U<<6);map.regs[0x6001c]=0x077f0437;
+  uint32_t timings[]={0x0897077f,0x0897077f,0x080307d7,0x04640437,0x04640437,0x0440043b};
+  for(unsigned i=0;i<6;++i)map.regs[0x60000+4*i]=timings[i];
   Display13FBBootIO io{&map};assert(c.bridge.begin(io,ddi,3).status==Display13Power::Status::Complete);
   auto boot=AlderLakeN::readDisplay(io,true);
   assert(AlderLakeN::holdDPBootAUX(io,boot,c.bridge,c.mainLink[ddi],ddi,true).status==Display13Power::Status::Complete);
@@ -76,6 +205,9 @@ int main(){
   put(f.fb,0x4a00,1U);put(f.fb,0x4a08,f.path+0);
   put(f.port,0x550,mode);if(foreign)put(f.port,0x578,static_cast<void*>(f.fb));
   memoryResult={};memoryResult.status=Display13FBMemory::Status::Complete;
+  put(f.ctl,0x1a10,1U);put(f.ctl,0x1a30,0x1000000U);put(f.ctl,0x1a34,0x1000U);
+  memoryResult.pool=Display13FBMemory::pool(f.ctl);memoryResult.surface=0x10000;
+  put(f.plane,0x120,memoryResult.surface);
   memoryResult.control=0x94000008;memoryResult.stride=120;memoryResult.size=0x0437077f;
   put(f.plane,0x100,memoryResult.control);put(f.plane,0x118,memoryResult.stride);put(f.plane,0x11c,memoryResult.size);
   XE::wrapAlderLakeNSetupWorkLoop(reinterpret_cast<IOService*>(f.ctl),&loop);
@@ -84,6 +216,19 @@ int main(){
   if(valid){
    assert(c.mainLink[ddi].owner==reinterpret_cast<uintptr_t>(f.port)&&!c.mainLink[ddi].bootPending);
    assert(c.bridge.bootPath==reinterpret_cast<uintptr_t>(f.path)&&objectRefs[f.port]==1);
+   if(fault==7){
+    // Same GPU address, native setupPlane staged a tiled primary. The mode
+    // consumer retires the firmware claim before the pending plane is armed.
+    if(donor){put(f.path,0xf8,1920U);put(f.path,0xfc,1080U);put(f.fb,0x4330,memoryResult.surface);
+     put(f.fb,0x4334,7680U);f.fb[0x4a18]=1;
+     reinterpret_cast<void(*)(void*,void*)>(donor+0x1f50)(f.plane,f.path);
+    } else put(f.plane,0x100,memoryResult.control|0x1000U);
+    assert(Display13FBMemory::field<unsigned>(f.plane,0x120)==memoryResult.surface);
+    assert(Display13FBMemory::field<unsigned>(f.plane,0x100)&0x1c00);
+    firstMode(f,map);assert(c.firmwarePlane.status==Display13FBMemory::Status::Unavailable);
+   } else {resources(f,map);firstMode(f,map);}
+   XE::wrapAlderLakeNSetupWorkLoop(reinterpret_cast<IOService*>(f.ctl),&loop);
+   assert(c.firmwarePlane.status==Display13FBMemory::Status::Unavailable);
    // Native first mode change stops the inherited buffer, then can reacquire
    // the same AUX owner for normal training/enable. Mode0 is not rewritten.
    assert(!XE::wrapDisplay13DisablePort(f.port));assert(!c.mainLink[ddi].owner);
@@ -93,10 +238,27 @@ int main(){
   } else assert(!c.mainLink[ddi].owner&&!objectRefs.count(f.port));
   assert(!locked);
  }
- puts("PASS production workloop handoff, protected boot AUX adoption and first native port stop/enable; physical training not modeled");
+ puts("PASS production workloop handoff, live link/receiver vs requested mode, one-shot linear resource vs same-address tiled reuse, native port stop/enable");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='display13-handoff-') as d:
  p=Path(d);(p/'test.cpp').write_text(base+main)
- subprocess.run(['clang++','-std=c++17','-O1','-g','-fsanitize=address,undefined','-I'+str(r/'WhateverXe'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
- subprocess.run([str(p/'test')],check=True)
+ subprocess.run(['clang++','-std=c++17','-O1','-g',*(['-arch','x86_64'] if len(sys.argv)>1 else ['-fsanitize=address,undefined']),'-I'+str(r/'WhateverXe'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
+ args=[]
+ if len(sys.argv)>1:
+  donor=Path(sys.argv[1]);data=donor.read_bytes()
+  assert hashlib.sha256(data).hexdigest()=='c004fc1ac9ee4157e2e12736f40fa6639bde025a279326beeb9dd48c9b445731'
+  def target(at):
+   assert data[at]==0xe8
+   return at+5+int.from_bytes(data[at+1:at+5],'little',signed=True)
+  assert target(0x4fbd1)==0x1f50 and target(0x4fca1)==target(0x50ef2)==0x4f044
+  assert data[0x4fca6:0x4fcaa]==bytes.fromhex('84c0743d')
+  assert target(0x4fd69)==target(0x4fddb)==0x1108
+  assert data[0x4fd50:0x4fd55]==data[0x4fda1:0x4fda6]==bytes.fromhex('baf0000000')
+  args.append(str(donor))
+ if len(sys.argv)>2:
+  accel=Path(sys.argv[2]);data=accel.read_bytes()
+  assert hashlib.sha256(data).hexdigest()=='bd1a21f5e622aadabdab6441f6b5c38ed73fa3053c783fdf0fb7e4b309f273d0'
+  assert target(0x7f2dd)==0x7ee9a and data[0x7f34c:0x7f354]==bytes.fromhex('31f6ff90a8090000')
+  args.append(str(accel))
+ subprocess.run([str(p/'test'),*args],check=True)

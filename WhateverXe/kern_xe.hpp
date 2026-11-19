@@ -246,6 +246,10 @@ private:
  Display13OutputWiring display13BoardWiring(IOService *);
  unsigned display13PreparedDDI {UINT32_MAX};
  bool prepareDisplay13BootScanout(IOPCIDevice *);
+ mach_vm_address_t orgBootModeCompare {}, bootModeCaller {}, orgBootResourceInit {};
+ static bool wrapBootModeCompare(void *,void *,void *,void *,const void *,void *);
+ static bool selectBootMode(void *,void *,void *,void *,const void *,void *);
+ static void *wrapBootResourceInit(void *,uint32_t,void *);
     bool xelpBindProbe(void *controller);
 	bool display13FBTopologyHooksReady {false};
     bool display13DSIModeHooksReady {};
