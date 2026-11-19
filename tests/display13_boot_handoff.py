@@ -76,7 +76,9 @@ uint32_t XE::wrapDisplay13ReadAUX(void*,uint32_t reg,void *out,uint32_t n) {
  case 0x202:assert(n==3);bytes[0]=bytes[1]=0x77;bytes[2]=fault==2?0:1;break;
  case 0:bytes[0]=0x14;break;
  case 0x60:bytes[0]=1;break;
- case 0x160:bytes[0]=fault==3;break;
+ case 0x160:
+  if(fault==11)return kIOReturnNotReady;
+  bytes[0]=fault==3;break;
  case 0x10a:bytes[0]=fault==10;break;
  case 0x115:bytes[0]=1;break;
  case 0x12:assert(n==2);bytes[0]=0xbc;bytes[1]=0x34;break; // 13500 * 20 kHz
@@ -148,13 +150,15 @@ void firstMode(Fixture &f,Map &m) {
  params[14]=m.regs[0x60040];params[15]=m.regs[0x60044];
  params[16]=m.regs[0x60030];params[17]=m.regs[0x60034];
  memcpy(f.path+0x128,params,sizeof(params));
- params[1]=(params[1]&~0x10eU)|2;params[14]/=2;
+ // Case 11 leaves the proposal identical to the cached path. The donor can
+ // fastset, but the receiver's current DSC state cannot be established.
+ if(fault!=11){params[1]=(params[1]&~0x10eU)|2;params[14]/=2;}
  if(fault==5)params[4]++;
  put(timing,0x28,uint64_t(135000000));put(timing,0x88,uint16_t(1));put(timing,0x8a,uint16_t(2));
  if(fault==9)put(timing,0x28,uint64_t(270000000));
  memcpy(original,params,sizeof(params));sinkReads=comparisons=0;
  // The non-modeset caller must see exactly the unmodified donor plan.
- assert(XE::wrapBootModeCompare(f.ctl,f.fb,f.path,params,timing,nullptr));
+ assert(XE::wrapBootModeCompare(f.ctl,f.fb,f.path,params,timing,nullptr)==(fault!=11));
  assert(!sinkReads && !memcmp(original,params,sizeof(params)));
  bool full=XE::selectBootMode(f.ctl,f.fb,f.path,params,timing,nullptr);
  bool keep=fault==0 || fault==8;
@@ -180,7 +184,7 @@ int main(int argc,char **argv){
   assert(accelerator!=MAP_FAILED && bytes.size()<0x400000);memcpy(accelerator,bytes.data(),bytes.size());
   redirect(accelerator,0x7ef0f,0x300000,reinterpret_cast<uintptr_t>(strncmp));
  }
- for(fault=0;fault<=10;++fault)for(unsigned ddi:{0U,1U})for(unsigned mode:{0U,1U,3U,4U})for(bool foreign:{false,true}) {
+ for(fault=0;fault<=11;++fault)for(unsigned ddi:{0U,1U})for(unsigned mode:{0U,1U,3U,4U})for(bool foreign:{false,true}) {
   objectRefs.clear();Fixture f(0,0,ddi);Map map;setup(f,map,ddi,0,4,20,true);
   auto &c=display13FBPower;c.bridge.~NativeBridge();new(&c.bridge)Display13Power::NativeBridge;
   map.regs[0x45404]=0xfc0f;map.regs[0x45454]=15;
