@@ -33,7 +33,7 @@ See [tested features and known issues](#tested-features-and-known-issues) for OS
 
 - Other supported Tiger Lake-U/H35 configurations, including 96 EU, and Tiger Lake-H45.
 - Other supported Alder Lake-N / Twin Lake configurations.
-- Other supported Alder Lake-H/P/U and Raptor Lake-H/P/U configurations.
+- Other supported Alder Lake-H/P/U and Raptor Lake-H/P/U configurations, including video-engine layouts with only VCS2.
 - Other supported Alder Lake-S/HX and Raptor Lake-S/HX configurations.
 - Internal eDP on Alder Lake-N / Twin Lake and Alder Lake-H/P/U / Raptor Lake-H/P/U is implemented but has not been tested on hardware. Brightness supports PCH PWM and standard VESA AUX; panel-specific OLED/Intel HDR brightness remains unqualified.
 

@@ -33,7 +33,7 @@ OS別の範囲と表示構成は[動作確認済みの機能と既知の問題](
 
 - 96 EUを含む対応IDの他のTiger Lake-U/H35構成と、Tiger Lake-H45。
 - 対応IDの他のAlder Lake-N / Twin Lake構成。
-- 対応IDの他のAlder Lake-H/P/U・Raptor Lake-H/P/U構成。
+- VCS2のみを備える動画engine構成を含む、対応IDの他のAlder Lake-H/P/U・Raptor Lake-H/P/U構成。
 - 対応IDの他のAlder Lake-S/HX・Raptor Lake-S/HX構成。
 - Alder Lake-N / Twin LakeとAlder Lake-H/P/U / Raptor Lake-H/P/Uの内蔵eDPは実装済み・実機未検証です。輝度制御はPCH PWMと標準VESA AUXに対応し、OLED固有・Intel HDR方式の輝度制御は未認定です。
 

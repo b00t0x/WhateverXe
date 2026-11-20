@@ -84,6 +84,7 @@
 #include "kern_tgl_hang_select.hpp"
 #include "kern_tgl_recovery.hpp"
 #include "kern_tgl_aux_call.hpp"
+#include "kern_xelp_video_irq.hpp"
 
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_cpu.hpp>
@@ -11637,6 +11638,21 @@ void *XE::wrapBootResourceInit(void *pipe,uint32_t index,void *resource) {
     return result;
 }
 
+namespace {
+struct XELPVideoIRQIO {
+ volatile uint8_t *bar;
+ uint32_t read(uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(bar+reg);}
+ void write(uint32_t reg,uint32_t value) {*reinterpret_cast<volatile uint32_t *>(bar+reg)=value;}
+ uint64_t now() {uint64_t tick,ns;clock_get_uptime(&tick);absolutetime_to_nanoseconds(tick,&ns);return ns;}
+};
+static void xelpVideoIRQ(void *bridge,uint64_t *events,uint32_t pending) {
+ auto owner=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(bridge)+0x10);
+ XELPVideoIRQIO io {*reinterpret_cast<volatile uint8_t **>(owner+0x1240)};
+ const auto result=XELPVideoIRQ::drain(io,pending,*events);
+ if(result.error)PANIC("igfx","VCS IRQ identity error=%u physical=%u value=%x",result.error,result.instance,result.identity);
+}
+}
+
 bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
  if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
  // Framebuffer-only mode must never enter the donor accelerator probe.
@@ -12097,6 +12113,21 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				auto loadSite=reinterpret_cast<uint8_t *>(address+0x3AA02);
 				hostOK=hostOK && size>0x3AA47 && !memcmp(loadSite,loadBlock,sizeof(loadBlock));
 				if (hostOK) hostOK=patcher.routeMultiple(index,host,arrsize(host),address,size);
+                // The donor reads VCS0 and VCS2 before acknowledging either.
+                // Gen11+ retains the first valid identity across that selector
+                // change, losing VCS2-only notifications. Keep native dispatch
+                // but drain each pending physical engine before changing it.
+                if(hostOK) {
+                 const char *symbol="__ZN17IGInterruptBridge25readAndClearVCSInterruptsER8IGBitSetILm46EEj";
+                 const uint8_t head[]={0x55,0x48,0x89,0xe5,0x53,0x48,0x83,0xec,0x18};
+                 hostOK=patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size)==address+0x4B210 &&
+                  size>0x4B322 && !memcmp(reinterpret_cast<void *>(address+0x4B210),head,sizeof(head));
+                 patcher.clearError();
+                 KernelPatcher::RouteRequest videoIRQ {symbol,xelpVideoIRQ};
+                 if(hostOK)hostOK=patcher.routeMultiple(index,&videoIRQ,1,address,size);
+                 patcher.clearError();
+                }
+
                 if (hostOK && adlnDetected) {
                  KernelPatcher::RouteRequest wake {"__ZN16IntelAccelerator26SafeForceWakeMultithreadedEbjj",wrapAlderLakeNExecutionWake,orgAlderLakeNExecutionWake};
                  hostOK=patcher.routeMultiple(index,&wake,1,address,size);
