@@ -11,6 +11,12 @@ int main() {
     uint32_t f[]={1,0x3f,0,0,0xe00fa};GTResources r;
     assert(decodeADLPGT(f,r) && r.dss==6 && r.nativeSubslices==12 && r.eus==96 && r.l3Banks==8 && r.urbKiB==512);
     assert(!decodeSmallGT(f,r));
+    // Same 4 DSS, 64 EU and 6 banks. Only the video fuse changes.
+    for (uint32_t video : {1U,4U,5U}) {
+        const uint32_t media[] {1,15,0,0xc0,0xe00ffU ^ video};
+        assert(decodeADLPGT(media,r) && r.dss==4 && r.eus==64 &&
+               r.nativeSubslices==8 && r.l3Banks==6 && r.urbKiB==384);
+    }
     ResourceCases::check(decodeADLPGT);
     assert(!decodeADLPGT(nullptr,r));
     for(unsigned i=0;i<5;++i){auto save=f[i];f[i]=~0U;assert(!decodeADLPGT(f,r));f[i]=save;}

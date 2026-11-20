@@ -244,6 +244,7 @@ private:
  bool display13DPAltProbeReady {},display13DPProbeReady {},display13TCProbeReady {},display13TCDPProbeReady {};
  bool adlpDisplaySelected {};
  bool adlpRenderRequested {};
+ bool adlpPrimaryVCS2 {};
  Display13OutputWiring display13BoardWiring(IOService *);
  unsigned display13PreparedDDI {UINT32_MAX};
  bool prepareDisplay13BootScanout(IOPCIDevice *);
