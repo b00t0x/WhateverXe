@@ -25,7 +25,7 @@ constexpr unsigned kIOReturnSuccess=0;
 struct IORegistryEntry {static IORegistryEntry*getRegistryRoot(){static IORegistryEntry r;return &r;}
  template<class... T>void setProperty(T...){} };
 ''')
-base='#include "kern_display13_handoff.hpp"\n'+base
+base='#include "kern_display13_handoff.hpp"\n#include "kern_display13_panel.hpp"\n'+base
 base=base.replace('return regs.at(reg);','return regs[reg];')
 base=base.replace('struct Context {','''struct Context {
  IOWorkLoop *workLoop=nullptr;AlderLakeN::DisplayReadout displayScratch;Display13FBMemory::Readout firmwarePlane;
@@ -74,6 +74,8 @@ unsigned fault=0,comparisons=0,sinkReads=0;
 unsigned dscReads=0,dscWrites=0,trains=0;
 uint8_t dscEnable=0;
 bool restarting=false,dscReadFails=false,dscWriteFails=false,downstream=false;
+enum Stage { PanelOn, Clocks, Training, Plane, Scaler, Pipe, Brightness };
+std::vector<Stage> lightStages;
 uint8_t *donor=nullptr,*accelerator=nullptr;
 uint32_t XE::wrapDisplay13ReadAUX(void*,uint32_t reg,void *out,uint32_t n) {
  assert(!locked);auto bytes=static_cast<uint8_t*>(out);memset(out,0,n);
@@ -110,9 +112,22 @@ uint32_t XE::wrapDisplay13WriteAUX(void*,uint32_t reg,void *data,uint32_t n) {
 }
 uint32_t trainAfterStop(void *port,void*) {
  assert(!locked && !(dscEnable&1));
+ lightStages.push_back(Training);
  ++trains;
  return XE::wrapDisplay13EnablePort(port);
 }
+uint32_t lightPower(void *,unsigned power) {
+ assert(!locked && power==2);lightStages.push_back(PanelOn);return 0;
+}
+void lightClocks(void *,void *,void *) {assert(!locked);lightStages.push_back(Clocks);}
+void lightPlane(void *,bool) {assert(!locked);lightStages.push_back(Plane);}
+void lightScaler(void *,void *) {assert(!locked);lightStages.push_back(Scaler);}
+void lightPipe(void *,void *,void *,const void *) {assert(!locked);lightStages.push_back(Pipe);}
+void lightBacklight(void *,uint32_t) {assert(!locked);lightStages.push_back(Brightness);}
+void lightPWMWrite(void *,uint64_t reg,uint32_t) {
+ assert(!locked && (reg==0x46140 || reg==0xc7204 || reg==0xc8254 || reg==0xc8250));
+}
+void lightDelay(unsigned us) {assert(!locked && us==10000);}
 bool nativeCompare(void *ctl,void *fb,void *path,void *params,const void*t,void*scaler) {
  assert(!locked);++comparisons;
  if(fault==6)display13FBPower.map->regs[0x46010]=0;
@@ -224,12 +239,23 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
   assert(!dscWrites && !trains && c.bootPanelDSCOffPending);
   downstream=false;
  }
+ const auto lightUp=[&] {
+  lightStages.clear();
+  if(!donor)return XE::wrapDisplay13PortTraining(f.port,nullptr);
+  uintptr_t vtable[0x130/8+1]{};
+  vtable[0x130/8]=reinterpret_cast<uintptr_t>(lightPWMWrite);
+  put(f.access,0,vtable);
+  using LightUp=uint32_t (*)(void *,void *,void *,const void *);
+  return reinterpret_cast<LightUp>(donor+0x5063e)(f.ctl,f.fb,f.path,nullptr);
+ };
  dscWriteFails=true;
- assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
+ assert(lightUp()==kIOReturnNotReady);
+ if(donor)assert((lightStages==std::vector<Stage>{PanelOn,Clocks}));
  assert(dscWrites==1 && !trains && c.bootPanelDSCOffPending && !c.mainLink[ddi].owner);
  dscWriteFails=false;
  if(fault==11 && ddi==1) dscEnable=0,dscReadFails=false; // Native stop already got an ACK.
- assert(!XE::wrapDisplay13PortTraining(f.port,nullptr));
+ assert(!lightUp());
+ if(donor)assert((lightStages==std::vector<Stage>{PanelOn,Clocks,Training,Plane,Scaler,Pipe,Brightness}));
  assert(dscWrites==(fault==11 && ddi==1?1U:2U));
  assert(dscEnable==(fault==3?2:0) && trains==1 && !c.bootPanelDSCOffPending);
  assert(c.mainLink[ddi].owner==reinterpret_cast<uintptr_t>(f.port));
@@ -245,6 +271,20 @@ int main(int argc,char **argv){
   donor=static_cast<uint8_t*>(mmap(nullptr,0x400000,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_ANON|MAP_PRIVATE,-1,0));
   assert(donor!=MAP_FAILED && bytes.size()<0x400000);memcpy(donor,bytes.data(),bytes.size());
   jump(donor+0x30de2,reinterpret_cast<uintptr_t>(noMode));jump(donor+0x4eefc,reinterpret_cast<uintptr_t>(noSDP));
+  // Replay the installed LightUpEDP body with the real training wrapper.
+  // The separate panel-runtime mode exercises the actual patch installer and PPS wrapper.
+  for(const auto &patch:Display13Panel::lightPatches) {
+   assert(!memcmp(donor+patch.offset,patch.before,patch.size));
+   memcpy(donor+patch.offset,patch.after,patch.size);
+  }
+  jump(donor+0x48652,reinterpret_cast<uintptr_t>(lightPower));
+  jump(donor+0x6ccb4,reinterpret_cast<uintptr_t>(lightClocks));
+  jump(donor+0x1ba02,reinterpret_cast<uintptr_t>(XE::wrapDisplay13PortTraining));
+  jump(donor+0x1108,reinterpret_cast<uintptr_t>(lightPlane));
+  jump(donor+0x65fd4,reinterpret_cast<uintptr_t>(lightScaler));
+  jump(donor+0x48bb6,reinterpret_cast<uintptr_t>(lightPipe));
+  jump(donor+0x4a56a,reinterpret_cast<uintptr_t>(lightBacklight));
+  redirect(donor,0x507b1,0x300000,reinterpret_cast<uintptr_t>(lightDelay));
  }
 
  if(argc>2){
