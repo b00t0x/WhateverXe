@@ -17,12 +17,18 @@ root = Path(__file__).resolve().parents[1]
 source = (root/'WhateverXe/kern_xe.cpp').read_text()
 wrapper = source.split('static void xelpVideoIRQ(', 1)[1].split('\n}', 1)[0]
 wrapper = 'static void xelpVideoIRQ('+wrapper+'\n}'
+a=source.index('                // The donor reads VCS0')
+b=source.index('                if (hostOK && adlnDetected)',a)
+installer=source[a:b]
 code = r'''
 #include "kern_xelp_video_irq.hpp"
 #include <cassert>
 #include <vector>
 #include <cstdio>
 #include <stdexcept>
+#include <cstring>
+#include <cstddef>
+using mach_vm_address_t=uintptr_t;
 struct Hardware {
  uint32_t intr[3] {0x110,0,0x111},latched=0;
  unsigned reads=0,acks=0,delay=0,elapsed=0;bool timeout=false;
@@ -44,13 +50,37 @@ struct XELPVideoIRQIO {
 };
 #define PANIC(...) throw std::runtime_error("identity")
 WRAPPER
+static void (*routed)(void *,uint64_t *,uint32_t);
+struct KernelPatcher {
+ struct RouteRequest {
+  const char *symbol;decltype(routed) destination;
+  RouteRequest(const char *s,decltype(routed) d):symbol(s),destination(d){}
+ };
+ template<class T> T solveSymbol(size_t,const char *symbol,uintptr_t a,size_t) {
+  assert(!strcmp(symbol,"__ZN17IGInterruptBridge25readAndClearVCSInterruptsER8IGBitSetILm46EEj"));return T(a+0x4b210);
+ }
+ void clearError(){}
+ bool routeMultiple(size_t,RouteRequest *r,unsigned n,uintptr_t,size_t) {assert(n==1);routed=r->destination;return true;}
+};
+bool install(uintptr_t address,size_t size) {
+ KernelPatcher patcher;size_t index=1;bool hostOK=true;
+ INSTALLER
+ return hostOK;
+}
 int main() {
+ std::vector<uint8_t> donor(0x4b323);
+ const uint8_t head[]={0x55,0x48,0x89,0xe5,0x53,0x48,0x83,0xec,0x18};
+ memcpy(donor.data()+0x4b210,head,sizeof(head));
+ assert(!install(reinterpret_cast<uintptr_t>(donor.data()),0x4b210) && !routed);
+ donor[0x4b210]^=1;assert(!install(reinterpret_cast<uintptr_t>(donor.data()),donor.size()) && !routed);
+ donor[0x4b210]^=1;assert(install(reinterpret_cast<uintptr_t>(donor.data()),donor.size()) && routed);
+
  for(unsigned mask: {0U,1U,4U,5U}) {
   Hardware hw;uint8_t owner[0x1250]={},bridge[0x18]={};
   *reinterpret_cast<void **>(bridge+0x10)=owner;
   *reinterpret_cast<void **>(owner+0x1240)=&hw;
   uint64_t events=1ULL<<6; // An earlier RCS event belongs to native dispatch.
-  xelpVideoIRQ(bridge,&events,mask|0x80000000U); // VECS remains its own consumer.
+  routed(bridge,&events,mask|0x80000000U); // VECS remains its own consumer.
   uint64_t expected=1ULL<<6;
   if(mask&1)expected|=(1ULL<<9)|(1ULL<<15);
   if(mask&4)expected|=(1ULL<<4)|(1ULL<<10)|(1ULL<<16);
@@ -58,7 +88,7 @@ int main() {
   assert(hw.selected==((mask==0)?std::vector<unsigned>{}:mask==1?std::vector<unsigned>{0}:mask==4?std::vector<unsigned>{2}:std::vector<unsigned>{0,2}));
   assert(hw.acks==hw.selected.size());
   // A second request must see a new identity and preserve the same mapping.
-  hw.intr[0]=hw.intr[2]=0x10;events=0;xelpVideoIRQ(bridge,&events,mask);
+  hw.intr[0]=hw.intr[2]=0x10;events=0;routed(bridge,&events,mask);
   assert(events==((mask&1?1ULL<<15:0)|(mask&4?1ULL<<16:0)));
   printf("%u %llu\n",mask,(unsigned long long)expected);
  }
@@ -72,7 +102,7 @@ int main() {
  XELPVideoIRQIO io{reinterpret_cast<volatile uint8_t *>(&delayed)};
  assert(!XELPVideoIRQ::drain(io,4,events).error && delayed.acks==1 && events==(1ULL<<4|1ULL<<10|1ULL<<16));
 }
-'''.replace('WRAPPER', wrapper)
+'''.replace('WRAPPER', wrapper).replace('INSTALLER',installer)
 with tempfile.TemporaryDirectory() as directory:
     directory = Path(directory)
     (directory/'test.cpp').write_text(code)
