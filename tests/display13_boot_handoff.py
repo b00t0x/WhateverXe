@@ -25,12 +25,31 @@ constexpr unsigned kIOReturnSuccess=0;
 struct IORegistryEntry {static IORegistryEntry*getRegistryRoot(){static IORegistryEntry r;return &r;}
  template<class... T>void setProperty(T...){} };
 ''')
-base='#include "kern_display13_handoff.hpp"\n#include "kern_display13_panel.hpp"\n'+base
+base=r'''
+#include <cassert>
+#include "kern_display13_handoff.hpp"
+#include "kern_display13_panel.hpp"
+#include "kern_dsi_panel.hpp"
+#include "kern_dsi_restart.hpp"
+#include "kern_display13_transcoder.hpp"
+#include "kern_xelp_combo_clock.hpp"
+
+// Model the display and Combo clock locks independently.
+struct IORecursiveLock { unsigned depth {}; };
+void IORecursiveLockLock(IORecursiveLock *lock) { ++lock->depth; }
+void IORecursiveLockUnlock(IORecursiveLock *lock) { assert(lock->depth); --lock->depth; }
+void *current_thread() { static int thread; return &thread; }
+void IODelay(unsigned us) { assert(us==8); }
+'''+base
 base=base.replace('return regs.at(reg);','return regs[reg];')
+base=base.replace('struct OSObject {','std::map<const void *,unsigned> objectSizes;\nstruct OSObject {').replace(
+ 'unsigned getClassSize() const{return size;}', 'unsigned getClassSize() const{auto it=objectSizes.find(this);return it==objectSizes.end()?size:it->second;}')
 base=base.replace('struct Context {','''struct Context {
  IOWorkLoop *workLoop=nullptr;AlderLakeN::DisplayReadout displayScratch;Display13FBMemory::Readout firmwarePlane;
  bool bootPanel=true;struct {unsigned refKHz=24000;}clock;
  bool bootPanelDSCOffPending=false;
+ Display13Transcoder::Bindings transcoders;
+ XELP::DSI::Readout bootDSI;
  struct {bool destroyingPath=false;IOService *memoryFramebuffer=nullptr;Display13FBMemory::Readout memory;} pipe[3];
 ''')
 base=base.replace('struct XE {','''struct XE {
@@ -46,6 +65,24 @@ base=base.replace('struct XE {','''struct XE {
  static uint32_t wrapDisplay13WriteAUX(void*,uint32_t,void*,uint32_t);
  static bool display13BootPanelDSCOff(void*,unsigned);
  static uint32_t wrapDisplay13PortTraining(void*,void*);
+ uintptr_t display13DPImage=0,framebufferClockImage=0,tglPortByDDI=0;
+ uintptr_t orgDisplay13TCEnableClocks=0,orgDisplay13TCDisableClocks=0;
+ bool adlsDisplaySelected=false,dsiStopAttempted=false,dsiIRQParked=false,dsiResourcesReady=false;
+ bool tglActive=false;void *tglObservationController=nullptr,*tglPlatformCopy=nullptr;
+ XELP::DSI::Quiesce::Result dsiStop;
+ XELP::DSI::Panel::Shutdown dsiPanelStop;
+ struct {bool sleeping=false,failed=false;XELP::DSI::Restart::State host;} dsiRuntimePower;
+ static bool adlsClockTarget(void*,void*,void*){assert(false);return false;}
+ static bool comboClockTarget(void*,void*,void*);
+ static bool comboClockPower(void*,bool);
+ static uint32_t comboClockRead(void*,unsigned long);
+ static void comboClockWrite(void*,unsigned long,uint32_t);
+ static bool comboBeginClock(void*,void*,bool,bool&,void *other=nullptr);
+ static void comboEndClock();
+ static void comboClockTranslateWrite(void*,unsigned long&,uint32_t&,uintptr_t);
+ static bool display13DeferClock(void*,uint64_t,uint32_t,uintptr_t);
+ static void wrapDisplay13TCEnableClocks(void*,void*,void*,uint32_t*);
+ static void wrapDisplay13TCDisableClocks(void*,void*,void*);
 
  static void wrapAlderLakeNSetupWorkLoop(IOService*,IOWorkLoop*);
  static unsigned wrapDisplay13FBEnableIRQ(IOService*){assert(!locked);return 0;}
@@ -67,18 +104,35 @@ void adlnFault(bool&f,unsigned){f=true;}
 void display13FBPowerRecord(uint64_t*,unsigned,unsigned,const Display13Power::Result&){}
 void adlnPublishPowerRecord(const char*,uint64_t*){}
 '''
-base=base.replace('// FUNCTIONS',boundaries+methods)
+base=base.replace('static bool display13StopTranscoder(void*){assert(false);return false;}',
+                  'static bool display13StopTranscoder(void*);')
+clock_state=re.search(r'struct ComboClockTransaction .*?\} comboClockTransaction;',s,re.S).group()
+deferred_clocks=re.search(r'struct Display13DeferredClock .*?static Display13DeferredClock display13DeferredClocks\[3\];',s,re.S).group()
+clock_methods='\n'.join(fn(x) for x in [
+ 'bool XE::comboClockTarget(', 'bool XE::comboBeginClock(', 'void XE::comboEndClock(',
+ 'void XE::comboClockTranslateWrite(', 'bool XE::display13DeferClock(', 'bool XE::display13StopTranscoder('])
+# Only the Combo branch is executed here. TC's independent backend has its own fixtures.
+combo_frontend='\n'.join(fn('void XE::'+name).split(marker,1)[0]+'\n    assert(false);\n}' for name,marker in [
+ ('wrapDisplay13TCEnableClocks(', '\n    if(!c.lock)return;'),
+ ('wrapDisplay13TCDisableClocks(', '\n    // Native AGDC End')])
+base=base.replace('// FUNCTIONS',boundaries+clock_state+fn('static bool comboClockAccess(')+
+                  deferred_clocks+clock_methods+combo_frontend+methods)
 main=r'''
 void nativeSetup(IOService *controller,IOWorkLoop*loop){assert(!locked);put(controller,0xe00,loop);}
 unsigned fault=0,comparisons=0,sinkReads=0;
-unsigned dscReads=0,dscWrites=0,trains=0;
+unsigned dscReads=0,dscWrites=0,trains=0,nativeDSCWrites=0;
 uint8_t dscEnable=0;
 bool restarting=false,dscReadFails=false,dscWriteFails=false,downstream=false;
+bool nativeDSCWriteFails=false;
 enum Stage { PanelOn, Clocks, Training, Plane, Scaler, Pipe, Brightness };
 std::vector<Stage> lightStages;
+bool replayCleanup=false;
+void *reconstructionPort=nullptr;
+#include "display13_reconstruction_fixture.hpp"
 uint8_t *donor=nullptr,*accelerator=nullptr;
 uint32_t XE::wrapDisplay13ReadAUX(void*,uint32_t reg,void *out,uint32_t n) {
  assert(!locked);auto bytes=static_cast<uint8_t*>(out);memset(out,0,n);
+ AUXCommand command(replayCleanup);
  switch(reg){
  case 0x100:assert(n==3);++sinkReads;bytes[0]=10;bytes[1]=0x84;
   if(fault==1 || (fault==7 && sinkReads>1))bytes[1]=0x82;
@@ -105,6 +159,7 @@ uint32_t XE::wrapDisplay13ReadAUX(void*,uint32_t reg,void *out,uint32_t n) {
 }
 uint32_t XE::wrapDisplay13WriteAUX(void*,uint32_t reg,void *data,uint32_t n) {
  assert(!locked && restarting && reg==0x160 && n==1);
+ AUXCommand command(replayCleanup);
  ++dscWrites;
  if(dscWriteFails)return kIOReturnNotReady;
  dscEnable=*static_cast<uint8_t*>(data);
@@ -117,16 +172,18 @@ uint32_t trainAfterStop(void *port,void*) {
  return XE::wrapDisplay13EnablePort(port);
 }
 uint32_t lightPower(void *,unsigned power) {
- assert(!locked && power==2);lightStages.push_back(PanelOn);return 0;
+ assert(!locked && power==2);lightStages.push_back(PanelOn);
+ if(replayCleanup) {
+  auto &c=display13FBPower;
+  assert(XE::comboClockPower(c.power,true));
+  assert(XE::comboClockPower(c.power,false));
+ }
+ return 0;
 }
-void lightClocks(void *,void *,void *) {assert(!locked);lightStages.push_back(Clocks);}
 void lightPlane(void *,bool) {assert(!locked);lightStages.push_back(Plane);}
 void lightScaler(void *,void *) {assert(!locked);lightStages.push_back(Scaler);}
 void lightPipe(void *,void *,void *,const void *) {assert(!locked);lightStages.push_back(Pipe);}
 void lightBacklight(void *,uint32_t) {assert(!locked);lightStages.push_back(Brightness);}
-void lightPWMWrite(void *,uint64_t reg,uint32_t) {
- assert(!locked && (reg==0x46140 || reg==0xc7204 || reg==0xc8254 || reg==0xc8250));
-}
 void lightDelay(unsigned us) {assert(!locked && us==10000);}
 bool nativeCompare(void *ctl,void *fb,void *path,void *params,const void*t,void*scaler) {
  assert(!locked);++comparisons;
@@ -216,6 +273,7 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
  // Model the native stop and reacquisition around the real port wrappers.
  // Keep the AUX read failure from the mode comparison for the unread case.
  restarting=true;dscReadFails=fault==11;dscWriteFails=false;downstream=false;
+ nativeDSCWriteFails=true;nativeDSCWrites=0;
  dscEnable=fault==11?1:3;dscReads=dscWrites=trains=0;
  state.orgTGLPathLookup=reinterpret_cast<uintptr_t>(+[](void *port)->OSObject* {
   return static_cast<OSObject *>(firstPath(port));
@@ -224,8 +282,21 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
  currentPath=f.path;f.port[0x115]=1;
  assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
  assert(!dscReads && !dscWrites && !trains && c.bootPanelDSCOffPending);
- map.regs[0x70008]=map.regs[0x60400]=map.regs[0x60540]=0;
- assert(!XE::wrapDisplay13DisablePort(f.port) && !objectRefs.count(f.port));
+ if(donor) {
+  replayCleanup=true;
+  setupReconstruction(f,map,ddi,donor);
+  nativeStop(f,donor);
+  assert(nativeDSCWrites==(fault==11?1U:0U));
+  assert(!objectRefs.count(f.port) && c.bootPanelDSCOffPending);
+  assertStopped(f,map,ddi);
+  memcpy(retainedPowerRefs,c.bridge.state.refs,sizeof(retainedPowerRefs));
+  // The standalone preflight controls below borrow DDI power without starting
+  // the PLL. Restore that baseline before replaying the full native modeset.
+  nativeGetDDI(f.port);
+ } else {
+  map.regs[0x70008]=map.regs[0x60400]=map.regs[0x60540]=0;
+  assert(!XE::wrapDisplay13DisablePort(f.port) && !objectRefs.count(f.port));
+ }
  // A previous owner may leave DSC or CMTG active even with the pipe off.
  for(auto reg:{0x60404U,0x6fa88U,0x78004U}) {
   map.regs[reg]=reg==0x60404?8:0x80000000U;
@@ -239,27 +310,44 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
   assert(!dscWrites && !trains && c.bootPanelDSCOffPending);
   downstream=false;
  }
+ if(donor)nativePutDDI(f.port);
  const auto lightUp=[&] {
   lightStages.clear();
   if(!donor)return XE::wrapDisplay13PortTraining(f.port,nullptr);
-  uintptr_t vtable[0x130/8+1]{};
-  vtable[0x130/8]=reinterpret_cast<uintptr_t>(lightPWMWrite);
-  put(f.access,0,vtable);
-  using LightUp=uint32_t (*)(void *,void *,void *,const void *);
-  return reinterpret_cast<LightUp>(donor+0x5063e)(f.ctl,f.fb,f.path,nullptr);
+  alignas(8) uint8_t timing[0xa0]{};
+  using ModeSet=uint32_t (*)(void *,void *,void *,const void *);
+  return reinterpret_cast<ModeSet>(donor+0x4f9d4)(f.ctl,f.fb,f.path,timing);
  };
  dscWriteFails=true;
+ if(fault==11 && ddi==1)nativeDSCWriteFails=false;
  assert(lightUp()==kIOReturnNotReady);
  if(donor)assert((lightStages==std::vector<Stage>{PanelOn,Clocks}));
  assert(dscWrites==1 && !trains && c.bootPanelDSCOffPending && !c.mainLink[ddi].owner);
+ if(donor) {
+  assertStopped(f,map,ddi);
+  assert(!memcmp(retainedPowerRefs,c.bridge.state.refs,sizeof(retainedPowerRefs)));
+  assert(nativeDSCWrites==(fault==11?2U:0U));
+ }
  dscWriteFails=false;
- if(fault==11 && ddi==1) dscEnable=0,dscReadFails=false; // Native stop already got an ACK.
+ if(fault==11 && ddi==1) {
+  if(!donor)dscEnable=0; // The native replay obtained its ACK in disableDisplay.
+  assert(!dscEnable);
+  dscReadFails=false;
+ }
  assert(!lightUp());
  if(donor)assert((lightStages==std::vector<Stage>{PanelOn,Clocks,Training,Plane,Scaler,Pipe,Brightness}));
  assert(dscWrites==(fault==11 && ddi==1?1U:2U));
  assert(dscEnable==(fault==3?2:0) && trains==1 && !c.bootPanelDSCOffPending);
  assert(c.mainLink[ddi].owner==reinterpret_cast<uintptr_t>(f.port));
- assert(!XE::wrapDisplay13DisablePort(f.port));
+ if(donor) {
+  nativeStop(f,donor);
+  assertStopped(f,map,ddi);
+  assert(!memcmp(retainedPowerRefs,c.bridge.state.refs,sizeof(retainedPowerRefs)));
+  replayCleanup=false;
+  state.display13ClockOrderReady=false;
+  // The common caller also tests independent port enable/disable below.
+  nativeGetDDI(f.port);
+ } else assert(!XE::wrapDisplay13DisablePort(f.port));
  assert(!c.mainLink[ddi].owner && !objectRefs.count(f.port));
  restarting=false;
 }
@@ -278,13 +366,13 @@ int main(int argc,char **argv){
    memcpy(donor+patch.offset,patch.after,patch.size);
   }
   jump(donor+0x48652,reinterpret_cast<uintptr_t>(lightPower));
-  jump(donor+0x6ccb4,reinterpret_cast<uintptr_t>(lightClocks));
   jump(donor+0x1ba02,reinterpret_cast<uintptr_t>(XE::wrapDisplay13PortTraining));
   jump(donor+0x1108,reinterpret_cast<uintptr_t>(lightPlane));
   jump(donor+0x65fd4,reinterpret_cast<uintptr_t>(lightScaler));
   jump(donor+0x48bb6,reinterpret_cast<uintptr_t>(lightPipe));
   jump(donor+0x4a56a,reinterpret_cast<uintptr_t>(lightBacklight));
   redirect(donor,0x507b1,0x300000,reinterpret_cast<uintptr_t>(lightDelay));
+  installReconstructionReplay(donor);
  }
 
  if(argc>2){
@@ -294,10 +382,14 @@ int main(int argc,char **argv){
   redirect(accelerator,0x7ef0f,0x300000,reinterpret_cast<uintptr_t>(strncmp));
  }
  for(fault=0;fault<=11;++fault)for(unsigned ddi:{0U,1U})for(unsigned mode:{0U,1U,3U,4U})for(bool foreign:{false,true}) {
-  objectRefs.clear();Fixture f(0,0,ddi);Map map;setup(f,map,ddi,0,4,20,true);
+  objectRefs.clear();objectSizes.clear();realDisable=nullptr;
+  Fixture f(0,0,ddi);Map map;setup(f,map,ddi,0,4,20,true);
   auto &c=display13FBPower;c.bridge.~NativeBridge();new(&c.bridge)Display13Power::NativeBridge;
   c.bootPanelDSCOffPending=false;
-  map.regs[0x45404]=0xfc0f;map.regs[0x45454]=15;
+  map.regs[0x45404]=0xfc0f;
+  // For the error-unwind replay, begin() owns the DDI well before capture.
+  // The remaining handoff cases retain the pre-existing firmware requests.
+  map.regs[0x45454]=donor && (fault==3 || fault==11) ? 0 : 15;
   map.regs[0x45444]=1U<<(2*ddi);map.regs[0x42000]=0x8e380000;
   map.regs[0x60400]=0x82030006|((ddi+1)<<27);map.regs[0x70008]=0xc0000000;
   map.regs[0x64000+ddi*0x100]=0x80000006;map.regs[0x46140]=(ddi+1)<<28;
@@ -354,12 +446,13 @@ int main(int argc,char **argv){
   } else assert(!c.mainLink[ddi].owner&&!objectRefs.count(f.port));
   assert(!locked);
  }
+ if(donor)puts("PASS native eDP modeset error unwind through port and Combo clocks, peer preserved, retry succeeds");
  puts("PASS workloop handoff, link retention, DSC stop/retry before training, same-address tiled ownership and port lease release");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='display13-handoff-') as d:
  p=Path(d);(p/'test.cpp').write_text(base+main)
- subprocess.run(['clang++','-std=c++17','-O1','-g',*(['-arch','x86_64'] if len(sys.argv)>1 else ['-fsanitize=address,undefined','-fno-sanitize-recover=all']),'-I'+str(r/'WhateverXe'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
+ subprocess.run(['clang++','-std=c++17','-O1','-g',*(['-arch','x86_64'] if len(sys.argv)>1 else ['-fsanitize=address,undefined','-fno-sanitize-recover=all']),'-I'+str(r/'WhateverXe'),'-I'+str(r/'tests'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
  args=[]
  if len(sys.argv)>1:
   donor=Path(sys.argv[1]);data=donor.read_bytes()
