@@ -19,9 +19,14 @@ patch_body = source[source.index('bool videoRoutingReady ='):source.index('patch
 selection = next(line.strip() for line in source.splitlines() if 'adlpPrimaryVCS2 = renderReady' in line)
 # Stand in for Lilu's bounded byte replacement only. Compile the production
 # fuse selection, all preconditions, patch sites and post-write checks.
+gt_fixture = (root/'tests/alderlake_n.cpp').read_text()
+io = gt_fixture.split('struct LinearIO',1)[0] + 'struct GTIO' + gt_fixture.split('struct GTIO',1)[1].split('static LinearIO firmware()',1)[0]
+render_gate = next(line.strip() for line in source.splitlines() if 'renderReady=gt.status==' in line)
+boot_gate = next(line.strip() for line in source.splitlines() if 'adlnNativeReady=renderReady' in line)
 adapter = r"""
 #include "kern_alderlake_n.hpp"
 #include <cstring>
+GT_IO
 struct KernelPatcher {
     enum class Error { NoError, Failed };
     struct LookupPatch { void *owner; const uint8_t *from,*to; size_t length,count; };
@@ -34,11 +39,16 @@ struct KernelPatcher {
     }
 };
 extern "C" bool install(uintptr_t address,size_t size,uint32_t mask) {
-    AlderLakeN::GTReadout gt;
-    uint32_t fuses[]={1,15,0,0xc0,0xe00ffU ^ mask};
-    memcpy(gt.fuses,fuses,sizeof(fuses));
-    bool renderReady=XELP::decodeADLPGT(gt.fuses,gt.resources);
-    if(!renderReady) return false;
+    auto io = firmwareGT();
+    io.regs[0x913c]=15; io.regs[0x9134]=0; io.regs[0x9118]=0xc0;
+    io.regs[0x9140]=0xe00ffU ^ mask;
+    uint32_t edram=UINT32_MAX;
+    auto gt=AlderLakeN::readGT(io,true,&edram,XELP::decodeADLPGT);
+    bool renderReady=false,display13BootReady=true,adlnNativeReady=false;
+    RENDER_GATE
+    BOOT_GATE
+    if(!adlnNativeReady) return false;
+    assert(gt.releasedMask==3 && gt.resources.eus==64 && gt.resources.urbKiB==384);
     bool adlpRenderRequested=true,adlpPrimaryVCS2=false,urbReady=true;
     void *currentGraphics=nullptr;
     KernelPatcher patcher;
@@ -46,7 +56,7 @@ extern "C" bool install(uintptr_t address,size_t size,uint32_t mask) {
     PATCH
     return videoRoutingReady;
 }
-""".replace('SELECT',selection).replace('PATCH',patch_body)
+""".replace('GT_IO',io).replace('RENDER_GATE',render_gate).replace('BOOT_GATE',boot_gate).replace('SELECT',selection).replace('PATCH',patch_body)
 tmp = tempfile.TemporaryDirectory()
 directory = Path(tmp.name)
 (directory/'adapter.cpp').write_text(adapter)
@@ -72,6 +82,8 @@ def replay(mask):
     image = mmap.mmap(-1, len(original), prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
     image[:] = original
     base = C.addressof(C.c_char.from_buffer(image))
+    for invalid in (0, 2, 8):
+        assert not install(base,len(image),invalid)
     if mask == 4:
         # A changed donor at any site must prevent admission before the first write.
         for offset in (0x25c8e,0xb09b0,0xbe8a0):
