@@ -30,16 +30,22 @@ base=base.replace('return regs.at(reg);','return regs[reg];')
 base=base.replace('struct Context {','''struct Context {
  IOWorkLoop *workLoop=nullptr;AlderLakeN::DisplayReadout displayScratch;Display13FBMemory::Readout firmwarePlane;
  bool bootPanel=true;struct {unsigned refKHz=24000;}clock;
+ bool bootPanelDSCOffPending=false;
  struct {bool destroyingPath=false;IOService *memoryFramebuffer=nullptr;Display13FBMemory::Readout memory;} pipe[3];
 ''')
 base=base.replace('struct XE {','''struct XE {
  bool display13FBIRQReady=true,display13FBBootHandoffHookReady=true;
  uintptr_t orgAlderLakeNSetupWorkLoop=0,orgBootModeCompare=0,orgBootResourceInit=0,bootModeCaller=0;
+ uintptr_t orgTGLPathLookup=0,orgDisplay13PortTraining=0;
+ bool display13FramingReady=true;
  static bool wrapBootModeCompare(void*,void*,void*,void*,const void*,void*);
  static bool selectBootMode(void*,void*,void*,void*,const void*,void*);
  static void *wrapBootResourceInit(void*,uint32_t,void*);
  static bool display13AUXReady(void*,bool){return true;}
  static uint32_t wrapDisplay13ReadAUX(void*,uint32_t,void*,uint32_t);
+ static uint32_t wrapDisplay13WriteAUX(void*,uint32_t,void*,uint32_t);
+ static bool display13BootPanelDSCOff(void*,unsigned);
+ static uint32_t wrapDisplay13PortTraining(void*,void*);
 
  static void wrapAlderLakeNSetupWorkLoop(IOService*,IOWorkLoop*);
  static unsigned wrapDisplay13FBEnableIRQ(IOService*){assert(!locked);return 0;}
@@ -47,7 +53,7 @@ base=base.replace('struct XE {','''struct XE {
  bool adoptDSIBootPath(IOService*,OSObject*){assert(false);return false;}
 ''')
 base=base.replace('// BINDING',fn('static TGLFBBinding::Readout adlnInspectPathBinding('))
-methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(', 'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(', 'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(', 'void XE::wrapAlderLakeNSetupWorkLoop(', 'bool XE::wrapBootModeCompare(', 'bool XE::selectBootMode(', 'void *XE::wrapBootResourceInit('])
+methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(', 'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(', 'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(', 'void XE::wrapAlderLakeNSetupWorkLoop(', 'bool XE::wrapBootModeCompare(', 'bool XE::selectBootMode(', 'void *XE::wrapBootResourceInit(', 'bool XE::display13BootPanelDSCOff(', 'uint32_t XE::wrapDisplay13PortTraining('])
 boundaries='''
 struct Display13FBBootIO:Display13FBPowerIO {
  bool readable(uint32_t r){return r<0x1000000;}
@@ -65,6 +71,9 @@ base=base.replace('// FUNCTIONS',boundaries+methods)
 main=r'''
 void nativeSetup(IOService *controller,IOWorkLoop*loop){assert(!locked);put(controller,0xe00,loop);}
 unsigned fault=0,comparisons=0,sinkReads=0;
+unsigned dscReads=0,dscWrites=0,trains=0;
+uint8_t dscEnable=0;
+bool restarting=false,dscReadFails=false,dscWriteFails=false,downstream=false;
 uint8_t *donor=nullptr,*accelerator=nullptr;
 uint32_t XE::wrapDisplay13ReadAUX(void*,uint32_t reg,void *out,uint32_t n) {
  assert(!locked);auto bytes=static_cast<uint8_t*>(out);memset(out,0,n);
@@ -77,14 +86,32 @@ uint32_t XE::wrapDisplay13ReadAUX(void*,uint32_t reg,void *out,uint32_t n) {
  case 0:bytes[0]=0x14;break;
  case 0x60:bytes[0]=1;break;
  case 0x160:
+  if(restarting) {
+   ++dscReads;
+   if(dscReadFails)return kIOReturnNotReady;
+   bytes[0]=dscEnable;break;
+  }
   if(fault==11)return kIOReturnNotReady;
   bytes[0]=fault==3;break;
+ case 0x005:assert(restarting && n==1);bytes[0]=downstream;break;
  case 0x10a:bytes[0]=fault==10;break;
  case 0x115:bytes[0]=1;break;
  case 0x12:assert(n==2);bytes[0]=0xbc;bytes[1]=0x34;break; // 13500 * 20 kHz
  default:assert(false);
  }
  return 0;
+}
+uint32_t XE::wrapDisplay13WriteAUX(void*,uint32_t reg,void *data,uint32_t n) {
+ assert(!locked && restarting && reg==0x160 && n==1);
+ ++dscWrites;
+ if(dscWriteFails)return kIOReturnNotReady;
+ dscEnable=*static_cast<uint8_t*>(data);
+ return 0;
+}
+uint32_t trainAfterStop(void *port,void*) {
+ assert(!locked && !(dscEnable&1));
+ ++trains;
+ return XE::wrapDisplay13EnablePort(port);
 }
 bool nativeCompare(void *ctl,void *fb,void *path,void *params,const void*t,void*scaler) {
  assert(!locked);++comparisons;
@@ -164,9 +191,51 @@ void firstMode(Fixture &f,Map &m) {
  bool keep=fault==0 || fault==8;
  assert(full==!keep);
  assert(bool(display13FBPower.firmwareLink)==keep);
+ assert(display13FBPower.bootPanelDSCOffPending==(fault==3 || fault==11));
  if(keep){assert(!memcmp(params,f.path+0x128,sizeof(params)));
   assert(Display13FBMemory::field<uint64_t>(f.fb,0x4358)==270000000);}
  else assert(!memcmp(original,params,sizeof(params)));
+}
+void restartPanel(Fixture &f,Map &map,unsigned ddi) {
+ auto &c=display13FBPower;
+ // Model the native stop and reacquisition around the real port wrappers.
+ // Keep the AUX read failure from the mode comparison for the unread case.
+ restarting=true;dscReadFails=fault==11;dscWriteFails=false;downstream=false;
+ dscEnable=fault==11?1:3;dscReads=dscWrites=trains=0;
+ state.orgTGLPathLookup=reinterpret_cast<uintptr_t>(+[](void *port)->OSObject* {
+  return static_cast<OSObject *>(firstPath(port));
+ });
+ state.orgDisplay13PortTraining=reinterpret_cast<uintptr_t>(trainAfterStop);
+ currentPath=f.path;f.port[0x115]=1;
+ assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
+ assert(!dscReads && !dscWrites && !trains && c.bootPanelDSCOffPending);
+ map.regs[0x70008]=map.regs[0x60400]=map.regs[0x60540]=0;
+ assert(!XE::wrapDisplay13DisablePort(f.port) && !objectRefs.count(f.port));
+ // A previous owner may leave DSC or CMTG active even with the pipe off.
+ for(auto reg:{0x60404U,0x6fa88U,0x78004U}) {
+  map.regs[reg]=reg==0x60404?8:0x80000000U;
+  assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
+  assert(!dscReads && !dscWrites && !trains && c.bootPanelDSCOffPending);
+  map.regs[reg]=0;
+ }
+ if(dscReadFails) {
+  downstream=true;
+  assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
+  assert(!dscWrites && !trains && c.bootPanelDSCOffPending);
+  downstream=false;
+ }
+ dscWriteFails=true;
+ assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
+ assert(dscWrites==1 && !trains && c.bootPanelDSCOffPending && !c.mainLink[ddi].owner);
+ dscWriteFails=false;
+ if(fault==11 && ddi==1) dscEnable=0,dscReadFails=false; // Native stop already got an ACK.
+ assert(!XE::wrapDisplay13PortTraining(f.port,nullptr));
+ assert(dscWrites==(fault==11 && ddi==1?1U:2U));
+ assert(dscEnable==(fault==3?2:0) && trains==1 && !c.bootPanelDSCOffPending);
+ assert(c.mainLink[ddi].owner==reinterpret_cast<uintptr_t>(f.port));
+ assert(!XE::wrapDisplay13DisablePort(f.port));
+ assert(!c.mainLink[ddi].owner && !objectRefs.count(f.port));
+ restarting=false;
 }
 unsigned noMode(void*,int,void*,void*){return 1;}
 bool noSDP(void*,void*,const void*){return false;}
@@ -187,6 +256,7 @@ int main(int argc,char **argv){
  for(fault=0;fault<=11;++fault)for(unsigned ddi:{0U,1U})for(unsigned mode:{0U,1U,3U,4U})for(bool foreign:{false,true}) {
   objectRefs.clear();Fixture f(0,0,ddi);Map map;setup(f,map,ddi,0,4,20,true);
   auto &c=display13FBPower;c.bridge.~NativeBridge();new(&c.bridge)Display13Power::NativeBridge;
+  c.bootPanelDSCOffPending=false;
   map.regs[0x45404]=0xfc0f;map.regs[0x45454]=15;
   map.regs[0x45444]=1U<<(2*ddi);map.regs[0x42000]=0x8e380000;
   map.regs[0x60400]=0x82030006|((ddi+1)<<27);map.regs[0x70008]=0xc0000000;
@@ -235,19 +305,21 @@ int main(int argc,char **argv){
    assert(c.firmwarePlane.status==Display13FBMemory::Status::Unavailable);
    // Native first mode change stops the inherited buffer, then can reacquire
    // the same AUX owner for normal training/enable. Mode0 is not rewritten.
-   assert(!XE::wrapDisplay13DisablePort(f.port));assert(!c.mainLink[ddi].owner);
+   if(c.bootPanelDSCOffPending)restartPanel(f,map,ddi);
+   else assert(!XE::wrapDisplay13DisablePort(f.port));
+   assert(!c.mainLink[ddi].owner);
    assert(!objectRefs.count(f.port));assert(!XE::wrapDisplay13EnablePort(f.port));
    assert(!XE::wrapDisplay13DisablePort(f.port));assert(!objectRefs.count(f.port));
    assert(Display13FBMemory::field<unsigned>(f.port,0x550)==mode);
   } else assert(!c.mainLink[ddi].owner&&!objectRefs.count(f.port));
   assert(!locked);
  }
- puts("PASS production workloop handoff, live link/receiver vs requested mode, one-shot linear resource vs same-address tiled reuse, native port stop/enable");
+ puts("PASS workloop handoff, link retention, DSC stop/retry before training, same-address tiled ownership and port lease release");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='display13-handoff-') as d:
  p=Path(d);(p/'test.cpp').write_text(base+main)
- subprocess.run(['clang++','-std=c++17','-O1','-g',*(['-arch','x86_64'] if len(sys.argv)>1 else ['-fsanitize=address,undefined']),'-I'+str(r/'WhateverXe'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
+ subprocess.run(['clang++','-std=c++17','-O1','-g',*(['-arch','x86_64'] if len(sys.argv)>1 else ['-fsanitize=address,undefined','-fno-sanitize-recover=all']),'-I'+str(r/'WhateverXe'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
  args=[]
  if len(sys.argv)>1:
   donor=Path(sys.argv[1]);data=donor.read_bytes()

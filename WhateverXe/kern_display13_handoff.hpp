@@ -61,7 +61,11 @@ template<class IO> bool stream(IO &io,AlderLakeN::DisplayReadout &scratch,unsign
         AlderLakeN::value(scratch,0x60034,s.dataN);
 }
 
-struct Receiver { uint32_t symbolKHz {}; unsigned lanes {}; bool enhanced {}, alternateReset {}; };
+struct Receiver {
+    uint32_t symbolKHz {};
+    unsigned lanes {};
+    bool enhanced {}, alternateReset {}, needsDSCOff {};
+};
 template<class Read> bool receiver(Read read,unsigned lanes,bool panel,Receiver &sink) {
     uint8_t config[3] {},status[3] {},compression=0;
     if(!read(0x100,config,sizeof(config)) || !read(0x202,status,sizeof(status)) ||
@@ -71,8 +75,13 @@ template<class Read> bool receiver(Read read,unsigned lanes,bool panel,Receiver 
     // DSC_ENABLE is optional. Only query the enable register if supported.
     uint8_t revision=0,cap=0;
     if(!read(0,&revision,1) || revision<0x10 || revision==0xff)return false;
-    if(revision>=0x14 && (!read(0x60,&cap,1) ||
-       ((cap&1) && (!read(0x160,&compression,1) || (compression&1)))))return false;
+    if(revision>=0x14) {
+        if(!read(0x60,&cap,1))return false;
+        if((cap&1) && (!read(0x160,&compression,1) || (compression&1))) {
+            sink.needsDSCOff=true;
+            return false;
+        }
+    }
     uint8_t panelConfig=0;
     if(panel && !read(0x10a,&panelConfig,1))return false;
     uint32_t rate=config[0]*27000U;

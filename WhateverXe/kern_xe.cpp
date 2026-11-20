@@ -4699,6 +4699,7 @@ struct Display13FBPowerContext {
     bool panelFaulted {};
     bool bootPanel {};
     OSObject *firmwareLink {}; // Borrowed from the adopted path. Cleared before port stop.
+    bool bootPanelDSCOffPending {}; // Physical boot panel; survives teardown and a failed AUX retry.
     Display13FBMemory::Readout firmwarePlane; // Complete only while the original slot is eligible.
     bool bootDP {}; // Board protocol captured with the protected boot reference.
     Display13TC::DPRetainedLink tcDPLink[4];
@@ -7248,7 +7249,11 @@ bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *t
         memcpy(params,proposed,sizeof(proposed));
         const uint64_t clock=uint64_t(sink.symbolKHz)*1000;
         memcpy(static_cast<uint8_t *>(fb)+0x4358,&clock,sizeof(clock));
-    } else if(c.firmwareLink==port)c.firmwareLink=nullptr;
+    } else if(c.firmwareLink==port) {
+        if(panel && ddi<2 && (sink.needsDSCOff || confirmed.needsDSCOff))
+            c.bootPanelDSCOffPending=true;
+        c.firmwareLink=nullptr;
+    }
     IOLockUnlock(c.lock);port->release();
     uint32_t record[]={1,ddi,source,trained,compatible,partial,keep,before.symbolKHz,
         sink.symbolKHz,before.lanes(),((wanted>>1)&7)+1};
@@ -7673,6 +7678,58 @@ bool XE::display13TrainingPath(void *path,uint32_t &ddi,uint32_t &pipe) {
  }
  IORecursiveLockUnlock(s->tglPathPoolLock);return found;
 }
+bool XE::display13BootPanelDSCOff(void *port,unsigned ddi) {
+ auto s=callbackXE;auto &c=display13FBPower;
+ // The native modeset owns the path across disableDisplay and LightUpEDP.
+ // At this point PPS and clocks have been enabled, but training has not started.
+ auto path=s->orgTGLPathLookup ?
+  reinterpret_cast<OSObject *(*)(void *)>(s->orgTGLPathLookup)(port) : nullptr;
+ if(!path || path->getMetaClass()->getClassSize()<0x3730)return false;
+ using Display13FBMemory::field;
+ const auto pipe=field<uint32_t>(path,0x3640);
+ if(pipe>=3)return false;
+ const auto stopped=[&] {
+  Display13FBPowerIO power{c.map};
+  if(!c.bootPanelDSCOffPending || ddi!=c.bridge.bootPort || !display13SSTPort(port) ||
+     !display13AUXReady(port,false) || field<void *>(path,0x3648)!=port ||
+     field<uint32_t>(path,0x3640)!=pipe || !c.bridge.outputHeld(power,ddi,pipe))return false;
+  Display13FBSSTIO io{c.map};
+  const auto bank=0x1000*pipe,dss=0x78000+0x200*pipe;
+  return !(io.read(0x70008+bank)&0xc0000000U) && !(io.read(0x60400+bank)&0x80000000U) &&
+   !io.read(0x60404+bank) && !(io.read(0x60540+bank)&0x80000000U) &&
+   !(io.read(0x64000+0x100*ddi)&0x80000000U) &&
+   !(io.read(0x6fa88)&0x80000000U) && !(io.read(dss)&0xf0300000U) && !(io.read(dss+4)&0x80008000U);
+ };
+ IOLockLock(c.lock);const bool ready=stopped();IOLockUnlock(c.lock);
+ bool complete=false;
+ if(ready) {
+  uint8_t enable=0;
+  // Native disableDSCEngine can skip the sink or ignore a failed write.
+  // Preserve other DSC_ENABLE bits if the register is now readable.
+  if(!wrapDisplay13ReadAUX(port,0x160,&enable,1)) {
+   complete=!(enable&1);
+   if(!complete) {
+    enable&=~1U;
+    complete=!wrapDisplay13WriteAUX(port,0x160,&enable,1);
+   }
+  } else {
+   // A directly wired panel has no downstream DSC passthrough to preserve.
+   // With no readback, require the AUX write ACK, as native would on stop.
+   uint8_t downstream=0;
+   enable=0;
+   complete=!wrapDisplay13ReadAUX(port,0x005,&downstream,1) && !(downstream&1) &&
+    !wrapDisplay13WriteAUX(port,0x160,&enable,1);
+  }
+ }
+ IOLockLock(c.lock);
+ complete=complete && stopped();
+ if(complete)c.bootPanelDSCOffPending=false;
+ IOLockUnlock(c.lock);
+ uint32_t record[]={1,ddi,pipe,ready,complete};
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13BootPanelDSCOff",record,sizeof(record));
+ return complete;
+}
+
 uint32_t XE::wrapDisplay13PortTraining(void *port,void *request) {
  auto s=callbackXE;auto &c=display13FBPower;
  if(!s->display13FramingReady || display13HDMIPort(port))
@@ -7680,8 +7737,11 @@ uint32_t XE::wrapDisplay13PortTraining(void *port,void *request) {
  if(!c.lock)return kIOReturnNotReady;
  IOLockLock(c.lock);auto p=display13SSTPort(port);
  const bool valid=p && p[0x115]==1 && !p[0x117] && p[0x10]<=1 && p[0x11A]<=1;
+ const auto ddi=valid ? Display13FBMemory::field<uint32_t>(p,0x120) : UINT32_MAX;
+ const bool needsDSCOff=valid && ddi<2 && ddi==c.bridge.bootPort && c.bootPanelDSCOffPending && !p[0x11c];
  if(valid)p[0x11A]&=p[0x10];
- IOLockUnlock(c.lock);if(!valid)return kIOReturnNotReady;
+ IOLockUnlock(c.lock);
+ if(!valid || (needsDSCOff && !display13BootPanelDSCOff(port,ddi)))return kIOReturnNotReady;
  return FunctionCast(wrapDisplay13PortTraining,s->orgDisplay13PortTraining)(port,request);
 }
 // Deferred native clock writes are per pipe and protected by the display
