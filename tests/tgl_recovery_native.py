@@ -483,15 +483,24 @@ def replay(accelerator, ioaccel, library):
                 following=True
                 # A completion arriving inside native waitForStamp must update
                 # the shared observed cache, as the unpatched caller does.
-                # The hardware model writes only the actual stamp mapping.
+                # Generate a second normal command through the real emitter;
+                # its decoded address/value is the only GPU model write input.
+                io.function('__ZN24IOAccelEventMachineFast214incrementStampEi',None,P,U)(event,index)
+                next_tail=get(ring,0x64)
+                tgl.function('__ZN18IGAccelFIFOChannel18submitStampCommandEv',None,P)(channel)
+                waiting_words=list((U*((get(ring,0x64)-next_tail)//4)).from_buffer(command,next_tail))
+                waiting_hits=[i for i,w in enumerate(waiting_words) if w&0xff800000==0x13000000 and w&0x4000]
+                assert len(waiting_hits)==1 and len(enqueue)==2
+                waiting_stamp=waiting_words[waiting_hits[0]:waiting_hits[0]+5]
+                assert ((waiting_stamp[2]<<32)|(waiting_stamp[1]&~7))==0x100000+index*64
+                assert waiting_stamp[3]==target+2 and get(channel,0x178)==target+2
                 put(event_copy,0,index|((target+2)<<32))
                 put(event,0xf8+24*index,target+1,'I')
                 put(event,0x94,0,'I')
-                control['block']=lambda: (put(stamps,index*64,target+2,'I') or 0)
+                control['block']=lambda: (put(stamps,index*64,waiting_stamp[3],'I') or 0)
                 assert finish(submitter,0)==0
                 assert get(event,0xf8+24*index)==target+2
                 assert get(waits,index*4)==0 and error_calls==([] if outcome=='retired' else [(3,index)])
-                put(stamps,index*64,target+1,'I')
             io.mem[call:call+6]=previous
             native_results.append({'engine':engine,'outcome':outcome,'native_replay':state['exec'],
                                    'reset_failures':get(channel,0x17c),'client_callbacks':len(delivered)-before,
@@ -499,7 +508,7 @@ def replay(accelerator, ioaccel, library):
                                    'async_pending':outcome=='reset_stuck',
                                    'late_retirement_once':outcome=='stamp_missing','following_stamp':following})
             # A following caller does not inherit a fabricated completed value.
-            assert get(stamps,index*64)==(target+1 if outcome!='reset_stuck' else target-1)
+            assert get(stamps,index*64)==(target+2 if outcome!='reset_stuck' else target-1)
     control['block']=None
     # ABI rejection is independent of the OS build/UUID and function placement.
     caller=io.symbols['__ZN15IOAccelContext218finish_fence_eventEj']
