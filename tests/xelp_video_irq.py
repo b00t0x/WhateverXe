@@ -169,13 +169,14 @@ static void tglFBIRQEnd(void *,unsigned){}
 LIFECYCLE
 static std::vector<unsigned> hits;
 static void hit(void *,void *arg){hits.push_back(reinterpret_cast<uintptr_t>(arg));}
-static void bank0(unsigned n,void *,uint64_t *events,uint32_t p){assert(p==0x8011);active->order.push_back(n);*events|=1ULL<<(6+n);}
+static void bank0(unsigned n,void *,uint64_t *events,uint32_t p){assert(p==0x2008011);active->order.push_back(n);*events|=1ULL<<(n==3?36:6+n);}
 static void rcs(void *b,uint64_t *e,uint32_t p){bank0(0,b,e,p);}
 static void ccs(void *b,uint64_t *e,uint32_t p){bank0(1,b,e,p);}
 static void bcs(void *b,uint64_t *e,uint32_t p){bank0(2,b,e,p);}
 static void guc(void *b,uint64_t *e,uint32_t p){bank0(3,b,e,p);}
 static void wake(void *,bool on,unsigned domains){assert(domains==4);if(on)++active->wake;else {assert(active->wake);--active->wake;}}
 static void jump(uint8_t *p,uintptr_t target){const uint8_t h[]={0xff,0x25,0,0,0,0};memcpy(p,h,6);memcpy(p+6,&target,8);}
+static constexpr uint64_t Bank0Events=(1ULL<<6)|(1ULL<<7)|(1ULL<<8)|(1ULL<<36);
 static uint64_t expect(unsigned mask){return (mask&1?((1ULL<<3)|(1ULL<<9)|(1ULL<<15)):0)|(mask&4?((1ULL<<4)|(1ULL<<10)|(1ULL<<16)):0)|(mask&0x80000000U?((1ULL<<5)|(1ULL<<11)|(1ULL<<17)):0);}
 static void checkHits(uint64_t expected){uint64_t got=0;for(auto n:hits){assert(!(got&(1ULL<<n)));got|=1ULL<<n;}assert(got==expected);hits.clear();}
 int main(int argc,char **argv) {
@@ -204,8 +205,8 @@ int main(int argc,char **argv) {
  Hardware unavailable;active=&unavailable;*reinterpret_cast<void **>(owner+0x1240)=&unavailable;failLoop=true;
  XE::wrapTGLHostIRQClassEnable(bridge);assert(!xelpIRQBridge && unavailable.mask[0]==0x5a5a0000);failLoop=false;
  for(unsigned mask:{0U,1U,4U,5U,0x80000000U,0x80000005U}) {
-  Hardware hw;start(hw);hw.bank=mask;hw.bank0=0x8011;
-  process(bridge);checkHits(expect(mask)|0x3c0);assert(!hw.locked && !hw.latch && hw.acks==hw.choices.size());
+  Hardware hw;start(hw);hw.bank=mask;hw.bank0=0x2008011;
+  process(bridge);checkHits(expect(mask)|Bank0Events);assert(!hw.locked && !hw.latch && hw.acks==hw.choices.size());
   assert(hw.order==std::vector<unsigned>({0,1,2,3,4}));
   hw.bank=mask;process(bridge);checkHits(expect(mask));assert(!xelpIRQState.pending);stop();
  }
@@ -214,15 +215,15 @@ int main(int argc,char **argv) {
  // Either engine times out: preserve the acquired peer, unlock the bank,
  // quarantine just the unresolved source and retain its notification for retry.
  for(unsigned failed:{0U,1U,2U}) {
-  Hardware hw;start(hw);hw.bank=0x80000005U;hw.bank0=0x8011;hw.delay[failed]=~0U;
+  Hardware hw;start(hw);hw.bank=0x80000005U;hw.bank0=0x2008011;hw.delay[failed]=~0U;
   hw.mask[0]=0x5a5a0000;hw.mask[1]=0xa5a50000;hw.mask[2]=0x12340000;
-  process(bridge);checkHits(expect(0x80000005U^XELPVideoIRQ::bits[failed])|0x3c0);
+  process(bridge);checkHits(expect(0x80000005U^XELPVideoIRQ::bits[failed])|Bank0Events);
   assert(xelpIRQState.pending==XELPVideoIRQ::bits[failed] && xelpIRQState.timeouts==1 && hw.reads<=103 && !hw.locked);
   assert(hw.mask[failed]==((failed==2?0x12340000U:failed==1?0xa5a50000U:0x5a5a0000U)|0xffff));
   assert(!hw.pending() && xelpIRQTimer->scheduled);
   // Unrelated render traffic cannot postpone an already armed retry.
   const auto arms=xelpIRQTimer->arms;
-  for(unsigned i=0;i<100;++i){hw.bank0=0x8011;process(bridge);checkHits(0x3c0);}
+  for(unsigned i=0;i<100;++i){hw.bank0=0x2008011;process(bridge);checkHits(Bank0Events);}
   assert(xelpIRQTimer->arms==arms);
   // A stuck producer reasserts but cannot storm the parent line.
   hw.bank|=XELPVideoIRQ::bits[failed];assert(!hw.pending());
