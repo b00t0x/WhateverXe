@@ -85,6 +85,8 @@
 #include "kern_tgl_submit_history.hpp"
 #include "kern_tgl_hang_select.hpp"
 #include "kern_tgl_recovery.hpp"
+#include "kern_tgl_reset_poll.hpp"
+#include "kern_tgl_user_wait.hpp"
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
 
@@ -314,7 +316,15 @@ static bool tglBlitDeferredSerialize(void *,void *,OSSerialize *serializer) {
 namespace {
 uint32_t tglRecoveryCalls {}, tglRecoveryReturns {};
 uint64_t tglRecoveryRecords[16][16] {};
+uint64_t tglUserWaitCalls{},tglUserWaitReturns{},tglUserWaitTimeouts{},tglUserWaitDelegates{};
 TGLRecovery::StampOps tglRecoveryStamp {};
+bool tglUserWaitSerialize(void *,void *,OSSerialize *serializer) {
+ uint64_t data[]{1,__atomic_load_n(&tglUserWaitCalls,__ATOMIC_ACQUIRE),
+  __atomic_load_n(&tglUserWaitReturns,__ATOMIC_ACQUIRE),__atomic_load_n(&tglUserWaitTimeouts,__ATOMIC_ACQUIRE),
+  __atomic_load_n(&tglUserWaitDelegates,__ATOMIC_ACQUIRE)};
+ auto out=OSData::withBytes(data,sizeof(data));if(!out)return false;
+ const bool ok=out->serialize(serializer);out->release();return ok;
+}
 bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
 	uint64_t data[2+16*16] {};
 	data[0]=__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE);
@@ -342,6 +352,60 @@ void XE::wrapTGLRecovery(void *channel) {
 		__atomic_store_n(&q[15],1,__ATOMIC_RELEASE);
 	}
 	__atomic_fetch_add(&tglRecoveryReturns,1,__ATOMIC_RELEASE);
+}
+
+uint32_t XE::wrapTGLUserFenceWait(void *events,const uint64_t *event) {
+ auto *s=callbackXE;
+ auto *owner=TGLUserWait::field<void *>(events,0x10);
+ if(!owner || owner!=__atomic_load_n(&s->tglAcceleratorOwner,__ATOMIC_ACQUIRE)) {
+  __atomic_fetch_add(&tglUserWaitDelegates,1,__ATOMIC_RELAXED);
+  using Native=uint32_t (*)(void *,const uint64_t *);
+  return TGLUserWait::field<Native>(TGLUserWait::field<void *>(events,0),0x178)(events,event);
+ }
+ __atomic_fetch_add(&tglUserWaitCalls,1,__ATOMIC_RELAXED);
+ struct IO {
+  mach_vm_address_t signal;
+  uint64_t now(){uint64_t t,ns;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);return ns;}
+  void delay(){IOSleep(1);}
+  uint32_t wait(void *events,int index,uint32_t target,uint32_t *actual) {
+   using Wait=uint32_t (*)(void *,int,uint32_t,uint32_t *);
+   return TGLUserWait::field<Wait>(TGLUserWait::field<void *>(events,0),0x238)(events,index,target,actual);
+  }
+  void error(void *events,int reason,int index) {
+   reinterpret_cast<void (*)(void *,int,int)>(signal)(events,reason,index);
+  }
+ } io{s->hostSignalHardwareError};
+ const auto result=TGLUserWait::finish(io,events,event);
+ if(result==TGLUserWait::Failed)__atomic_fetch_add(&tglUserWaitTimeouts,1,__ATOMIC_RELAXED);
+ __atomic_fetch_add(&tglUserWaitReturns,1,__ATOMIC_RELEASE);
+ return result;
+}
+
+// Native reset has already asserted its domain and saved the context here.
+// Preserve its register restore/replay path on success and its false return /
+// forcewake release path on failure. Neither branch touches completion stamps.
+extern "C" {
+uintptr_t tglResetPollSuccess,tglResetPollFailure;
+bool tglResetPoll(void *ring) {
+    struct IO {
+        volatile uint32_t *bar;
+        uint32_t read(uint32_t reg){return bar[reg/4];}
+        void write(uint32_t reg,uint32_t value){bar[reg/4]=value;}
+        uint64_t now(){uint64_t t,ns;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);return ns;}
+        void delay(){IODelay(10);}
+    } io{TGLRecovery::field<volatile uint32_t *>(ring,0x50)};
+    return TGLResetPoll::wait(io,TGLRecovery::field<uint32_t>(ring,0x70));
+}
+__attribute__((naked,used)) void tglResetPollBridge() {
+    asm volatile(
+        "movq %r12,%rdi\n"
+        "callq _tglResetPoll\n"
+        "testb %al,%al\n"
+        "jz 1f\n"
+        "movq 0x50(%r12),%rax\n"
+        "jmpq *_tglResetPollSuccess(%rip)\n"
+        "1: jmpq *_tglResetPollFailure(%rip)\n");
+}
 }
 
 extern "C" {
@@ -12751,7 +12815,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				const auto submit=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN18IGAccelFIFOChannel18submitStampCommandEv",address,size);
 				// hostOK already qualifies and routes this exact sleep entry. Call
 				// the routed entry, as the native E8 does, not the saved trampoline.
-				recoveryOK=hostOK && orgTGLHostWait && size>0xDF668 && submit==address+0x4C506 &&
+				recoveryOK=hostUserWaitReady && hostOK && orgTGLHostWait && size>0xDF668 && submit==address+0x4C506 &&
 					patcher.solveSymbol<mach_vm_address_t>(index,recovery,address,size)==address+0x4CA1E &&
 					patcher.solveSymbol<mach_vm_address_t>(index,"__ZN20IGHardwareRingBuffer19resetGraphicsEngineEP17IGHardwareContext",address,size)==address+0x43576 &&
 					patcher.solveSymbol<mach_vm_address_t>(index,"__ZN12IGScheduler56resumeEv",address,size)==address+0x3906C &&
@@ -12762,12 +12826,36 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 					!memcmp(reinterpret_cast<void *>(submit),submitHead,sizeof(submitHead));
 				patcher.clearError();
 				if (recoveryOK) {
+					// The native poll loses GDRST bits above bit 7 and can wait
+					// indefinitely. Preserve its exact entry/continuations, including
+					// scratch handling, and use its false exit on an unacknowledged reset.
+					static const uint8_t poll[] {0x4c,0x8d,0x3d,0xff,0x84,0x10,0x00,0x8b,0x88,0x1c,0x94,0x00,0x00,0x0f,0xb6,0xd9,0x8b,0x88,0xc4,0xce,0x00,0x00,0xf6,0xc1,0x01,0x74,0x1d,0xc7,0x80,0x00,0x41,0x00,0x00,0xb1,0xb1,0xf0,0xf0,0xc7,0x80,0x04,0x41,0x00,0x00,0xb2,0xb2,0xf0,0xf0,0x83,0xe1,0xfe,0x89,0x88,0xc4,0xce,0x00,0x00,0x4c,0x89,0xff,0x31,0xf6,0xba,0x0a,0x00,0x00,0x00,0xb9,0xe8,0x03,0x00,0x00,0xe8,0x00,0x00,0x00,0x00,0x31,0xff,0xe8,0x00,0x00,0x00,0x00,0x41,0x85,0x5c,0x24,0x70};
+					const int64_t delta=reinterpret_cast<int64_t>(tglResetPollBridge)-static_cast<int64_t>(address+0x43783);
+					static const uint8_t done[]{0x49,0x8b,0x44,0x24,0x50,0x75,0xa8,0xc7,0x80,0x08,0x4a,0,0,0,0,4,0};
+					// The two imported call displacements are relocated by the kernel.
+					recoveryOK=!memcmp(reinterpret_cast<void *>(address+0x4377e),poll,72) &&
+						!memcmp(reinterpret_cast<void *>(address+0x437ca),poll+76,3) &&
+						!memcmp(reinterpret_cast<void *>(address+0x437d1),poll+83,5) &&
+						!memcmp(reinterpret_cast<void *>(address+0x437d6),done,sizeof(done)) && delta>=INT32_MIN && delta<=INT32_MAX;
+					if(recoveryOK) {
+						tglResetPollSuccess=address+0x437dd;tglResetPollFailure=address+0x4374c;
+						uint8_t branch[5]{0xe9};const auto relative=static_cast<int32_t>(delta);memcpy(branch+1,&relative,4);
+						patcher.routeBlock(address+0x4377e,branch,sizeof(branch));
+						recoveryOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(reinterpret_cast<void *>(address+0x4377e),branch,sizeof(branch));
+					}
+					patcher.clearError();
+				}
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLResetDomainPollReady",recoveryOK);
+				if (recoveryOK) {
 					tglRecoveryStamp={reinterpret_cast<TGLRecovery::SubmitStamp>(submit),reinterpret_cast<TGLRecovery::WaitStamp>(address+0x41FE4)};
 					KernelPatcher::RouteRequest hook[] {{recovery,wrapTGLRecovery,orgTGLRecovery}};
 					recoveryOK=patcher.routeMultiple(index,hook,arrsize(hook),address,size);
 				}
 				if (recoveryOK) if (auto live=OSSerializer::forTarget(nullptr,tglRecoverySerialize)) {
 					IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoveryLive",live);live->release();
+				}
+				if (recoveryOK) if (auto live=OSSerializer::forTarget(nullptr,tglUserWaitSerialize)) {
+					IORegistryEntry::getRegistryRoot()->setProperty("TGLUserFenceWaitLive",live);live->release();
 				}
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
@@ -15022,7 +15110,7 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 
 	auto pci = OSDynamicCast(IOPCIDevice, provider);
 	auto bar = pci ? pci->getDeviceMemoryWithRegister(0x10) : nullptr;
-	callbackXE->tglAcceleratorOwner = that;
+	__atomic_store_n(&callbackXE->tglAcceleratorOwner,that,__ATOMIC_RELEASE);
 	callbackXE->tglAcceleratorBARSize = bar ? bar->getLength() : 0;
 	if (checkKernelArgument("-disablegfxfirmware")) {
   tglHost.startingOwner=that;
@@ -15308,6 +15396,8 @@ void XE::wrapTGLAcceleratorStop(IOService *that,IOService *provider) {
  // Stop collecting before native teardown; the serializer only copies storage.
  // Never clear/reuse records while a pending hook can still finish its pair.
  if (tglHost.owner==that) tglHost.owner=nullptr;
+ if (__atomic_load_n(&callbackXE->tglAcceleratorOwner,__ATOMIC_ACQUIRE)==that)
+  __atomic_store_n(&callbackXE->tglAcceleratorOwner,static_cast<void *>(nullptr),__ATOMIC_RELEASE);
  FunctionCast(wrapTGLAcceleratorStop,callbackXE->orgTGLAcceleratorStop)(that,provider);
  if (__atomic_load_n(&adlnSharedOwner,__ATOMIC_ACQUIRE)==that) {
   __atomic_store_n(&adlnSharedRegistered,false,__ATOMIC_RELEASE);

@@ -3,6 +3,7 @@
 #include "kern_donor.hpp"
 #include <mach/kmod.h>
 #include "kern_host_power_contract.hpp"
+#include "kern_tgl_user_wait.hpp"
 #include "kern_xelp_native_placement.hpp"
 #include <Headers/kern_disasm.hpp>
 #include "kern_xelp_device.hpp"
@@ -21,6 +22,31 @@ static size_t hostFunctionExtent(mach_vm_address_t fn,mach_vm_address_t base,siz
  if(fn<base || fn-base>=size)return 0;
  const auto remaining=size-(fn-base);
  return HostPowerContract::extent(reinterpret_cast<const uint8_t *>(fn),remaining<2048?remaining:2048,hostInstructionSize);
+}
+bool XE::processUserFenceWait(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ if(!tglAcceleratorRequested || !checkKernelArgument("-disablegfxfirmware"))return false;
+ const auto target=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN15IOAccelContext218finish_fence_eventEj",address,size);
+ patcher.clearError();
+ const auto error=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN20IOAccelEventMachine219signalHardwareErrorE15eRestartRequesti",address,size);
+ patcher.clearError();
+ const auto length=hostFunctionExtent(target,address,size);
+ const auto site=length ? TGLUserWait::callSite(reinterpret_cast<const uint8_t *>(target),length,hostInstructionSize) : SIZE_MAX;
+ bool ready=site!=SIZE_MAX && error>=address && error-address<size;
+ if(ready) {
+  const auto call=target+site;
+  const int64_t delta=reinterpret_cast<int64_t>(wrapTGLUserFenceWait)-static_cast<int64_t>(call+5);
+  ready=delta>=INT32_MIN && delta<=INT32_MAX;
+  if(ready) {
+   uint8_t branch[6]{0xe8,0,0,0,0,0x90};const auto relative=static_cast<int32_t>(delta);memcpy(branch+1,&relative,4);
+   hostSignalHardwareError=error;
+   patcher.routeBlock(call,branch,sizeof(branch));
+   ready=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(reinterpret_cast<void *>(call),branch,sizeof(branch));
+   patcher.clearError();
+  }
+ }
+ hostUserWaitReady=ready;
+ IORegistryEntry::getRegistryRoot()->setProperty("TGLUserFenceWaitReady",ready);
+ return ready;
 }
 XeHost *XeHost::callbackHost;
 struct FramebufferViewer : public IOFramebuffer {
@@ -162,6 +188,7 @@ void XeHost::processKext(KernelPatcher &patcher,size_t index,mach_vm_address_t a
   return;
  }
  if(accelFamily.loadIndex==index) {
+  if(!userWaitSeen) {xe.processUserFenceWait(patcher,index,address,size);userWaitSeen=true;}
   if(!systemWakeRecovery || accelSeen)return;
   // Only the first loop of system_will_sleep(false) opens mode changes.
   // Leave its subsequent orphan cleanup and the hardware sleep phase native.
@@ -238,6 +265,7 @@ void XeHost::processKext(KernelPatcher &patcher,size_t index,mach_vm_address_t a
   patcher.clearError();return;
  }
  if(xe.isIntelDonor(index)) {
+  if(!userWaitSeen)processLoadedDependency(patcher,accelFamily);
   if(!dataAccessSeen)processLoadedDependency(patcher,XeDataAccess::dependency());
   if(!surfaceSeen)processLoadedDependency(patcher,surface);
   if(xe.isIntelFramebuffer(index) && xe.requiresIntelProvider() && !providerSeen)

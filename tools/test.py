@@ -106,6 +106,11 @@ def make_jobs(args, root, output):
     if args.accelerator:
         command += ['--donor',str(args.accelerator)]
     jobs.append(Job('xelp_forcewake_irq_native','binary-check',[('script',command)],('accelerator',)))
+    for name,requirements,values in [
+        ('tgl_reset_poll_native',('accelerator',),[args.accelerator]),
+        ('tgl_recovery_native',('accelerator','ioaccel','hde_source'),[args.accelerator,args.ioaccel,args.hde_source])]:
+        command=[sys.executable,str(root/'tests'/(name+'.py'))]+[str(v) for v in values if v is not None]
+        jobs.append(Job(name,'binary-check',[('script',command)],requirements))
     for family, prefix in FAMILIES.items():
         command = [sys.executable,str(root/'tests'/(prefix+'_pmap.py'))]
         if family in args.kernels:
@@ -153,6 +158,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--donor',type=Path)
     parser.add_argument('--accelerator',type=Path)
+    parser.add_argument('--ioaccel',type=Path,help='exact native IOAcceleratorFamily2 for recovery callback replay')
     parser.add_argument('--kernel',action='append',default=[],metavar='FAMILY=PATH')
     parser.add_argument('--host',action='append',type=Path,default=[])
     parser.add_argument('--hde-source',type=Path)
@@ -172,7 +178,7 @@ def main(argv=None):
         if not separator or family not in FAMILIES or family in args.kernels or not Path(path).is_file():
             parser.error('expected unique supported FAMILY=existing-kernel path')
         args.kernels[family] = Path(path).resolve()
-    for key in ['donor','accelerator','hde_source','ccs_records','outer_source','linux_tables','pcode_donor']:
+    for key in ['donor','accelerator','ioaccel','hde_source','ccs_records','outer_source','linux_tables','pcode_donor']:
         value = getattr(args,key)
         if value:
             if not value.is_file():parser.error('--'+key.replace('_','-')+' requires a file')

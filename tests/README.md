@@ -20,6 +20,33 @@ This CPU check does not execute the donor's callback bodies, Lilu installation,
 IOAccel locking, GPU execution or stamp retirement. The exact donor guards and
 an observed live recovery are required at those boundaries.
 
+`tgl_reset_poll_native` executes the production installer, naked bridge and
+bounded full-width GDRST helper inside the fixed TGL reset body. It preserves
+native scratch writes, forcewake release and context-replay/false exits, checks
+the VECS bit above bit 7 and detects timeout, truncation and cleanup mutants.
+MMIO acknowledgement, time/forcewake and the scheduler replay leaf are models;
+this does not establish electrical reset or GPU progress.
+
+`tgl_recovery_native` takes `--accelerator`, `--ioaccel` and `--hde-source`.
+The accepted Big Sur through Tahoe originals execute eventTimeout, FIFO restart,
+diagnosis selection, native stamp resubmission, stamp comparison/deduplication,
+fence notifier/list retirement, the real BlockFence client payload callback and
+the synchronous finish_fence_event caller. It installs the production user-wait
+call-site patch, preserves the native generic/resource wait, and verifies timeout
+return, active-reset retry, late retirement once, a following normal stamp
+submit and foreign-accelerator delegation. Kernel scheduling/locks, forcewake,
+diagnostic report publication, context-image VM setup, electrical execution-list
+submission and normal scheduler enqueue capacity are explicit boundaries.
+The GPU model decodes emitted MI_FLUSH_DW commands before writing stamp memory;
+it never supplies the expected client notification. An observer bounds original
+permanent waits in a child; candidate waits must return IOReturnTimeout with
+native waiter counts cleaned up and asynchronous fences/resources still pending.
+That retained state is not successful recovery, safe device teardown or idle.
+`tgl_user_wait` covers bounded abort and stopped-clock cases without originals.
+Semantic mutants must fail behavioral assertions, including invented completion,
+lost/duplicated error requests and permanent retry. Host operand/timeout-ABI
+changes are refused independently of build metadata/function placement.
+
 Apply these rules to implementation changes and test additions, corrections,
 merges and removals. An existing passing test is not an approved specification.
 The [check inventory](#independent-expectations-and-boundaries) describes selected
