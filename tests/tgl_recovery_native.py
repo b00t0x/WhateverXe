@@ -272,6 +272,17 @@ def replay(accelerator, ioaccel, library, donor_mutant=None):
                 io.callback(None,(P,P,P,U,Q),lambda _,who,text,error,serial:reports.append(error)))
     restart=io.function('__ZN20IOAccelEventMachine215restart_channelEv',None,P)
     finish=io.function('__ZN15IOAccelContext218finish_fence_eventEj',U,P,U)
+    # Preserve the virtual call to the exact timeout routine. A returned
+    # channel transfers responsibility for a halted streamer to FIFO restart.
+    timeout_symbol='__ZN19IGAccelEventMachine12eventTimeoutEi'
+    timeout=tgl.function(timeout_symbol,P,P,U)
+    slots=[off for off in range(0,len(event_vt),8) if get(event_vt,off,'Q')==tgl.ptr(timeout_symbol)]
+    assert len(slots)==1
+    def observe_timeout(machine, idx):
+        selected=timeout(machine,idx)
+        timeout_returns.append((selected,get(mmio,reset_ctl),get(mmio,0x941c)))
+        return selected
+    put(event_vt,slots[0],io.callback(P,(P,U),observe_timeout))
     native_results=[]
     for engine,index,mask in ((1,25,2),(3,36,0x20),(4,44,0x80),(5,52,0x2000)):
         for outcome in ('retired','stamp_missing','reset_stuck'):
@@ -365,16 +376,23 @@ def replay(accelerator, ioaccel, library, donor_mutant=None):
             put(submitter,0x6a8,address(event_copy))
             put(submitter,0x6d8,64,'I')
             state={'time':0}
+            reset_ctl=get(descriptor,0x3d)
+            timeout_returns=[]
+            reset_requests=[]
             def delay():
                 state['time']+=10000
-                # Hardware acknowledges STOP and, except in the fault case,
-                # the selected reset domain. This never changes job stamps.
-                for typ in range(6):
-                    stop=get(tgl.mem,0xd7730+typ*0x79+0x3d)
-                    if get(mmio,stop)&0x10000:
-                        put(mmio,stop,get(mmio,stop)|2,'I')
-                if outcome!='reset_stuck':
-                    put(mmio,0x941c,0,'I')
+                # Model RESET_CTRL write-enable semantics (TGL Vol 2c,
+                # pp1113-1114). READY acknowledges context-switch hold only.
+                request=get(mmio,reset_ctl)
+                if request & 0x10000:
+                    put(mmio,reset_ctl,3 if request & 1 else 0,'I')
+                domain=get(mmio,0x941c)
+                if domain:
+                    if not reset_requests:
+                        reset_requests.append((domain,get(mmio,reset_ctl),len(timeout_returns)))
+                    if outcome!='reset_stuck':
+                        put(mmio,0x941c,0,'I')
+                        put(mmio,reset_ctl,0,'I')  # Hardware reset clears this engine's request.
                 return 0
             control['block']=delay
             library.configure(io.callback(Q,(),lambda:state['time']),io.callback(None,(),delay))
@@ -385,6 +403,7 @@ def replay(accelerator, ioaccel, library, donor_mutant=None):
                 put(event,0x100+24*index,target-2,'I')
                 report_count = len(reports)
                 restart(event)
+                assert not timeout_returns and not reset_requests
                 assert len(reports)==report_count and get(mmio,load_reg)==0
                 assert get(context_image,0x101c)==0x70 and get(f,0xc0)==0
                 put(event,0x100+24*index,target-1,'I')
@@ -393,6 +412,10 @@ def replay(accelerator, ioaccel, library, donor_mutant=None):
             report_count = len(reports)
             restart(event)
             assert len(reports)==report_count+1
+            assert timeout_returns==[(address(channel),3,0)], 'timeout must return the held channel before GDRST'
+            assert reset_requests==[(mask,3,1)], 'FIFO reset must follow the timeout handoff'
+            assert get(mmio,reset_ctl)==(3 if outcome=='reset_stuck' else 0)
+            assert get(mmio,0x941c)==(mask if outcome=='reset_stuck' else 0)
             load = get(mmio,load_reg)
             image_tail = get(context_image,0x101c)
             restart_tail = get(ring,0x64)

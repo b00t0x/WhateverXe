@@ -36,7 +36,11 @@ call-site patch, preserves the native generic/resource wait, and verifies timeou
 return, active-reset retry, late retirement once, a real stamp arriving during
 native wait (including its shared observed-cache writeback), a following normal stamp
 submit and foreign-accelerator delegation. For Compute, the native watchdog
-progress check cancels a stale restart and admits a still-stalled channel.
+progress check cancels a stale restart before the engine halt and admits a still-stalled channel.
+The exact timeout routine returns the affected channel to FIFO while RESET_CTRL
+indicates readiness. The device model clears that hold on an acknowledged
+domain reset and retains it on an unacknowledged one. Neither readiness nor
+the scheduler returning to the running state delivers a pending client fence.
 Compute and media run the donor's beginReset, ring rebuild, updateRingTail,
 endReset, descriptor selection and SQ/LOAD stores into RAM. The output records
 both the command producer's tail and the context image tail after restart.
