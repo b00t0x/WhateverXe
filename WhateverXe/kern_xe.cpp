@@ -11757,9 +11757,13 @@ static void xelpIRQRetry(OSObject *,IOTimerEventSource *) {
  xelpIRQWake(owner,true,4);
  const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
  xelpIRQArmed=false;
- auto io=xelpIRQIO(bridge);uint64_t events=0;
- XELPVideoIRQ::service(io,xelpIRQState,io.read(XELPVideoIRQ::Bank),events,true);
- xelpIRQArm();
+ uint64_t events=0;
+ // Stop can close admission while this callout is acquiring forcewake.
+ if(xelpIRQEnabled) {
+  auto io=xelpIRQIO(bridge);
+  XELPVideoIRQ::service(io,xelpIRQState,io.read(XELPVideoIRQ::Bank),events,true);
+  xelpIRQArm();
+ }
  IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
  // Only identities actually acquired above reach native callbacks. In
  // particular, a retry/timeout never manufactures a stamp or a CSB event.
@@ -11777,6 +11781,8 @@ static bool xelpIRQBind(void *bridge) {
  if(!xelpIRQTimer)return true; // Host IRQ hooks can be used without this installer.
  if(xelpIRQBridge)return xelpIRQBridge==bridge;
  if(xelpIRQLoop->addEventSource(xelpIRQTimer)!=kIOReturnSuccess)return false;
+ // removeEventSource disables the timer. Reattaching it alone cannot deliver a timeout.
+ xelpIRQTimer->enable();
  xelpIRQBridge=static_cast<OSObject *>(bridge);xelpIRQBridge->retain();
  return true;
 }
@@ -11829,8 +11835,10 @@ static void xelpVideoIRQ(void *bridge,uint64_t *events) {
  // Replace the entire bank1 owner, including VECS: a late VCS identity must
  // never be consumed by native's position-based VECS reader (or vice versa).
  const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
- if(master&2)XELPVideoIRQ::service(io,xelpIRQState,io.read(XELPVideoIRQ::Bank),*events,false);
- xelpIRQArm();
+ if((master&2) && xelpIRQEnabled && xelpIRQBridge==bridge) {
+  XELPVideoIRQ::service(io,xelpIRQState,io.read(XELPVideoIRQ::Bank),*events,false);
+  xelpIRQArm();
+ }
  IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
 }
 }

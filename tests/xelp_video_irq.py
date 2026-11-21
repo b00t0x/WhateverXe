@@ -40,6 +40,9 @@ code = r'''
 #include <deque>
 #include <map>
 #include <fstream>
+#include <future>
+#include <functional>
+#include <mutex>
 #include <iterator>
 #include <sys/mman.h>
 #include <stdexcept>
@@ -47,12 +50,14 @@ using mach_vm_address_t=uintptr_t;
 static std::map<void *,int> refs;
 struct OSObject {void retain(){++refs[this];} void release(){--refs[this];}};
 struct IOTimerEventSource;
+static std::mutex timerGate;
+static std::function<void()> duringWake,beforeJoin,duringNativeDisable;
 static bool failLoop=false,failTimer=false,failLock=false;
 struct IOWorkLoop:OSObject {
  static IOWorkLoop *workLoop();
  IOTimerEventSource *source=nullptr;
  int addEventSource(IOTimerEventSource *s){if(failLoop)return 1;source=s;return 0;}
- void removeEventSource(IOTimerEventSource *s){assert(source==s);source=nullptr;}
+ void removeEventSource(IOTimerEventSource *s);
 } loop;
 IOWorkLoop *IOWorkLoop::workLoop(){return &loop;}
 struct IOService:OSObject {IOWorkLoop *getWorkLoop(){assert(false && "native IOAccel gate inversion");return &loop;}};
@@ -71,14 +76,22 @@ struct IORegistryEntry:IOService {
 constexpr int kIOReturnSuccess=0,kIOTimerEventSourceOptionsPriorityWorkLoop=255;
 struct IOTimerEventSource {
  using Action=void (*)(OSObject *,IOTimerEventSource *);
- Action action;unsigned ms=0,arms=0;bool scheduled=false;
+ Action action;unsigned ms=0,arms=0;bool enabled=true,scheduled=false;
  static IOTimerEventSource *timerEventSource(unsigned option,OSObject *,Action a) {
   assert(option==255);if(failTimer)return nullptr;static IOTimerEventSource s{a};return &s;
  }
- int setTimeoutMS(unsigned delay){assert(loop.source==this);ms=delay;++arms;scheduled=true;return 0;}
+ int setTimeoutMS(unsigned delay){assert(loop.source==this);ms=delay;++arms;scheduled=enabled;return 0;}
+ void enable(){enabled=true;}
  void cancelTimeout(){scheduled=false;}
- void fire(){assert(scheduled && loop.source==this);scheduled=false;action(nullptr,this);}
+ void fire(){std::lock_guard<std::mutex> gate(timerGate);assert(scheduled && loop.source==this);scheduled=false;action(nullptr,this);}
 };
+// XNU setWorkLoop(nullptr) disables the timer. Reattaching a source
+// does not enable it; wakeAtTime can return success without scheduling it.
+void IOWorkLoop::removeEventSource(IOTimerEventSource *s) {
+ if(beforeJoin)beforeJoin();
+ std::lock_guard<std::mutex> gate(timerGate);
+ assert(source==s);s->enabled=false;s->scheduled=false;source=nullptr;
+}
 struct IOSimpleLock {bool held=false;};
 static IOSimpleLock *IOSimpleLockAlloc(){static IOSimpleLock l;return failLock?nullptr:&l;}
 static int IOSimpleLockLockDisableInterrupt(IOSimpleLock *l){assert(l && !l->held);l->held=true;return 1;}
@@ -155,7 +168,10 @@ static bool install(uintptr_t address,size_t size) {
  return hostOK;
 }
 static void nativeEnable(void *) {for(auto &m:active->mask)m=0;active->latch=0;}
-static void nativeDisable(void *) {active->stopped=true;}
+static void nativeDisable(void *) {
+ if(duringNativeDisable)duringNativeDisable();
+ active->stopped=true;
+}
 struct XE {
  uintptr_t orgTGLHostIRQClassEnable=(uintptr_t)nativeEnable,orgTGLHostIRQClassDisable=(uintptr_t)nativeDisable;
  void *tglObservationController=nullptr;
@@ -174,7 +190,7 @@ static void rcs(void *b,uint64_t *e,uint32_t p){bank0(0,b,e,p);}
 static void ccs(void *b,uint64_t *e,uint32_t p){bank0(1,b,e,p);}
 static void bcs(void *b,uint64_t *e,uint32_t p){bank0(2,b,e,p);}
 static void guc(void *b,uint64_t *e,uint32_t p){bank0(3,b,e,p);}
-static void wake(void *,bool on,unsigned domains){assert(domains==4);if(on)++active->wake;else {assert(active->wake);--active->wake;}}
+static void wake(void *,bool on,unsigned domains){assert(domains==4);if(on){++active->wake;if(duringWake)duringWake();}else {assert(active->wake);--active->wake;}}
 static void jump(uint8_t *p,uintptr_t target){const uint8_t h[]={0xff,0x25,0,0,0,0};memcpy(p,h,6);memcpy(p+6,&target,8);}
 static constexpr uint64_t Bank0Events=(1ULL<<6)|(1ULL<<7)|(1ULL<<8)|(1ULL<<36);
 static uint64_t expect(unsigned mask){return (mask&1?((1ULL<<3)|(1ULL<<9)|(1ULL<<15)):0)|(mask&4?((1ULL<<4)|(1ULL<<10)|(1ULL<<16)):0)|(mask&0x80000000U?((1ULL<<5)|(1ULL<<11)|(1ULL<<17)):0);}
@@ -263,7 +279,31 @@ int main(int argc,char **argv) {
  // Lifecycle invalidation cancels retry before MMIO becomes unavailable.
  {Hardware hw;start(hw);hw.bank=4;hw.delay[1]=~0U;process(bridge);checkHits(0);stop();
   assert(xelpIRQState.retired==1 && !xelpIRQState.pending);xelpIRQRetry(nullptr,xelpIRQTimer);assert(!hw.wake);
-  hw.stopped=false;hw.delay[1]=0;XE::wrapTGLHostIRQClassEnable(bridge);hw.bank=4;process(bridge);checkHits(expect(4));stop();}
+  hw.stopped=false;XE::wrapTGLHostIRQClassEnable(bridge);hw.bank=4;process(bridge);checkHits(0);
+  assert(xelpIRQState.pending==4 && xelpIRQTimer->scheduled);
+  hw.delay[1]=0;xelpIRQTimer->fire();checkHits(expect(4));assert(!xelpIRQState.pending);stop();}
+ // Forcewake can be in progress on the private loop when class-disable
+ // closes admission. Source removal joins that callback. Donor processInterrupts
+ // still sees bridge+0x8a8 set until the outer disable completes.
+ {Hardware hw;start(hw);hw.bank=4;hw.delay[1]=~0U;process(bridge);checkHits(0);
+  const auto reads=hw.reads,arms=xelpIRQTimer->arms;
+  std::promise<void> inWake,allowReturn;
+  auto release=allowReturn.get_future();
+  duringWake=[&]{inWake.set_value();release.wait();};
+  beforeJoin=[&]{allowReturn.set_value();};
+  duringNativeDisable=[&]{
+   assert(!xelpIRQBridge && !hw.wake);
+   hw.bank0=0x2008011;hw.bank=1;
+   process(bridge);checkHits(Bank0Events);
+   assert(hw.bank==1 && !xelpIRQState.pending);
+  };
+  auto worker=std::async(std::launch::async,[&]{xelpIRQTimer->fire();});
+  inWake.get_future().wait();
+  stop();worker.get();
+  assert(hw.reads==reads && xelpIRQTimer->arms==arms && !xelpIRQArmed);
+  assert(xelpIRQState.retired==1 && xelpIRQState.resolved==0);
+  duringWake={};beforeJoin={};duringNativeDisable={};
+ }
  printf("PASS installer -> native process -> production bank owner -> native service; timer faults/peers/lifecycle\n");
 }
 '''.replace('GLUE', glue).replace('INSTALLER', installer).replace('LIFECYCLE', lifecycle)
@@ -306,3 +346,14 @@ with tempfile.TemporaryDirectory() as directory:
     result=subprocess.run([str(directory/'mutant'),str(donor)],capture_output=True,text=True)
     assert result.returncode and 'native IOAccel gate inversion' in result.stderr,result
     print('DETECTED native_workloop_gate_inversion')
+    for name,old,new,oracle in [
+        ('disabled_after_rebind','xelpIRQTimer->enable();','','xelpIRQTimer->scheduled'),
+        ('retry_after_stop','if(xelpIRQEnabled) {','{','hw.reads==reads'),
+        ('late_bank_after_stop','(master&2) && xelpIRQEnabled && xelpIRQBridge==bridge','master&2','got==expected'),
+    ]:
+        assert code.count(old)==1
+        cpp.write_text(code.replace(old,new))
+        subprocess.run(['clang++','-std=c++17','-I'+str(directory),str(cpp),'-o',str(directory/'mutant')],check=True)
+        result=subprocess.run([str(directory/'mutant'),str(donor)],capture_output=True,text=True,timeout=15)
+        assert result.returncode and oracle in result.stderr,(name,result.stderr)
+        print('DETECTED',name)
