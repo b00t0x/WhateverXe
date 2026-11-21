@@ -193,11 +193,13 @@ int main(int argc,char **argv) {
  jump(image+0x2da26,(uintptr_t)wake);
  static uint64_t cookie=42;auto ptr=&cookie;memcpy(image+0xc8200,&ptr,8);
  assert(!memcmp(image+0xbeb98,"\3\0\0\0\4\0\0\0\17\0\0\0\20\0\0\0\11\0\0\0\12\0\0\0",24));
- alignas(8)uint8_t owner[0x1250]={},bridge[0x900]={};
+ alignas(8)uint8_t owner[0x1310]={},bridge[0x900]={};
  *reinterpret_cast<void **>(bridge+0x10)=owner;bridge[0x8a8]=1;
  for(unsigned n=0;n<46;++n){*reinterpret_cast<void **>(bridge+0xc8+n*32)=(void *)hit;*reinterpret_cast<uintptr_t *>(bridge+0xd8+n*32)=n;}
  auto process=reinterpret_cast<void (*)(void *)>(image+0x4b414);
- auto start=[&](Hardware &hw){active=&hw;*reinterpret_cast<void **>(owner+0x1240)=&hw;xelpIRQState={};XE::wrapTGLHostIRQClassEnable(bridge);assert(xelpIRQEnabled);};
+ auto start=[&](Hardware &hw,unsigned media=5){
+  *reinterpret_cast<uint64_t *>(owner+0x1300)=media==1?0x2f:media==4?0x37:0x3f;
+  active=&hw;*reinterpret_cast<void **>(owner+0x1240)=&hw;xelpIRQState={};XE::wrapTGLHostIRQClassEnable(bridge);assert(xelpIRQEnabled);};
  auto stop=[&](){XE::wrapTGLHostIRQClassDisable(bridge);assert(!xelpIRQBridge && !xelpIRQTimer->scheduled && !loop.source && refs[reinterpret_cast<OSObject *>(bridge)]==0);};
  Hardware unavailable;active=&unavailable;*reinterpret_cast<void **>(owner+0x1240)=&unavailable;failLoop=true;
  XE::wrapTGLHostIRQClassEnable(bridge);assert(!xelpIRQBridge && unavailable.mask[0]==0x5a5a0000);failLoop=false;
@@ -229,6 +231,14 @@ int main(int argc,char **argv) {
   hw.delay[failed]=0;xelpIRQTimer->fire();checkHits(expect(XELPVideoIRQ::bits[failed]));
   assert(!xelpIRQState.pending && !xelpIRQTimer->scheduled && xelpIRQState.resolved==1 && !(hw.mask[failed]&0xffff));
   stop();
+ }
+ // Native getGPUInfo enumeration (also replayed by adlp_video_route_native)
+ // publishes types3/4/5 as 0x2f/0x37/0x3f for physical media masks1/4/5.
+ // A foreign identity from an absent engine must never notify that consumer.
+ for(unsigned media:{1U,4U}) {
+  Hardware hw;start(hw,media);hw.bank=media;
+  hw.stale.push_back(media==1?0x80210111U:0x80010111U);
+  process(bridge);checkHits(expect(media));assert(xelpIRQState.unknown==1 && !xelpIRQState.pending);stop();
  }
  // All pending engines can fail together, then recover independently.
  {Hardware hw;start(hw);hw.bank=0x80000005U;for(auto &d:hw.delay)d=~0U;
@@ -268,6 +278,7 @@ with tempfile.TemporaryDirectory() as directory:
     mutants={
         'lost_pending': ('s.pending|=bits[n];','s.pending|=0;'),
         'wrong_consumer': ('dispatch(actual,identity,events);','dispatch(n,identity,events);'),
+        'absent_engine_consumer': ('if(actual>=0 && !(s.present&bits[actual]))actual=-1;', ''),
         'missing_ack': ('io.write(Identity,Valid);++identities;','++identities;'),
         'unmasked_storm': ('io.read(masks[n])|0xffffU','io.read(masks[n])'),
     }

@@ -11,7 +11,7 @@ constexpr uint32_t Bank=0x19001c,Owned=5U|(1U<<31);
 constexpr uint32_t bits[3]={1,4,1U<<31};
 constexpr uint32_t masks[3]={0x1900a8,0x1900ac,0x1900d0};
 struct State {
-    uint32_t pending {},saved[3] {},delayMS {1};
+    uint32_t pending {},saved[3] {},delayMS {1},present {Owned};
     uint64_t timeouts {},foreign {},unknown {},retries {},resolved {},retired {};
     uint32_t lastIdentity {},lastSelector {};
 };
@@ -55,7 +55,8 @@ template<class IO> void service(IO &io,State &s,uint32_t snapshot,uint64_t &even
             s.lastIdentity=identity;s.lastSelector=bits[n];
             if(!(identity&Valid)) {++s.timeouts;break;}
             io.write(Identity,Valid);++identities;
-            const int actual=slot(identity);
+            int actual=slot(identity);
+            if(actual>=0 && !(s.present&bits[actual]))actual=-1;
             if(actual>=0) {
                 // A late/stale peer identity still belongs to its actual
                 // consumer. Never reinterpret it as the selected engine.

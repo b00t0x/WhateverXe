@@ -11721,7 +11721,14 @@ static void xelpIRQStart(void *bridge) {
  const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
  // Native class-enable clears old IIRs and initializes masks. This is an
  // explicit epoch invalidation, not a successful delivery of pending work.
- XELPVideoIRQ::retire(xelpIRQState);xelpIRQEnabled=true;
+ XELPVideoIRQ::retire(xelpIRQState);
+ // getGPUInfo publishes native engine types3/4/5 at +0x1300. The same
+ // fuse-driven enumeration selects native contexts/rings. A foreign identity
+ // cannot confer ownership on an engine absent from that enumeration.
+ auto owner=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(bridge)+0x10);
+ const auto native=*reinterpret_cast<uint64_t *>(owner+0x1300);
+ xelpIRQState.present=((native&8)?1U:0)|((native&16)?4U:0)|((native&32)?(1U<<31):0);
+ xelpIRQEnabled=true;
  IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
 }
 static void xelpIRQStop(void *bridge) {
