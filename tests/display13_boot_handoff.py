@@ -298,7 +298,7 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
  // Keep the AUX read failure from the mode comparison for the unread case.
  restarting=true;identityFailure=optionalReads=0;dscReadFails=unreadDSC();dscWriteFails=false;downstream=false;
  nativeDSCWriteFails=true;nativeDSCWrites=0;
- dscEnable=unreadDSC()?1:3;dscReads=dscWrites=trains=0;
+ dscEnable=stoppedSink==Supported?(unreadDSC()?1:3):0;dscReads=dscWrites=trains=0;
  state.orgTGLPathLookup=reinterpret_cast<uintptr_t>(+[](void *port)->OSObject* {
   return static_cast<OSObject *>(firstPath(port));
  });
@@ -310,7 +310,7 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
   replayCleanup=true;
   setupReconstruction(f,map,ddi,donor);
   nativeStop(f,donor);
-  assert(nativeDSCWrites==(unreadDSC()?1U:0U));
+  assert(nativeDSCWrites==(unreadDSC() && stoppedSink!=Unsupported && stoppedSink!=Legacy?1U:0U));
   assert(!objectRefs.count(f.port) && c.bootPanelDSCCheckPending);
   assertStopped(f,map,ddi);
   memcpy(retainedPowerRefs,c.bridge.state.refs,sizeof(retainedPowerRefs));
@@ -359,7 +359,7 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
   // These identities come from fresh post-stop AUX replies, independently
   // of the failed pre-stop receiver proof. Optional DSC is never accessed
   // on non-supporting sinks; readable off needs no write either.
-  dscEnable=0;dscReadFails=false;
+  dscReadFails=false;
   assert(!lightUp());
   assert(trains==1 && !dscWrites && !c.bootPanelDSCCheckPending);
   assert(optionalReads==(stoppedSink==AlreadyOff?1U:0U));
