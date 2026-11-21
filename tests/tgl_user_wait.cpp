@@ -29,18 +29,22 @@ int main() {
     IO reached;assert(finish(reached,events,event.data())!=Failed);
     assert(reached.calls==1 && !reached.errors && !reached.delays);
     assert(stamps[36]==11 && event==original); // Native wait is a boundary here.
+    assert(field<uint32_t>(events,0xf8+24*36)==12);
+    field<uint32_t>(events,0xf8+24*36)=11;
     IO timeout;timeout.status=Timeout;
     assert(finish(timeout,events,event.data())==Failed);
     assert(timeout.calls==1 && timeout.errors==1 && timeout.delays==0);
     assert(stamps[36]==11 && field<uint32_t>(events,0xf8+24*36)==11);
     IO reset;reset.aborted=5;
     assert(finish(reset,events,event.data())!=Failed && reset.errors==0 && reset.calls==6);
+    field<uint32_t>(events,0xf8+24*36)=11;
     for(bool stopped:{false,true}) {
         IO permanent;permanent.status=Aborted;permanent.stoppedClock=stopped;
         assert(finish(permanent,events,event.data())==Failed);
         assert(permanent.errors==0 && permanent.calls<5000 && permanent.delays<5000);
         assert(stamps[36]==11 && event==original);
     }
+    field<uint32_t>(events,0xf8+24*36)=11;
     IO unknown;unknown.status=0xe00002c0;
     assert(finish(unknown,events,event.data())==Failed && unknown.errors==0 && unknown.calls==1);
     // Reached peers and wraparound comparisons preserve native admission.

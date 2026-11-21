@@ -33,7 +33,8 @@ diagnosis selection, native stamp resubmission, stamp comparison/deduplication,
 fence notifier/list retirement, the real BlockFence client payload callback and
 the synchronous finish_fence_event caller. It installs the production user-wait
 call-site patch, preserves the native generic/resource wait, and verifies timeout
-return, active-reset retry, late retirement once, a following normal stamp
+return, active-reset retry, late retirement once, a real stamp arriving during
+native wait (including its shared observed-cache writeback), a following normal stamp
 submit and foreign-accelerator delegation. Kernel scheduling/locks, forcewake,
 diagnostic report publication, context-image VM setup, electrical execution-list
 submission and normal scheduler enqueue capacity are explicit boundaries.
@@ -44,7 +45,7 @@ native waiter counts cleaned up and asynchronous fences/resources still pending.
 That retained state is not successful recovery, safe device teardown or idle.
 `tgl_user_wait` covers bounded abort and stopped-clock cases without originals.
 Semantic mutants must fail behavioral assertions, including invented completion,
-lost/duplicated error requests and permanent retry. Host operand/timeout-ABI
+lost/duplicated error requests, discarded native observation and permanent retry. Host operand/timeout-ABI
 changes are refused independently of build metadata/function placement.
 
 Apply these rules to implementation changes and test additions, corrections,

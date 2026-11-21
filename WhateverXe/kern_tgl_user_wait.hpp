@@ -28,8 +28,9 @@ template<class IO> uint32_t finish(IO &io,void *events,const uint64_t *event) {
         // The event is the native caller's validated, locked snapshot. Keep
         // native waitForStamp's registration, comparison and cleanup intact.
         for(;;) {
-            uint32_t actual=0;
-            const auto result=io.wait(events,index,target,&actual);
+            // Native wait writes the actual observation into this shared
+            // cache. A temporary output loses that production side effect.
+            const auto result=io.wait(events,index,target,&cached);
             if(!result)break;
             if(result==Timeout) {
                 io.error(events,3,index); // Native restart request, sleepable context.

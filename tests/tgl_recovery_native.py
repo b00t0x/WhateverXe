@@ -481,6 +481,17 @@ def replay(accelerator, ioaccel, library):
                 put(event_copy,0,index|((target+1)<<32))
                 assert finish(submitter,0)==0 and get(waits,index*4)==0
                 following=True
+                # A completion arriving inside native waitForStamp must update
+                # the shared observed cache, as the unpatched caller does.
+                # The hardware model writes only the actual stamp mapping.
+                put(event_copy,0,index|((target+2)<<32))
+                put(event,0xf8+24*index,target+1,'I')
+                put(event,0x94,0,'I')
+                control['block']=lambda: (put(stamps,index*64,target+2,'I') or 0)
+                assert finish(submitter,0)==0
+                assert get(event,0xf8+24*index)==target+2
+                assert get(waits,index*4)==0 and error_calls==([] if outcome=='retired' else [(3,index)])
+                put(stamps,index*64,target+1,'I')
             io.mem[call:call+6]=previous
             native_results.append({'engine':engine,'outcome':outcome,'native_replay':state['exec'],
                                    'reset_failures':get(channel,0x17c),'client_callbacks':len(delivered)-before,
@@ -519,6 +530,7 @@ if __name__ == '__main__':
         'omit_restart_request':('io.error(events,3,index);','(void)events;'),
         'duplicate_restart_request':('io.error(events,3,index);','io.error(events,3,index);io.error(events,3,index);'),
         'invent_reached_cache':('cached=*pointers[index];','cached=target;'),
+        'discard_observed_cache':('io.wait(events,index,target,&cached)','io.wait(events,index,target,&discarded)'),
         'abort_forever':('result!=Aborted || io.now()-start>=budget || ++aborts>budget/1000000','result!=Aborted'),
     }
     mutant=sys.argv[4] if len(sys.argv)>4 else None
@@ -527,6 +539,7 @@ if __name__ == '__main__':
         headers={}
         if mutant:
             text=(root/'WhateverXe/kern_tgl_user_wait.hpp').read_text()
+            if mutant=='discard_observed_cache':text=text.replace('const auto result=io.wait','uint32_t discarded=0;const auto result=io.wait')
             old,new=mutations[mutant]
             assert old in text, 'mutation anchor missing'
             headers['kern_tgl_user_wait.hpp']=text.replace(old,new)
