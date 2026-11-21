@@ -207,7 +207,7 @@ void setupReconstruction(Fixture &f,Map &map,unsigned ddi,uint8_t *image) {
     put(f.port,0x5b8,ddi?0x6c10cU:0x16210cU);
     put(f.port,0x114,uint8_t(1));
     put(f.port,0x105,uint8_t(1));
-    put(f.ctl,0x1b54,uint8_t(fault==11));
+    put(f.ctl,0x1b54,uint8_t(unreadDSC()));
     put(image,0x138ba8,static_cast<void *>(f.ctl));
     put(f.ctl,0xea8,0U);
     put(f.path,0x154,0x80000000U);

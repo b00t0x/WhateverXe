@@ -64,7 +64,7 @@ template<class IO> bool stream(IO &io,AlderLakeN::DisplayReadout &scratch,unsign
 struct Receiver {
     uint32_t symbolKHz {};
     unsigned lanes {};
-    bool enhanced {}, alternateReset {}, needsDSCOff {};
+    bool enhanced {}, alternateReset {};
 };
 template<class Read> bool receiver(Read read,unsigned lanes,bool panel,Receiver &sink) {
     uint8_t config[3] {},status[3] {},compression=0;
@@ -77,10 +77,7 @@ template<class Read> bool receiver(Read read,unsigned lanes,bool panel,Receiver 
     if(!read(0,&revision,1) || revision<0x10 || revision==0xff)return false;
     if(revision>=0x14) {
         if(!read(0x60,&cap,1))return false;
-        if((cap&1) && (!read(0x160,&compression,1) || (compression&1))) {
-            sink.needsDSCOff=true;
-            return false;
-        }
+        if((cap&1) && (!read(0x160,&compression,1) || (compression&1)))return false;
     }
     uint8_t panelConfig=0;
     if(panel && !read(0x10a,&panelConfig,1))return false;

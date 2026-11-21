@@ -4701,7 +4701,10 @@ struct Display13FBPowerContext {
     bool panelFaulted {};
     bool bootPanel {};
     OSObject *firmwareLink {}; // Borrowed from the adopted path. Cleared before port stop.
-    bool bootPanelDSCOffPending {}; // Physical boot panel; survives teardown and a failed AUX retry.
+    // A physical boot panel carries this obligation independently of the
+    // firmware link's fastset eligibility. Only a stopped plain-link check
+    // consumes it; teardown, unreadable state and native DSC training do not.
+    bool bootPanelDSCCheckPending {};
     Display13FBMemory::Readout firmwarePlane; // Complete only while the original slot is eligible.
     bool bootDP {}; // Board protocol captured with the protected boot reference.
     Display13TC::DPRetainedLink tcDPLink[4];
@@ -7252,8 +7255,6 @@ bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *t
         const uint64_t clock=uint64_t(sink.symbolKHz)*1000;
         memcpy(static_cast<uint8_t *>(fb)+0x4358,&clock,sizeof(clock));
     } else if(c.firmwareLink==port) {
-        if(panel && ddi<2 && (sink.needsDSCOff || confirmed.needsDSCOff))
-            c.bootPanelDSCOffPending=true;
         c.firmwareLink=nullptr;
     }
     IOLockUnlock(c.lock);port->release();
@@ -7692,7 +7693,7 @@ bool XE::display13BootPanelDSCOff(void *port,unsigned ddi) {
  if(pipe>=3)return false;
  const auto stopped=[&] {
   Display13FBPowerIO power{c.map};
-  if(!c.bootPanelDSCOffPending || ddi!=c.bridge.bootPort || !display13SSTPort(port) ||
+  if(!c.bootPanelDSCCheckPending || ddi!=c.bridge.bootPort || !display13SSTPort(port) ||
      !display13AUXReady(port,false) || field<void *>(path,0x3648)!=port ||
      field<uint32_t>(path,0x3640)!=pipe || !c.bridge.outputHeld(power,ddi,pipe))return false;
   Display13FBSSTIO io{c.map};
@@ -7705,27 +7706,34 @@ bool XE::display13BootPanelDSCOff(void *port,unsigned ddi) {
  IOLockLock(c.lock);const bool ready=stopped();IOLockUnlock(c.lock);
  bool complete=false;
  if(ready) {
-  uint8_t enable=0;
-  // Native disableDSCEngine can skip the sink or ignore a failed write.
-  // Preserve other DSC_ENABLE bits if the register is now readable.
-  if(!wrapDisplay13ReadAUX(port,0x160,&enable,1)) {
-   complete=!(enable&1);
-   if(!complete) {
-    enable&=~1U;
-    complete=!wrapDisplay13WriteAUX(port,0x160,&enable,1);
+  // Link retention may have failed before any receiver observation. Do
+  // not infer DSC capability (or an off state) from that missing evidence.
+  uint8_t revision=0,cap=0,enable=0;
+  const bool identified=!wrapDisplay13ReadAUX(port,0,&revision,1) && revision>=0x10 && revision!=0xff;
+  const bool known=identified && (revision<0x14 || !wrapDisplay13ReadAUX(port,0x60,&cap,1));
+  if(known && !(cap&1))complete=true; // Optional register: no read/write on a non-DSC sink.
+  else if(known) {
+   // Native disableDSCEngine can skip the sink or ignore a failed write.
+   // Preserve other DSC_ENABLE bits if the register is now readable.
+   if(!wrapDisplay13ReadAUX(port,0x160,&enable,1)) {
+    complete=!(enable&1);
+    if(!complete) {
+     enable&=~1U;
+     complete=!wrapDisplay13WriteAUX(port,0x160,&enable,1);
+    }
+   } else {
+    // A directly wired panel has no downstream DSC passthrough to preserve.
+    // With no readback, require the AUX write ACK, as native would on stop.
+    uint8_t downstream=0;
+    enable=0;
+    complete=!wrapDisplay13ReadAUX(port,0x005,&downstream,1) && !(downstream&1) &&
+     !wrapDisplay13WriteAUX(port,0x160,&enable,1);
    }
-  } else {
-   // A directly wired panel has no downstream DSC passthrough to preserve.
-   // With no readback, require the AUX write ACK, as native would on stop.
-   uint8_t downstream=0;
-   enable=0;
-   complete=!wrapDisplay13ReadAUX(port,0x005,&downstream,1) && !(downstream&1) &&
-    !wrapDisplay13WriteAUX(port,0x160,&enable,1);
   }
  }
  IOLockLock(c.lock);
  complete=complete && stopped();
- if(complete)c.bootPanelDSCOffPending=false;
+ if(complete)c.bootPanelDSCCheckPending=false;
  IOLockUnlock(c.lock);
  uint32_t record[]={1,ddi,pipe,ready,complete};
  IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13BootPanelDSCOff",record,sizeof(record));
@@ -7740,7 +7748,7 @@ uint32_t XE::wrapDisplay13PortTraining(void *port,void *request) {
  IOLockLock(c.lock);auto p=display13SSTPort(port);
  const bool valid=p && p[0x115]==1 && !p[0x117] && p[0x10]<=1 && p[0x11A]<=1;
  const auto ddi=valid ? Display13FBMemory::field<uint32_t>(p,0x120) : UINT32_MAX;
- const bool needsDSCOff=valid && ddi<2 && ddi==c.bridge.bootPort && c.bootPanelDSCOffPending && !p[0x11c];
+ const bool needsDSCOff=valid && ddi<2 && ddi==c.bridge.bootPort && c.bootPanelDSCCheckPending && !p[0x11c];
  if(valid)p[0x11A]&=p[0x10];
  IOLockUnlock(c.lock);
  if(!valid || (needsDSCOff && !display13BootPanelDSCOff(port,ddi)))return kIOReturnNotReady;
@@ -8805,7 +8813,12 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
                     result=c.bridge.adoptBootPath(reinterpret_cast<uintptr_t>(path),0,ddi);
                     if(result.status==Display13Power::Status::Complete) {
                         c.firmwarePlane=r;
-                        if(dp)c.firmwareLink=port;
+                        if(dp) {
+                            c.firmwareLink=port;
+                            // Adoption owns the next plain-link DSC check, even
+                            // if source/sink state disappears before comparison.
+                            if(c.bootPanel && ddi<2)c.bootPanelDSCCheckPending=true;
+                        }
                     }
                 }
                 else result.status=Display13Power::Status::NotReady;

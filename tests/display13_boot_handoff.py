@@ -47,7 +47,7 @@ base=base.replace('struct OSObject {','std::map<const void *,unsigned> objectSiz
 base=base.replace('struct Context {','''struct Context {
  IOWorkLoop *workLoop=nullptr;AlderLakeN::DisplayReadout displayScratch;Display13FBMemory::Readout firmwarePlane;
  bool bootPanel=true;struct {unsigned refKHz=24000;}clock;
- bool bootPanelDSCOffPending=false;
+ bool bootPanelDSCCheckPending=false;
  Display13Transcoder::Bindings transcoders;
  XELP::DSI::Readout bootDSI;
  struct {bool destroyingPath=false;IOService *memoryFramebuffer=nullptr;Display13FBMemory::Readout memory;} pipe[3];
@@ -119,7 +119,14 @@ base=base.replace('// FUNCTIONS',boundaries+clock_state+fn('static bool comboClo
                   deferred_clocks+clock_methods+combo_frontend+methods)
 main=r'''
 void nativeSetup(IOService *controller,IOWorkLoop*loop){assert(!locked);put(controller,0xe00,loop);}
+// 11 is the original unread-DSC case. 12..20 preserve its same-mode
+// proposal while independently losing alignment, lock, config/readout,
+// source proof, capability/revision, ownership, or the port before comparison.
 unsigned fault=0,comparisons=0,sinkReads=0;
+bool unreadDSC(){return fault>=11;}
+enum Sink { Supported, Unsupported, Legacy, AlreadyOff };
+Sink stoppedSink=Supported;
+unsigned identityFailure=0,optionalReads=0;
 unsigned dscReads=0,dscWrites=0,trains=0,nativeDSCWrites=0;
 uint8_t dscEnable=0;
 bool restarting=false,dscReadFails=false,dscWriteFails=false,downstream=false;
@@ -135,19 +142,30 @@ uint32_t XE::wrapDisplay13ReadAUX(void*,uint32_t reg,void *out,uint32_t n) {
  AUXCommand command(replayCleanup);
  switch(reg){
  case 0x100:assert(n==3);++sinkReads;bytes[0]=10;bytes[1]=0x84;
-  if(fault==1 || (fault==7 && sinkReads>1))bytes[1]=0x82;
+  if(fault==1 || fault==14 || (fault==7 && sinkReads>1))bytes[1]=0x82;
+  if(fault==15)return kIOReturnNotReady;
   if(fault==8)bytes[0]=0;
   break;
- case 0x202:assert(n==3);bytes[0]=bytes[1]=0x77;bytes[2]=fault==2?0:1;break;
- case 0:bytes[0]=0x14;break;
- case 0x60:bytes[0]=1;break;
+ case 0x202:assert(n==3);bytes[0]=bytes[1]=0x77;
+  bytes[2]=(fault==2 || fault==12)?0:1;
+  if(fault==13)bytes[1]=0x76;
+  if(fault==16)return kIOReturnNotReady;
+  break;
+ case 0:
+  if((restarting && identityFailure==1) || (!restarting && fault==19))return kIOReturnNotReady;
+  bytes[0]=restarting && identityFailure==2?0xff:stoppedSink==Legacy?0x12:0x14;break;
+ case 0x60:
+  if((restarting && identityFailure==3) || (!restarting && fault==18))return kIOReturnNotReady;
+  assert(!restarting || stoppedSink!=Legacy);
+  bytes[0]=stoppedSink!=Unsupported;break;
  case 0x160:
+  assert(stoppedSink!=Unsupported && stoppedSink!=Legacy);
   if(restarting) {
-   ++dscReads;
+   ++optionalReads;++dscReads;
    if(dscReadFails)return kIOReturnNotReady;
    bytes[0]=dscEnable;break;
   }
-  if(fault==11)return kIOReturnNotReady;
+  if(unreadDSC())return kIOReturnNotReady;
   bytes[0]=fault==3;break;
  case 0x005:assert(restarting && n==1);bytes[0]=downstream;break;
  case 0x10a:bytes[0]=fault==10;break;
@@ -160,6 +178,7 @@ uint32_t XE::wrapDisplay13ReadAUX(void*,uint32_t reg,void *out,uint32_t n) {
 uint32_t XE::wrapDisplay13WriteAUX(void*,uint32_t reg,void *data,uint32_t n) {
  assert(!locked && restarting && reg==0x160 && n==1);
  AUXCommand command(replayCleanup);
+ assert(stoppedSink!=Unsupported && stoppedSink!=Legacy);
  ++dscWrites;
  if(dscWriteFails)return kIOReturnNotReady;
  dscEnable=*static_cast<uint8_t*>(data);
@@ -249,21 +268,26 @@ void firstMode(Fixture &f,Map &m) {
  params[14]=m.regs[0x60040];params[15]=m.regs[0x60044];
  params[16]=m.regs[0x60030];params[17]=m.regs[0x60034];
  memcpy(f.path+0x128,params,sizeof(params));
- // Case 11 leaves the proposal identical to the cached path. The donor can
- // fastset, but the receiver's current DSC state cannot be established.
- if(fault!=11){params[1]=(params[1]&~0x10eU)|2;params[14]/=2;}
+ // Cases 11..20 retain the same native mode proposal. Link proof alone
+ // changes; unknown DSC must remain a reconstruction responsibility.
+ if(!unreadDSC() || fault==21){params[1]=(params[1]&~0x10eU)|2;params[14]/=2;}
  if(fault==5)params[4]++;
  put(timing,0x28,uint64_t(135000000));put(timing,0x88,uint16_t(1));put(timing,0x8a,uint16_t(2));
  if(fault==9)put(timing,0x28,uint64_t(270000000));
  memcpy(original,params,sizeof(params));sinkReads=comparisons=0;
  // The non-modeset caller must see exactly the unmodified donor plan.
- assert(XE::wrapBootModeCompare(f.ctl,f.fb,f.path,params,timing,nullptr)==(fault!=11));
+ assert(XE::wrapBootModeCompare(f.ctl,f.fb,f.path,params,timing,nullptr)==(!unreadDSC() || fault==21));
  assert(!sinkReads && !memcmp(original,params,sizeof(params)));
+ if(fault==17)m.regs[0x46010]=0; // source proof fails before receiver reads
+ if(fault==20)put(f.path,0x3644,1U); // inherited ownership no longer matches
+ if(fault==21)assert(!XE::wrapDisplay13DisablePort(f.port)); // retire before comparison
  bool full=XE::selectBootMode(f.ctl,f.fb,f.path,params,timing,nullptr);
  bool keep=fault==0 || fault==8;
  assert(full==!keep);
  assert(bool(display13FBPower.firmwareLink)==keep);
- assert(display13FBPower.bootPanelDSCOffPending==(fault==3 || fault==11));
+ assert(display13FBPower.bootPanelDSCCheckPending); // independent of keeping the link
+ if(fault==17)m.regs[0x46010]=0xcc000000;
+ if(fault==20 || fault==21)put(f.path,0x3644,2U);
  if(keep){assert(!memcmp(params,f.path+0x128,sizeof(params)));
   assert(Display13FBMemory::field<uint64_t>(f.fb,0x4358)==270000000);}
  else assert(!memcmp(original,params,sizeof(params)));
@@ -272,22 +296,22 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
  auto &c=display13FBPower;
  // Model the native stop and reacquisition around the real port wrappers.
  // Keep the AUX read failure from the mode comparison for the unread case.
- restarting=true;dscReadFails=fault==11;dscWriteFails=false;downstream=false;
+ restarting=true;identityFailure=optionalReads=0;dscReadFails=unreadDSC();dscWriteFails=false;downstream=false;
  nativeDSCWriteFails=true;nativeDSCWrites=0;
- dscEnable=fault==11?1:3;dscReads=dscWrites=trains=0;
+ dscEnable=unreadDSC()?1:3;dscReads=dscWrites=trains=0;
  state.orgTGLPathLookup=reinterpret_cast<uintptr_t>(+[](void *port)->OSObject* {
   return static_cast<OSObject *>(firstPath(port));
  });
  state.orgDisplay13PortTraining=reinterpret_cast<uintptr_t>(trainAfterStop);
  currentPath=f.path;f.port[0x115]=1;
  assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
- assert(!dscReads && !dscWrites && !trains && c.bootPanelDSCOffPending);
+ assert(!dscReads && !dscWrites && !trains && c.bootPanelDSCCheckPending);
  if(donor) {
   replayCleanup=true;
   setupReconstruction(f,map,ddi,donor);
   nativeStop(f,donor);
-  assert(nativeDSCWrites==(fault==11?1U:0U));
-  assert(!objectRefs.count(f.port) && c.bootPanelDSCOffPending);
+  assert(nativeDSCWrites==(unreadDSC()?1U:0U));
+  assert(!objectRefs.count(f.port) && c.bootPanelDSCCheckPending);
   assertStopped(f,map,ddi);
   memcpy(retainedPowerRefs,c.bridge.state.refs,sizeof(retainedPowerRefs));
   // The standalone preflight controls below borrow DDI power without starting
@@ -301,13 +325,26 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
  for(auto reg:{0x60404U,0x6fa88U,0x78004U}) {
   map.regs[reg]=reg==0x60404?8:0x80000000U;
   assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
-  assert(!dscReads && !dscWrites && !trains && c.bootPanelDSCOffPending);
+  assert(!dscReads && !dscWrites && !trains && c.bootPanelDSCCheckPending);
   map.regs[reg]=0;
  }
- if(dscReadFails) {
+ // Native DSC owns compressed training. It must neither consume the plain
+ // duty nor run WEX DSC-off reads/writes, even with unreadable capability.
+ auto nativeTraining=state.orgDisplay13PortTraining;
+ state.orgDisplay13PortTraining=reinterpret_cast<uintptr_t>(+[](void*,void*)->uint32_t{return 0x1234;});
+ f.port[0x11c]=1;identityFailure=1;
+ assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==0x1234);
+ assert(c.bootPanelDSCCheckPending && !dscReads && !dscWrites);
+ f.port[0x11c]=0;state.orgDisplay13PortTraining=nativeTraining;
+ for(identityFailure=1;identityFailure<=(stoppedSink==Legacy?2U:3U);++identityFailure) {
+  assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
+  assert(!optionalReads && !dscWrites && !trains && c.bootPanelDSCCheckPending);
+ }
+ identityFailure=0;
+ if(stoppedSink==Supported && dscReadFails) {
   downstream=true;
   assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
-  assert(!dscWrites && !trains && c.bootPanelDSCOffPending);
+  assert(!dscWrites && !trains && c.bootPanelDSCCheckPending);
   downstream=false;
  }
  if(donor)nativePutDDI(f.port);
@@ -318,27 +355,41 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
   using ModeSet=uint32_t (*)(void *,void *,void *,const void *);
   return reinterpret_cast<ModeSet>(donor+0x4f9d4)(f.ctl,f.fb,f.path,timing);
  };
+ if(stoppedSink!=Supported) {
+  // These identities come from fresh post-stop AUX replies, independently
+  // of the failed pre-stop receiver proof. Optional DSC is never accessed
+  // on non-supporting sinks; readable off needs no write either.
+  dscEnable=0;dscReadFails=false;
+  assert(!lightUp());
+  assert(trains==1 && !dscWrites && !c.bootPanelDSCCheckPending);
+  assert(optionalReads==(stoppedSink==AlreadyOff?1U:0U));
+ } else {
  dscWriteFails=true;
- if(fault==11 && ddi==1)nativeDSCWriteFails=false;
+ if(unreadDSC() && ddi==1)nativeDSCWriteFails=false;
  assert(lightUp()==kIOReturnNotReady);
  if(donor)assert((lightStages==std::vector<Stage>{PanelOn,Clocks}));
- assert(dscWrites==1 && !trains && c.bootPanelDSCOffPending && !c.mainLink[ddi].owner);
+ assert(dscWrites==1 && !trains && c.bootPanelDSCCheckPending && !c.mainLink[ddi].owner);
  if(donor) {
   assertStopped(f,map,ddi);
   assert(!memcmp(retainedPowerRefs,c.bridge.state.refs,sizeof(retainedPowerRefs)));
-  assert(nativeDSCWrites==(fault==11?2U:0U));
+  assert(nativeDSCWrites==(unreadDSC()?2U:0U));
  }
  dscWriteFails=false;
- if(fault==11 && ddi==1) {
+ if(unreadDSC() && ddi==1) {
   if(!donor)dscEnable=0; // The native replay obtained its ACK in disableDisplay.
   assert(!dscEnable);
   dscReadFails=false;
  }
  assert(!lightUp());
+ assert(dscWrites==(unreadDSC() && ddi==1?1U:2U));
+ assert(dscEnable==(unreadDSC()?0:2) && trains==1 && !c.bootPanelDSCCheckPending);
+ }
  if(donor)assert((lightStages==std::vector<Stage>{PanelOn,Clocks,Training,Plane,Scaler,Pipe,Brightness}));
- assert(dscWrites==(fault==11 && ddi==1?1U:2U));
- assert(dscEnable==(fault==3?2:0) && trains==1 && !c.bootPanelDSCOffPending);
  assert(c.mainLink[ddi].owner==reinterpret_cast<uintptr_t>(f.port));
+ // Duty was discharged once. A later plain training does not repeat checks.
+ const auto reads=optionalReads,writes=dscWrites;
+ assert(!XE::wrapDisplay13PortTraining(f.port,nullptr));
+ assert(optionalReads==reads && dscWrites==writes);
  if(donor) {
   nativeStop(f,donor);
   assertStopped(f,map,ddi);
@@ -381,15 +432,18 @@ int main(int argc,char **argv){
   assert(accelerator!=MAP_FAILED && bytes.size()<0x400000);memcpy(accelerator,bytes.data(),bytes.size());
   redirect(accelerator,0x7ef0f,0x300000,reinterpret_cast<uintptr_t>(strncmp));
  }
- for(fault=0;fault<=11;++fault)for(unsigned ddi:{0U,1U})for(unsigned mode:{0U,1U,3U,4U})for(bool foreign:{false,true}) {
+ for(fault=0;fault<=21;++fault)for(unsigned ddi:{0U,1U})for(unsigned mode:{0U,1U,3U,4U})for(bool foreign:{false,true})
+ for(auto sink:{Supported,Unsupported,Legacy,AlreadyOff}) {
+  if(sink!=Supported && fault!=12 && fault!=0)continue;
+  stoppedSink=sink;
   objectRefs.clear();objectSizes.clear();realDisable=nullptr;
   Fixture f(0,0,ddi);Map map;setup(f,map,ddi,0,4,20,true);
   auto &c=display13FBPower;c.bridge.~NativeBridge();new(&c.bridge)Display13Power::NativeBridge;
-  c.bootPanelDSCOffPending=false;
+  c.bootPanelDSCCheckPending=false;
   map.regs[0x45404]=0xfc0f;
   // For the error-unwind replay, begin() owns the DDI well before capture.
   // The remaining handoff cases retain the pre-existing firmware requests.
-  map.regs[0x45454]=donor && (fault==3 || fault==11) ? 0 : 15;
+  map.regs[0x45454]=donor && (fault!=0 && fault!=8) ? 0 : 15;
   map.regs[0x45444]=1U<<(2*ddi);map.regs[0x42000]=0x8e380000;
   map.regs[0x60400]=0x82030006|((ddi+1)<<27);map.regs[0x70008]=0xc0000000;
   map.regs[0x64000+ddi*0x100]=0x80000006;map.regs[0x46140]=(ddi+1)<<28;
@@ -437,7 +491,7 @@ int main(int argc,char **argv){
    assert(c.firmwarePlane.status==Display13FBMemory::Status::Unavailable);
    // Native first mode change stops the inherited buffer, then can reacquire
    // the same AUX owner for normal training/enable. Mode0 is not rewritten.
-   if(c.bootPanelDSCOffPending)restartPanel(f,map,ddi);
+   if(fault!=0 && fault!=8)restartPanel(f,map,ddi);
    else assert(!XE::wrapDisplay13DisablePort(f.port));
    assert(!c.mainLink[ddi].owner);
    assert(!objectRefs.count(f.port));assert(!XE::wrapDisplay13EnablePort(f.port));
@@ -447,7 +501,7 @@ int main(int argc,char **argv){
   assert(!locked);
  }
  if(donor)puts("PASS native eDP modeset error unwind through port and Combo clocks, peer preserved, retry succeeds");
- puts("PASS workloop handoff, link retention, DSC stop/retry before training, same-address tiled ownership and port lease release");
+ puts("PASS link-loss inputs, non-DSC and unknown sinks, native DSC ownership, fastset and stopped DSC retry; same-address tiling and AUX leases");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='display13-handoff-') as d:
