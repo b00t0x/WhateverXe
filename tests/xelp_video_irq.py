@@ -49,11 +49,13 @@ struct OSObject {void retain(){++refs[this];} void release(){--refs[this];}};
 struct IOTimerEventSource;
 static bool failLoop=false,failTimer=false,failLock=false;
 struct IOWorkLoop:OSObject {
+ static IOWorkLoop *workLoop();
  IOTimerEventSource *source=nullptr;
  int addEventSource(IOTimerEventSource *s){if(failLoop)return 1;source=s;return 0;}
  void removeEventSource(IOTimerEventSource *s){assert(source==s);source=nullptr;}
 } loop;
-struct IOService:OSObject {IOWorkLoop *getWorkLoop(){return &loop;}};
+IOWorkLoop *IOWorkLoop::workLoop(){return &loop;}
+struct IOService:OSObject {IOWorkLoop *getWorkLoop(){assert(false && "native IOAccel gate inversion");return &loop;}};
 struct OSSerialize {};
 struct OSData:OSObject {
  static OSData *withBytes(const void *,size_t){static OSData d;return &d;}
@@ -283,3 +285,12 @@ with tempfile.TemporaryDirectory() as directory:
     result=subprocess.run([str(directory/'mutant'),str(donor)],capture_output=True,text=True)
     assert result.returncode and 'Assertion failed:' in result.stderr,result
     print('DETECTED lost_retry_dispatch')
+    # The observed native GART-collector/stop lock inversion must not return.
+    old='if(xelpIRQLoop->addEventSource(xelpIRQTimer)!=kIOReturnSuccess)return false;'
+    new='if((*reinterpret_cast<IOService **>(static_cast<uint8_t *>(bridge)+0x10))->getWorkLoop()->addEventSource(xelpIRQTimer)!=kIOReturnSuccess)return false;'
+    assert code.count(old)==1
+    cpp.write_text(code.replace(old,new))
+    subprocess.run(['clang++','-std=c++17','-I'+str(directory),str(cpp),'-o',str(directory/'mutant')],check=True)
+    result=subprocess.run([str(directory/'mutant'),str(donor)],capture_output=True,text=True)
+    assert result.returncode and 'native IOAccel gate inversion' in result.stderr,result
+    print('DETECTED native_workloop_gate_inversion')

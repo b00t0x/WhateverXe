@@ -11681,10 +11681,14 @@ static void xelpIRQArm() {
  }
 }
 static void xelpIRQRetry(OSObject *,IOTimerEventSource *) {
- // Workloop callout, never a thread-call touching a detached device. Disable
- // removes this source from the same loop before releasing the bridge.
- if(!xelpIRQEnabled || !xelpIRQBridge)return;
- auto bridge=xelpIRQBridge;
+ // Dedicated WEX loop: native stop holds IOAccel locks that the accelerator
+ // workloop GART collector also needs. Never join that native gate here.
+ // All native leaves below already run on the hardware IRQ path; no sleeping
+ // IOAccel calls are made. Stop joins this source before releasing the bridge.
+ const auto entryPrior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
+ auto bridge=xelpIRQEnabled ? xelpIRQBridge : nullptr;
+ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,entryPrior);
+ if(!bridge)return;
  auto owner=*reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(bridge)+0x10);
  xelpIRQWake(owner,true,4);
  const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
@@ -11702,16 +11706,15 @@ static bool xelpIRQPrepare() {
  if(!xelpIRQLock)xelpIRQLock=IOSimpleLockAlloc();
  if(!xelpIRQTimer)xelpIRQTimer=IOTimerEventSource::timerEventSource(
   kIOTimerEventSourceOptionsPriorityWorkLoop,IORegistryEntry::getRegistryRoot(),xelpIRQRetry);
- return xelpIRQLock && xelpIRQTimer;
+ if(!xelpIRQLoop)xelpIRQLoop=IOWorkLoop::workLoop();
+ return xelpIRQLock && xelpIRQTimer && xelpIRQLoop;
 }
 static bool xelpIRQBind(void *bridge) {
  if(!xelpIRQTimer)return true; // Host IRQ hooks can be used without this installer.
  if(xelpIRQBridge)return xelpIRQBridge==bridge;
- auto owner=*reinterpret_cast<IOService **>(static_cast<uint8_t *>(bridge)+0x10);
- auto loop=owner->getWorkLoop();
- if(!loop || loop->addEventSource(xelpIRQTimer)!=kIOReturnSuccess)return false;
+ if(xelpIRQLoop->addEventSource(xelpIRQTimer)!=kIOReturnSuccess)return false;
  xelpIRQBridge=static_cast<OSObject *>(bridge);xelpIRQBridge->retain();
- xelpIRQLoop=loop;loop->retain();return true;
+ return true;
 }
 static void xelpIRQStart(void *bridge) {
  if(xelpIRQBridge!=bridge)return;
@@ -11734,7 +11737,7 @@ static void xelpIRQStop(void *bridge) {
  XELPVideoIRQ::retire(xelpIRQState);
  IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,finalPrior);
  xelpIRQBridge->release();xelpIRQBridge=nullptr;
- xelpIRQLoop->release();xelpIRQLoop=nullptr;
+ // The private loop, timer and spinlock are plugin-lifetime resources.
 }
 static bool xelpIRQSerialize(void *,void *,OSSerialize *serializer) {
  const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
