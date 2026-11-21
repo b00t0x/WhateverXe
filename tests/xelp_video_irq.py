@@ -1,135 +1,285 @@
-"""Production VCS IRQ entry on a latched identity model, then native dispatch.
+"""Production bank installer/IRQ/timer/lifecycle -> exact native dispatch.
 
-The W1C latch and per-pending-engine selection follow Linux v6.12
-gen11_gt_engine_identity. Apple event numbers come from the exact donor's
-readAndClearVCSInterrupts tables. MMIO timing/IRQ delivery are hardware tests.
+Linux v6.12 gen11_gt_engine_identity/reset_one_iir defines selector/latch/W1C
+and bank-unlock order. Fixed Apple donor tables define native event numbers.
+The MMIO model retains late identities, independently latches a bank snapshot,
+and honors per-engine masks. Timer/gate/forcewake leaves are boundary spies;
+this does not establish electrical IRQ behavior or GPU waiter recovery.
 """
-import ctypes as C
 import hashlib
-import mmap
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
+donor = Path(sys.argv[1]).resolve()
+assert hashlib.sha256(donor.read_bytes()).hexdigest() in {
+    'bd1a21f5e622aadabdab6441f6b5c38ed73fa3053c783fdf0fb7e4b309f273d0',
+    'b4893d74f6a52ba01bcf7c18b019445c61f39b754a7cfab62d9d97ff5b5338a0',
+}
 source = (root/'WhateverXe/kern_xe.cpp').read_text()
-wrapper = source.split('static void xelpVideoIRQ(', 1)[1].split('\n}', 1)[0]
-wrapper = 'static void xelpVideoIRQ('+wrapper+'\n}'
-a=source.index('                // The donor reads VCS0')
-b=source.index('                if (hostOK && adlnDetected)',a)
-installer=source[a:b]
+a = source.index('// XELP video IRQ ownership:')
+b = source.index('\nbool XE::processTGLAccelerator', a)
+glue = source[a:b]
+a = glue.index('struct XELPVideoIRQIO {')
+b = glue.index('\nusing XELPIRQRead', a)
+glue = glue[:a] + glue[b:]
+a = source.index('                // Qualify the complete parent bank owner')
+b = source.index('                if (hostOK && adlnDetected)', a)
+installer = source[a:b]
+a = source.index('void XE::wrapTGLHostIRQClassEnable(')
+b = source.index('\nvoid XE::wrapTGLHostIRQEnable', a)
+lifecycle = source[a:b]
 code = r'''
 #include "kern_xelp_video_irq.hpp"
 #include <cassert>
-#include <vector>
 #include <cstdio>
-#include <stdexcept>
 #include <cstring>
-#include <cstddef>
+#include <vector>
+#include <deque>
+#include <map>
+#include <fstream>
+#include <iterator>
+#include <sys/mman.h>
+#include <stdexcept>
 using mach_vm_address_t=uintptr_t;
-struct Hardware {
- uint32_t intr[3] {0x110,0,0x111},latched=0;
- unsigned reads=0,acks=0,delay=0,elapsed=0;bool timeout=false;
- std::vector<unsigned> selected;
+static std::map<void *,int> refs;
+struct OSObject {void retain(){++refs[this];} void release(){--refs[this];}};
+struct IOTimerEventSource;
+static bool failLoop=false,failTimer=false,failLock=false;
+struct IOWorkLoop:OSObject {
+ IOTimerEventSource *source=nullptr;
+ int addEventSource(IOTimerEventSource *s){if(failLoop)return 1;source=s;return 0;}
+ void removeEventSource(IOTimerEventSource *s){assert(source==s);source=nullptr;}
+} loop;
+struct IOService:OSObject {IOWorkLoop *getWorkLoop(){return &loop;}};
+struct OSSerialize {};
+struct OSData:OSObject {
+ static OSData *withBytes(const void *,size_t){static OSData d;return &d;}
+ bool serialize(OSSerialize *){return true;}
 };
+struct OSSerializer:OSObject {
+ template<class T>static OSSerializer *forTarget(void *,T){static OSSerializer d;return &d;}
+};
+struct IORegistryEntry:IOService {
+ static IORegistryEntry *getRegistryRoot(){static IORegistryEntry d;return &d;}
+ template<class T>void setProperty(const char *,T){}
+};
+constexpr int kIOReturnSuccess=0,kIOTimerEventSourceOptionsPriorityWorkLoop=255;
+struct IOTimerEventSource {
+ using Action=void (*)(OSObject *,IOTimerEventSource *);
+ Action action;unsigned ms=0,arms=0;bool scheduled=false;
+ static IOTimerEventSource *timerEventSource(unsigned option,OSObject *,Action a) {
+  assert(option==255);if(failTimer)return nullptr;static IOTimerEventSource s{a};return &s;
+ }
+ int setTimeoutMS(unsigned delay){assert(loop.source==this);ms=delay;++arms;scheduled=true;return 0;}
+ void cancelTimeout(){scheduled=false;}
+ void fire(){assert(scheduled && loop.source==this);scheduled=false;action(nullptr,this);}
+};
+struct IOSimpleLock {bool held=false;};
+static IOSimpleLock *IOSimpleLockAlloc(){static IOSimpleLock l;return failLock?nullptr:&l;}
+static int IOSimpleLockLockDisableInterrupt(IOSimpleLock *l){assert(l && !l->held);l->held=true;return 1;}
+static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l,int){assert(l->held);l->held=false;}
+#define PANIC(...) throw std::runtime_error("panic")
+#define SYSLOG(...) ((void)0)
+struct Hardware {
+ uint32_t bank=0,bank0=0,latch=0,mask[3]={0x5a5a0000,0xa5a50000,0x12340000};
+ uint32_t intr[3]={0x111,0x111,0x111};
+ unsigned delay[3]={},polls[3]={},reads=0,acks=0,clears=0,wake=0;
+ unsigned selected=0,ns=0,tick=1000;bool locked=false,stopped=false;
+ std::deque<uint32_t> stale;
+ std::vector<unsigned> choices,order;
+ uint32_t pending()const {return bank&~((mask[0]&0xffff)?1U:0)&~((mask[1]&0xffff)?4U:0)&~((mask[2]&0xffff)?0x80000000U:0);}
+};
+static Hardware *active;
 struct XELPVideoIRQIO {
  volatile uint8_t *bar;
- Hardware &hw() {return *reinterpret_cast<Hardware *>(const_cast<uint8_t *>(bar));}
- uint64_t now() {return hw().elapsed++*1000ULL;}
- void write(uint32_t reg,uint32_t v) {
-  auto &h=hw();
-  if(reg==0x190074) {
-   const unsigned i=v==1?0:v==4?2:99;assert(i!=99);h.selected.push_back(i);
-   if(!h.latched)h.latched=0x80010000U|(i<<20)|h.intr[i];
-  } else {assert(reg==0x190064 && v==0x80000000U);h.latched=0;++h.acks;}
+ Hardware &h(){return *reinterpret_cast<Hardware *>(const_cast<uint8_t *>(bar));}
+ uint64_t now(){auto &hw=h();hw.ns+=hw.tick;return hw.ns;}
+ uint32_t read(uint32_t reg) {
+  auto &hw=h();assert(!hw.stopped);
+  if(reg==0x190010)return (hw.bank0?1:0)|(hw.pending()?2:0);
+  if(reg==0x190018)return hw.bank0;
+  if(reg==0x19001c){assert(!hw.locked);hw.locked=true;return hw.pending();}
+  if(reg==0x190064) {
+   ++hw.reads;
+   if(hw.latch)return hw.latch;
+   auto n=hw.selected;
+   if(++hw.polls[n]<=hw.delay[n])return 0;
+   if(!hw.stale.empty()){hw.latch=hw.stale.front();hw.stale.pop_front();}
+   else hw.latch=0x80000000U|((n==2?2:1)<<16)|((n==1?2:0)<<20)|hw.intr[n];
+   return hw.latch;
+  }
+  for(unsigned n=0;n<3;++n)if(reg==XELPVideoIRQ::masks[n])return hw.mask[n];
+  assert(false);return 0;
  }
- uint32_t read(uint32_t reg) {assert(reg==0x190064);auto &h=hw();++h.reads;
-  return h.timeout || h.reads<=h.delay?0:h.latched;}
+ void write(uint32_t reg,uint32_t value) {
+  auto &hw=h();assert(!hw.stopped);
+  if(reg==0x190074) {
+   unsigned n=value==1?0:value==4?1:value==0x80000000U?2:99;
+   assert(n!=99);hw.selected=n;hw.choices.push_back(n);return;
+  }
+  if(reg==0x190064){assert(value==0x80000000U && hw.latch);hw.latch=0;++hw.acks;return;}
+  if(reg==0x19001c){assert(hw.locked);hw.locked=false;hw.bank&=~value;++hw.clears;return;}
+  if(reg==0x190018){hw.order.push_back(4);hw.bank0&=~value;return;}
+  for(unsigned n=0;n<3;++n)if(reg==XELPVideoIRQ::masks[n]){hw.mask[n]=value;return;}
+  assert(false);
+ }
 };
-#define PANIC(...) throw std::runtime_error("identity")
-WRAPPER
-static void (*routed)(void *,uint64_t *,uint32_t);
+GLUE
+static void (*routed)(void *,uint64_t *);
 struct KernelPatcher {
- struct RouteRequest {
-  const char *symbol;decltype(routed) destination;
-  RouteRequest(const char *s,decltype(routed) d):symbol(s),destination(d){}
- };
- template<class T> T solveSymbol(size_t,const char *symbol,uintptr_t a,size_t) {
-  assert(!strcmp(symbol,"__ZN17IGInterruptBridge25readAndClearVCSInterruptsER8IGBitSetILm46EEj"));return T(a+0x4b210);
+ struct RouteRequest {const char *symbol;decltype(routed) destination;
+  RouteRequest(const char *s,decltype(routed) d):symbol(s),destination(d){} };
+ template<class T>T solveSymbol(size_t,const char *s,uintptr_t a,size_t) {
+  const char *names[]={
+   "__ZN17IGInterruptBridge22readAndClearInterruptsER8IGBitSetILm46EE",
+   "__ZN17IGInterruptBridge25readAndClearRCSInterruptsER8IGBitSetILm46EEj",
+   "__ZN17IGInterruptBridge25readAndClearCCSInterruptsER8IGBitSetILm46EEj",
+   "__ZN17IGInterruptBridge25readAndClearBCSInterruptsER8IGBitSetILm46EEj",
+   "__ZN17IGInterruptBridge25readAndClearGuCInterruptsER8IGBitSetILm46EEj",
+   "__ZN17IGInterruptBridge17serviceInterruptsERK8IGBitSetILm46EE",
+   "__ZN16IntelAccelerator22SafeForceWakeInterruptEbj"};
+  unsigned offsets[]={0x4aff0,0x4b0c0,0x4b116,0x4b16c,0x4b1c2,0x4b3a0,0x2da26};
+  for(unsigned i=0;i<7;++i)if(!strcmp(s,names[i]))return T(a+offsets[i]);assert(false);return 0;
  }
  void clearError(){}
- bool routeMultiple(size_t,RouteRequest *r,unsigned n,uintptr_t,size_t) {assert(n==1);routed=r->destination;return true;}
+ bool routeMultiple(size_t,RouteRequest *r,unsigned n,uintptr_t,size_t){assert(n==1);routed=r->destination;return true;}
 };
-bool install(uintptr_t address,size_t size) {
+static bool install(uintptr_t address,size_t size) {
  KernelPatcher patcher;size_t index=1;bool hostOK=true;
  INSTALLER
  return hostOK;
 }
-int main() {
- std::vector<uint8_t> donor(0x4b323);
- const uint8_t head[]={0x55,0x48,0x89,0xe5,0x53,0x48,0x83,0xec,0x18};
- memcpy(donor.data()+0x4b210,head,sizeof(head));
- assert(!install(reinterpret_cast<uintptr_t>(donor.data()),0x4b210) && !routed);
- donor[0x4b210]^=1;assert(!install(reinterpret_cast<uintptr_t>(donor.data()),donor.size()) && !routed);
- donor[0x4b210]^=1;assert(install(reinterpret_cast<uintptr_t>(donor.data()),donor.size()) && routed);
-
- for(unsigned mask: {0U,1U,4U,5U}) {
-  Hardware hw;uint8_t owner[0x1250]={},bridge[0x18]={};
-  *reinterpret_cast<void **>(bridge+0x10)=owner;
-  *reinterpret_cast<void **>(owner+0x1240)=&hw;
-  uint64_t events=1ULL<<6; // An earlier RCS event belongs to native dispatch.
-  routed(bridge,&events,mask|0x80000000U); // VECS remains its own consumer.
-  uint64_t expected=1ULL<<6;
-  if(mask&1)expected|=(1ULL<<9)|(1ULL<<15);
-  if(mask&4)expected|=(1ULL<<4)|(1ULL<<10)|(1ULL<<16);
-  assert(events==expected && !hw.latched);
-  assert(hw.selected==((mask==0)?std::vector<unsigned>{}:mask==1?std::vector<unsigned>{0}:mask==4?std::vector<unsigned>{2}:std::vector<unsigned>{0,2}));
-  assert(hw.acks==hw.selected.size());
-  // A second request must see a new identity and preserve the same mapping.
-  hw.intr[0]=hw.intr[2]=0x10;events=0;routed(bridge,&events,mask);
-  assert(events==((mask&1?1ULL<<15:0)|(mask&4?1ULL<<16:0)));
-  printf("%u %llu\n",mask,(unsigned long long)expected);
+static void nativeEnable(void *) {for(auto &m:active->mask)m=0;active->latch=0;}
+static void nativeDisable(void *) {active->stopped=true;}
+struct XE {
+ uintptr_t orgTGLHostIRQClassEnable=(uintptr_t)nativeEnable,orgTGLHostIRQClassDisable=(uintptr_t)nativeDisable;
+ void *tglObservationController=nullptr;
+ static void wrapTGLHostIRQClassEnable(void *);
+ static void wrapTGLHostIRQClassDisable(void *);
+} xe,*callbackXE=&xe;
+static struct {void *owner=nullptr;}tglHost;
+static void *tglFBIRQBegin(unsigned,void *,uintptr_t,uintptr_t){return nullptr;}
+static void tglFBIRQEnd(void *,unsigned){}
+#define FunctionCast(fn,addr) reinterpret_cast<decltype(&fn)>(addr)
+LIFECYCLE
+static std::vector<unsigned> hits;
+static void hit(void *,void *arg){hits.push_back(reinterpret_cast<uintptr_t>(arg));}
+static void bank0(unsigned n,void *,uint64_t *events,uint32_t p){assert(p==0x8011);active->order.push_back(n);*events|=1ULL<<(6+n);}
+static void rcs(void *b,uint64_t *e,uint32_t p){bank0(0,b,e,p);}
+static void ccs(void *b,uint64_t *e,uint32_t p){bank0(1,b,e,p);}
+static void bcs(void *b,uint64_t *e,uint32_t p){bank0(2,b,e,p);}
+static void guc(void *b,uint64_t *e,uint32_t p){bank0(3,b,e,p);}
+static void wake(void *,bool on,unsigned domains){assert(domains==4);if(on)++active->wake;else {assert(active->wake);--active->wake;}}
+static void jump(uint8_t *p,uintptr_t target){const uint8_t h[]={0xff,0x25,0,0,0,0};memcpy(p,h,6);memcpy(p+6,&target,8);}
+static uint64_t expect(unsigned mask){return (mask&1?((1ULL<<3)|(1ULL<<9)|(1ULL<<15)):0)|(mask&4?((1ULL<<4)|(1ULL<<10)|(1ULL<<16)):0)|(mask&0x80000000U?((1ULL<<5)|(1ULL<<11)|(1ULL<<17)):0);}
+static void checkHits(uint64_t expected){uint64_t got=0;for(auto n:hits){assert(!(got&(1ULL<<n)));got|=1ULL<<n;}assert(got==expected);hits.clear();}
+int main(int argc,char **argv) {
+ assert(argc==2);
+ std::ifstream f(argv[1],std::ios::binary);std::vector<char> original((std::istreambuf_iterator<char>(f)),{});
+ auto image=static_cast<uint8_t *>(mmap(nullptr,original.size(),PROT_READ|PROT_WRITE|PROT_EXEC,MAP_ANON|MAP_PRIVATE,-1,0));assert(image!=MAP_FAILED);memcpy(image,original.data(),original.size());
+ auto base=reinterpret_cast<uintptr_t>(image);
+ assert(!install(base,0x4b480) && !routed);
+ image[0x4b0af]^=1;assert(!install(base,original.size()) && !routed);image[0x4b0af]^=1;
+ failLock=true;assert(!install(base,original.size()) && !routed);failLock=false;xelpIRQTimer=nullptr;
+ failTimer=true;assert(!install(base,original.size()) && !routed);failTimer=false;
+ assert(install(base,original.size()) && routed);
+ jump(image+0x4aff0,(uintptr_t)routed);
+ jump(image+0x4b0c0,(uintptr_t)rcs);jump(image+0x4b116,(uintptr_t)ccs);jump(image+0x4b16c,(uintptr_t)bcs);jump(image+0x4b1c2,(uintptr_t)guc);
+ jump(image+0x2da26,(uintptr_t)wake);
+ static uint64_t cookie=42;auto ptr=&cookie;memcpy(image+0xc8200,&ptr,8);
+ assert(!memcmp(image+0xbeb98,"\3\0\0\0\4\0\0\0\17\0\0\0\20\0\0\0\11\0\0\0\12\0\0\0",24));
+ alignas(8)uint8_t owner[0x1250]={},bridge[0x900]={};
+ *reinterpret_cast<void **>(bridge+0x10)=owner;bridge[0x8a8]=1;
+ for(unsigned n=0;n<46;++n){*reinterpret_cast<void **>(bridge+0xc8+n*32)=(void *)hit;*reinterpret_cast<uintptr_t *>(bridge+0xd8+n*32)=n;}
+ auto process=reinterpret_cast<void (*)(void *)>(image+0x4b414);
+ auto start=[&](Hardware &hw){active=&hw;*reinterpret_cast<void **>(owner+0x1240)=&hw;xelpIRQState={};XE::wrapTGLHostIRQClassEnable(bridge);assert(xelpIRQEnabled);};
+ auto stop=[&](){XE::wrapTGLHostIRQClassDisable(bridge);assert(!xelpIRQBridge && !xelpIRQTimer->scheduled && !loop.source && refs[reinterpret_cast<OSObject *>(bridge)]==0);};
+ Hardware unavailable;active=&unavailable;*reinterpret_cast<void **>(owner+0x1240)=&unavailable;failLoop=true;
+ XE::wrapTGLHostIRQClassEnable(bridge);assert(!xelpIRQBridge && unavailable.mask[0]==0x5a5a0000);failLoop=false;
+ for(unsigned mask:{0U,1U,4U,5U,0x80000000U,0x80000005U}) {
+  Hardware hw;start(hw);hw.bank=mask;hw.bank0=0x8011;
+  process(bridge);checkHits(expect(mask)|0x3c0);assert(!hw.locked && !hw.latch && hw.acks==hw.choices.size());
+  assert(hw.order==std::vector<unsigned>({0,1,2,3,4}));
+  hw.bank=mask;process(bridge);checkHits(expect(mask));assert(!xelpIRQState.pending);stop();
  }
- for(unsigned failure=0;failure<2;++failure) {
-  Hardware hw;hw.timeout=failure==0;hw.latched=failure==1?0x80010010U:0;
-  XELPVideoIRQIO io{reinterpret_cast<volatile uint8_t *>(&hw)};uint64_t events=0;
-  const auto r=XELPVideoIRQ::drain(io,4,events);
-  assert(r.error==failure+1 && r.instance==2 && !events && hw.reads<=101);
+ // Delayed DATA_VALID retains the preexisting positive input.
+ {Hardware hw;start(hw);hw.bank=4;hw.delay[1]=12;process(bridge);checkHits(expect(4));assert(hw.reads==13 && !xelpIRQState.pending);stop();}
+ // Either engine times out: preserve the acquired peer, unlock the bank,
+ // quarantine just the unresolved source and retain its notification for retry.
+ for(unsigned failed:{0U,1U,2U}) {
+  Hardware hw;start(hw);hw.bank=0x80000005U;hw.bank0=0x8011;hw.delay[failed]=~0U;
+  hw.mask[0]=0x5a5a0000;hw.mask[1]=0xa5a50000;hw.mask[2]=0x12340000;
+  process(bridge);checkHits(expect(0x80000005U^XELPVideoIRQ::bits[failed])|0x3c0);
+  assert(xelpIRQState.pending==XELPVideoIRQ::bits[failed] && xelpIRQState.timeouts==1 && hw.reads<=103 && !hw.locked);
+  assert(hw.mask[failed]==((failed==2?0x12340000U:failed==1?0xa5a50000U:0x5a5a0000U)|0xffff));
+  assert(!hw.pending() && xelpIRQTimer->scheduled);
+  // Unrelated render traffic cannot postpone an already armed retry.
+  const auto arms=xelpIRQTimer->arms;
+  for(unsigned i=0;i<100;++i){hw.bank0=0x8011;process(bridge);checkHits(0x3c0);}
+  assert(xelpIRQTimer->arms==arms);
+  // A stuck producer reasserts but cannot storm the parent line.
+  hw.bank|=XELPVideoIRQ::bits[failed];assert(!hw.pending());
+  for(unsigned i=0;i<10;++i){auto before=hw.reads;xelpIRQTimer->fire();assert(hw.reads-before<=100 && hw.wake==0 && !hw.pending() && xelpIRQTimer->ms<=100);checkHits(0);}
+  assert(xelpIRQTimer->ms==100 && xelpIRQState.pending);
+  hw.delay[failed]=0;xelpIRQTimer->fire();checkHits(expect(XELPVideoIRQ::bits[failed]));
+  assert(!xelpIRQState.pending && !xelpIRQTimer->scheduled && xelpIRQState.resolved==1 && !(hw.mask[failed]&0xffff));
+  stop();
  }
- Hardware delayed;delayed.delay=12;uint64_t events=0;
- XELPVideoIRQIO io{reinterpret_cast<volatile uint8_t *>(&delayed)};
- assert(!XELPVideoIRQ::drain(io,4,events).error && delayed.acks==1 && events==(1ULL<<4|1ULL<<10|1ULL<<16));
+ // All pending engines can fail together, then recover independently.
+ {Hardware hw;start(hw);hw.bank=0x80000005U;for(auto &d:hw.delay)d=~0U;
+  process(bridge);checkHits(0);assert(xelpIRQState.pending==0x80000005U && hw.reads<=303 && !hw.pending());
+  hw.delay[1]=0;xelpIRQTimer->fire();checkHits(expect(4));assert(xelpIRQState.pending==0x80000001U);
+  hw.delay[0]=hw.delay[2]=0;xelpIRQTimer->fire();checkHits(expect(0x80000001U));assert(!xelpIRQState.pending);stop();}
+ // A nonadvancing clock still has a read bound. An empty matching identity
+ // releases quarantine without inventing any native notification.
+ {Hardware hw;start(hw);hw.tick=0;hw.bank=4;hw.delay[1]=~0U;process(bridge);assert(hw.reads==4096);checkHits(0);
+  hw.delay[1]=0;hw.intr[1]=0;xelpIRQTimer->fire();checkHits(0);assert(!xelpIRQState.pending);stop();}
+ // Stale peer and VECS identities are routed by actual identity, once, before
+ // reselecting the original source. Unknown class/instance never dispatches.
+ for(uint32_t stale:{0x80210111U,0x80020111U,0x80030111U,0x80310111U}) {
+  Hardware hw;start(hw);hw.bank=0x80000005U;hw.stale.push_back(stale);process(bridge);
+  checkHits(expect(0x80000005U));assert(xelpIRQState.foreign==1 && !xelpIRQState.pending && !hw.latch);stop();
+ }
+ // Four foreign identities bound the drain and become a visible obligation.
+ {Hardware hw;start(hw);hw.bank=1;for(unsigned i=0;i<4;++i)hw.stale.push_back(0x80030001U);
+  process(bridge);checkHits(0);assert(xelpIRQState.pending==1 && xelpIRQState.unknown==4 && hw.reads==4);
+  xelpIRQTimer->fire();checkHits(expect(1));assert(!xelpIRQState.pending);stop();}
+ // Lifecycle invalidation cancels retry before MMIO becomes unavailable.
+ {Hardware hw;start(hw);hw.bank=4;hw.delay[1]=~0U;process(bridge);checkHits(0);stop();
+  assert(xelpIRQState.retired==1 && !xelpIRQState.pending);xelpIRQRetry(nullptr,xelpIRQTimer);assert(!hw.wake);
+  hw.stopped=false;hw.delay[1]=0;XE::wrapTGLHostIRQClassEnable(bridge);hw.bank=4;process(bridge);checkHits(expect(4));stop();}
+ printf("PASS installer -> native process -> production bank owner -> native service; timer faults/peers/lifecycle\n");
 }
-'''.replace('WRAPPER', wrapper).replace('INSTALLER',installer)
+'''.replace('GLUE', glue).replace('INSTALLER', installer).replace('LIFECYCLE', lifecycle)
 with tempfile.TemporaryDirectory() as directory:
     directory = Path(directory)
-    (directory/'test.cpp').write_text(code)
-    subprocess.run(['clang++','-std=c++17','-I'+str(root/'WhateverXe'),str(directory/'test.cpp'),'-o',str(directory/'test')],check=True)
-    output = subprocess.check_output([str(directory/'test')],text=True)
-
-donor = Path(sys.argv[1]).read_bytes()
-assert hashlib.sha256(donor).hexdigest() in {
-    'bd1a21f5e622aadabdab6441f6b5c38ed73fa3053c783fdf0fb7e4b309f273d0',
-    'b4893d74f6a52ba01bcf7c18b019445c61f39b754a7cfab62d9d97ff5b5338a0',
-}
-assert struct.unpack_from('<6I',donor,0xbeb98) == (3,4,15,16,9,10)
-image = mmap.mmap(-1,len(donor),prot=mmap.PROT_READ|mmap.PROT_WRITE|mmap.PROT_EXEC)
-image[:] = donor
-base = C.addressof(C.c_char.from_buffer(image))
-bridge = C.create_string_buffer(0x900)
-hits = []
-callback = C.CFUNCTYPE(None,C.c_void_p,C.c_void_p)
-callbacks = []
-for event in (4,6,9,10,15,16):
-    fn = callback(lambda owner,arg,e=event: hits.append(e))
-    callbacks.append(fn)
-    struct.pack_into('<QQQ',bridge,0xc8+event*32,C.cast(fn,C.c_void_p).value,event,0)
-dispatch = C.CFUNCTYPE(None,C.c_void_p,C.POINTER(C.c_uint64))(base+0x4b3a0)
-for line in output.splitlines():
-    mask,events = map(int,line.split());hits.clear()
-    dispatch(bridge,C.byref(C.c_uint64(events)))
-    expected=[6]+([9,15] if mask&1 else [])+([4,10,16] if mask&4 else [])
-    assert sorted(hits)==sorted(expected), (mask,hits,expected)
-print('PASS physical VCS masks 0/1/4/5, latch ACK, second request, native event dispatch, delayed/invalid identity')
+    cpp=directory/'test.cpp'
+    cpp.write_text(code)
+    subprocess.run(['clang++','-std=c++17','-I'+str(root/'WhateverXe'),str(cpp),'-o',str(directory/'test')],check=True)
+    subprocess.run([str(directory/'test'),str(donor)],check=True)
+    # Compiled semantic faults must reach and fail behavior assertions. A
+    # compiler failure is not accepted as detecting the intended regression.
+    header=(root/'WhateverXe/kern_xelp_video_irq.hpp').read_text()
+    mutants={
+        'lost_pending': ('s.pending|=bits[n];','s.pending|=0;'),
+        'wrong_consumer': ('dispatch(actual,identity,events);','dispatch(n,identity,events);'),
+        'missing_ack': ('io.write(Identity,Valid);++identities;','++identities;'),
+        'unmasked_storm': ('io.read(masks[n])|0xffffU','io.read(masks[n])'),
+    }
+    for name,(old,new) in mutants.items():
+        assert header.count(old)==1
+        (directory/'kern_xelp_video_irq.hpp').write_text(header.replace(old,new))
+        subprocess.run(['clang++','-std=c++17','-I'+str(directory),str(cpp),'-o',str(directory/'mutant')],check=True)
+        result=subprocess.run([str(directory/'mutant'),str(donor)],capture_output=True,text=True)
+        assert result.returncode and 'Assertion failed:' in result.stderr,(name,result)
+        print('DETECTED',name)
+    (directory/'kern_xelp_video_irq.hpp').write_text(header)
+    assert code.count('if(events)xelpIRQDispatch(bridge,&events);')==1
+    cpp.write_text(code.replace('if(events)xelpIRQDispatch(bridge,&events);','/* lost retry delivery */'))
+    subprocess.run(['clang++','-std=c++17','-I'+str(directory),str(cpp),'-o',str(directory/'mutant')],check=True)
+    result=subprocess.run([str(directory/'mutant'),str(donor)],capture_output=True,text=True)
+    assert result.returncode and 'Assertion failed:' in result.stderr,result
+    print('DETECTED lost_retry_dispatch')
