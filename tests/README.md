@@ -35,11 +35,18 @@ the synchronous finish_fence_event caller. It installs the production user-wait
 call-site patch, preserves the native generic/resource wait, and verifies timeout
 return, active-reset retry, late retirement once, a real stamp arriving during
 native wait (including its shared observed-cache writeback), a following normal stamp
-submit and foreign-accelerator delegation. Kernel scheduling/locks, forcewake,
-diagnostic report publication, context-image VM setup, electrical execution-list
-submission and normal scheduler enqueue capacity are explicit boundaries.
-The GPU model decodes emitted MI_FLUSH_DW commands before writing stamp memory;
-it never supplies the expected client notification. An observer bounds original
+submit and foreign-accelerator delegation. For Compute, the native watchdog
+progress check cancels a stale restart and admits a still-stalled channel.
+Compute and media run the donor's beginReset, ring rebuild, updateRingTail,
+endReset, descriptor selection and SQ/LOAD stores into RAM. The output records
+both the command producer's tail and the context image tail after restart.
+Dropping LOAD or clearing the force-restore flag must fail before any stamp
+is supplied. CPU submission does not establish GPU execution.
+The notification cases take hardware stamp arrival as an independent input,
+using the address and value decoded from Compute PIPE_CONTROL or media
+MI_FLUSH_DW. Kernel scheduling/locks, VM mappings, forcewake, interrupt
+delivery, diagnostic report publication, idle accounting, DMA and normal
+scheduler enqueue capacity remain modeled. An observer bounds original
 permanent waits in a child; candidate waits must return IOReturnTimeout with
 native waiter counts cleaned up and asynchronous fences/resources still pending.
 That retained state is not successful recovery, safe device teardown or idle.

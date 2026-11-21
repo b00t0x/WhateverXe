@@ -28,12 +28,50 @@ IO_HASHES = {
 }
 
 
-def replay(accelerator, ioaccel, library):
+# Faults in the final producer stores must fail even if the ring has valid
+# command bytes and every client callback would work with an external stamp.
+DONOR_MUTANTS = {
+    'drop_load': (0x3aa39, bytes.fromhex('c7040801000000'), b'\x90'*7),
+    'clear_force_restore': (0x3a7ca, bytes.fromhex('83c804'), bytes.fromhex('83c800')),
+}
+
+
+def emitted_stamp(words, engine, stamp_address):
+    # Decode the post-sync write addressed to this channel. Compute emits
+    # additional PIPE_CONTROL writes to scratch which must not retire a fence.
+    values = []
+    i = 0
+    while i < len(words):
+        header = words[i]
+        if header in (0, 0x03800000):  # MI_NOOP or MI_USER_INTERRUPT
+            i += 1
+            continue
+        if engine == 1:
+            assert header == 0x7a000004 and i+6 <= len(words)
+            flags, low, high, data, upper = words[i+1:i+6]
+            immediate = ((flags >> 14) & 3) == 1
+            destination = (high << 32) | (low & ~3)
+            i += 6
+        else:
+            assert header & 0xff80003f == 0x13000003 and i+5 <= len(words)
+            low, high, data, upper = words[i+1:i+5]
+            immediate = ((header >> 14) & 3) == 1
+            destination = (high << 32) | (low & ~7)
+            i += 5
+        if immediate and destination == stamp_address:
+            assert upper == 0
+            values.append(data)
+    assert len(values) == 1, (engine, hex(stamp_address), words)
+    return values[0]
+
+
+def replay(accelerator, ioaccel, library, donor_mutant=None):
     assert hashlib.sha256(Path(accelerator).read_bytes()).hexdigest() == \
         'bd1a21f5e622aadabdab6441f6b5c38ed73fa3053c783fdf0fb7e4b309f273d0'
     family = IO_HASHES[hashlib.sha256(Path(ioaccel).read_bytes()).hexdigest()]
     tgl, io = Image(accelerator), Image(ioaccel)
     guard = C.c_uint64(0x31abbc)
+    page_shift = U(12)
     wakes, delivered = [], []
     control={'block':None}
     quiet = io.callback(Q, (), lambda: 0)
@@ -65,7 +103,7 @@ def replay(accelerator, ioaccel, library):
         '__ZN16IOSimpleReporter14incrementValueEyx',
         '__ZN15IORegistryEntry18getRegistryEntryIDEv',
         '__ZN12IOStatistics23countIOThreadUsageEventEjj')}
-    bindings.update({'___stack_chk_guard': C.addressof(guard),
+    bindings.update({'___stack_chk_guard': C.addressof(guard), '_page_shift': C.addressof(page_shift),
                      '_thread_wakeup_prim': wake, '_mach_absolute_time': clock,
                      '_thread_block':block,'_clock_get_uptime':uptime,
                      '_assert_wait_deadline':waiting,
@@ -82,6 +120,10 @@ def replay(accelerator, ioaccel, library):
                      '__ZN12IOUserClient17sendAsyncResult64EPyiS0_j': send_cb})
     io.link((tgl,), bindings)
     tgl.link((io,), bindings)
+    if donor_mutant:
+        offset, original, replacement = DONOR_MUTANTS[donor_mutant]
+        assert tgl.mem[offset:offset+len(original)] == original, 'mutation anchor missing'
+        tgl.mem[offset:offset+len(original)] = replacement
     tgl.override('__ZL14_SafeForceWakebj',quiet)
     # These leaves only record statistics/trace identity, not the result path.
     for image, name in ((tgl, '__ZN16IntelAccelerator9getGPUTimeEv'),
@@ -169,7 +211,7 @@ def replay(accelerator, ioaccel, library):
         before=get(head,0,'Q')
         notifier(machine,None,0)
         return bool(before and not get(head,0,'Q'))
-    for index, engine in ((32, 'BCS'), (36, 'VCS0'), (44, 'VCS2'), (52, 'VECS')):
+    for index, engine in ((25, 'Compute'), (32, 'BCS'), (36, 'VCS0'), (44, 'VCS2'), (52, 'VECS')):
         f = fence(index, 10)
         head = collect(f)
         before = len(delivered)
@@ -194,20 +236,34 @@ def replay(accelerator, ioaccel, library):
         assert len(delivered) == before+2 and delivered[-1][2][6] == 3, delivered
         rows.append({'case': 'failed-then-retired-'+engine, 'client_error': delivered[-1][2][6]})
         assert test_event(event, C.byref(failed, 0x68))
-    # Connect the actual native recovery callers. Only forcewake/MMIO response,
-    # address-space image setup and electrical execution-list submission are
-    # modeled. Native processGPUReset/resetRing/resubmitStampToRing write the
-    # recovery command bytes; no fixture sets a fence result or sends a client
-    # notification on behalf of those callbacks.
+    # Keep native context reconstruction and descriptor/LOAD stores on the
+    # path to the RAM BAR. VM placement, scheduling/idle accounting, interrupt
+    # delivery and the hardware response are external inputs to this replay.
     tgl.override('__ZN18IGAccelFIFOChannel22resetHardwareAndReplayEv',C.cast(library.recover,P).value)
     assert library.install(tgl.base,tgl.jump(C.cast(library.tglResetPollBridge,P).value))
     for symbol in ('__ZN16IntelAccelerator13SafeForceWakeEbj','__ZN16IntelAccelerator13SafeForceWakeEb',
                    '__ZN16IntelAccelerator15encodeDebugInfoE15IGTimeoutReason',
                    '__ZN26IGHardwareCommandStreamer530contextSwitchInterruptOccurredEv',
-                   '__ZN17IGHardwareContext10beginResetEv','__ZN17IGHardwareContext8endResetEv',
-                   '__ZN17IGHardwareContext14updateRingTailEj',
+                   '__ZN12IGScheduler515updateIdleStateE10IGHwCsTypej',
                    '__ZN26IGHardwareCommandStreamer520enableStampInterruptEi'):
         tgl.override(symbol,quiet)
+    # The VM supplies ring placement and four page-directory roots. The donor
+    # initializes the image, rebuilds commands and submits its descriptor.
+    ring_gpu_va = 0x900000
+    roots = (0x120001000, 0x120002000, 0x120003000, 0x120004000)
+    def page_directories(_, output):
+        for i, root in enumerate(roots):
+            output[i] = root
+    page_dirs = tgl.callback(None, (P, C.POINTER(Q)), page_directories)
+    vm, vm_vtable = buf(8), buf(0x150)
+    put(vm, 0, address(vm_vtable))
+    put(vm_vtable, 0x148, page_dirs)
+    put(task, 0x260, address(vm))
+    scratch_map = buf(0x40)
+    put(task,0x280,address(scratch_map))
+    gpu_va = {address(scratch_map):0x400000, address(mapped):0x100000}
+    tgl.override('__ZNK14IGMappedBuffer20getGPUVirtualAddressEv',
+                 tgl.callback(Q, (P,), gpu_va.__getitem__))
     diagnosis=buf(16)
     C.memmove(diagnosis,b'RAM replay\0',11)
     tgl.override('__ZN20IGHardwareRingBuffer16dumpHangAnalysisEv',io.callback(P,(),lambda:address(diagnosis)))
@@ -217,7 +273,7 @@ def replay(accelerator, ioaccel, library):
     restart=io.function('__ZN20IOAccelEventMachine215restart_channelEv',None,P)
     finish=io.function('__ZN15IOAccelContext218finish_fence_eventEj',U,P,U)
     native_results=[]
-    for engine,index,mask in ((3,36,0x20),(4,44,0x80),(5,52,0x2000)):
+    for engine,index,mask in ((1,25,2),(3,36,0x20),(4,44,0x80),(5,52,0x2000)):
         for outcome in ('retired','stamp_missing','reset_stuck'):
             target=12+10*('retired','stamp_missing','reset_stuck').index(outcome)
             scheduler,streamer,context,active,channel,entries,mmio,regtable,ring,descriptor,pool,shared,command = [
@@ -229,6 +285,7 @@ def replay(accelerator, ioaccel, library):
             put(accel,0x1300,1<<engine)
             put(accel,0x1240,address(mmio))
             put(accel,0x390,address(fence_machine))
+            put(streamer,0,tgl.ptr('__ZTV26IGHardwareCommandStreamer5')+16)
             put(streamer,0x10,address(accel))
             put(streamer,0x20,address(scheduler))
             put(streamer,0x28,address(descriptor))
@@ -236,7 +293,22 @@ def replay(accelerator, ioaccel, library):
             put(streamer,0x68,address(buf(0xc0)))
             put(streamer,0x1c04,0,'I')
             put(scheduler,0xaa0+8*index,address(pool))
-            put(descriptor,0x25,0x203c,'I')
+            native_desc = tgl.ptr('__ZL11kIGHwCsDesc') + engine * 0x79
+            C.memmove(descriptor, native_desc, len(descriptor))
+            sq_reg, load_reg = get(descriptor,0x19), get(descriptor,0x1d)
+            put(streamer,0x1c3c,1,'B')  # Native reset resubmits the active bank.
+            image_map, context_image = buf(0x40), buf(0x3000)
+            put(image_map,0x38,address(context_image))
+            put(context,0x50,address(accel))
+            put(context,0x58,address(task))
+            put(context,0x6c,engine,'B')
+            put(context,0x98,address(image_map))
+            put(context,0xb0,address(ring))
+            # Use a distinct context ID per engine and the normal descriptor flags.
+            ctx_descriptor = (index << 37) | 0x803319
+            put(context,0x89,ctx_descriptor)
+            put(accel,0x119c,len(command)//1024,'I')
+            put(context_image,0x101c,0x70,'I')
             put(active,0,address(context))
             put(active,0x18,target,'I')
             put(context,0xb8,address(channel))
@@ -251,9 +323,11 @@ def replay(accelerator, ioaccel, library):
             put(entries,0,address(submitter))
             C.memset(address(entries)+0x30,255,64)
             put(entries,0x30,index|(target<<32))
-            put(ring,0,tgl.ptr('__ZTV25IGHardwareRingBufferMedia')+16)
+            ring_class = '__ZTV27IGHardwareRingBufferCompute' if engine==1 else '__ZTV25IGHardwareRingBufferMedia'
+            put(ring,0,tgl.ptr(ring_class)+16)
+            gpu_va[address(shared)] = ring_gpu_va
             put(ring,0x10,address(accel))
-            put(ring,0x18,address(buf(0x80)))
+            put(ring,0x18,address(context_image))
             put(ring,0x20,address(context))
             put(ring,0x28,0x100000)  # GPU virtual stamp mapping, distinct from RAM.
             put(ring,0x30,address(stamps))
@@ -273,7 +347,8 @@ def replay(accelerator, ioaccel, library):
             put(submitter,0x5a8,address(accel))
             put(stamps,index*64,target-1,'I')
             put(event,0x90,index,'I')
-            put(event,0x94,3,'I')
+            restart_type = 2 if engine==1 else 3
+            put(event,0x94,restart_type,'I')
             put(event,0x98,address(buf(64*4)))
             event_source,event_vt=buf(0x20),buf(0x200)
             put(event_source,0,address(event_vt))
@@ -289,7 +364,7 @@ def replay(accelerator, ioaccel, library):
             put(event_copy,0,index|(target<<32))
             put(submitter,0x6a8,address(event_copy))
             put(submitter,0x6d8,64,'I')
-            state={'time':0,'exec':0}
+            state={'time':0}
             def delay():
                 state['time']+=10000
                 # Hardware acknowledges STOP and, except in the fault case,
@@ -303,28 +378,51 @@ def replay(accelerator, ioaccel, library):
                 return 0
             control['block']=delay
             library.configure(io.callback(Q,(),lambda:state['time']),io.callback(None,(),delay))
-            def exec_list(*_):
-                state['exec']+=1
-            tgl.override('__ZN26IGHardwareCommandStreamer514submitExecListEj',io.callback(None,(P,U),exec_list))
+            if engine == 1:
+                # A watchdog request (type 2) first compares its last sample
+                # with the mapped stamp. Progress cancels this restart even
+                # when the final target has not been reached.
+                put(event,0x100+24*index,target-2,'I')
+                report_count = len(reports)
+                restart(event)
+                assert len(reports)==report_count and get(mmio,load_reg)==0
+                assert get(context_image,0x101c)==0x70 and get(f,0xc0)==0
+                put(event,0x100+24*index,target-1,'I')
+                put(event,0x90,index,'I')
+                put(event,0x94,2,'I')
+            report_count = len(reports)
             restart(event)
+            assert len(reports)==report_count+1
+            load = get(mmio,load_reg)
+            image_tail = get(context_image,0x101c)
+            restart_tail = get(ring,0x64)
+            assert get(stamps,index*64)==target-1
             assert get(scheduler,0xa88,'B')==0
             assert reports[-1]!=0 and get(f,0xc0)==reports[-1], (engine,outcome,reports[-1],get(f,0xc0),
                 hex(get(entries,0x70,'Q')),hex(address(f)))
             assert not process(fence_machine,head,False) and len(delivered)==before
             if outcome=='reset_stuck':
-                assert state['exec']==0 and get(channel,0x17c)==1
+                assert load==0 and get(mmio,sq_reg,'Q')==0 and image_tail==0x70
+                assert get(channel,0x17c)==1
             else:
-                assert state['exec']==1 and get(channel,0x17c)==0
+                assert load==1, 'reset replay did not publish LOAD'
+                assert get(mmio,sq_reg,'Q') == (ctx_descriptor | 4), 'wrong reset descriptor'
+                assert get(context_image,0x1024)==ring_gpu_va and get(context_image,0x102c)==1
+                for i, root in enumerate(reversed(roots)):
+                    high = get(context_image,0x1094+16*i)
+                    low = get(context_image,0x109c+16*i)
+                    assert ((high << 32) | low) == root
+                assert get(channel,0x17c)==0
                 assert get(ring,0x64)>0  # Native resubmission actually wrote commands.
                 words=list((U*(get(ring,0x64)//4)).from_buffer(command))
-                assert words[0]&0xff800000==0x13000000 and words[0]&0x4000
-                assert ((words[2]<<32)|(words[1]&~7))==0x100000+index*64
-                assert words[3]==target and words[4]==0
+                stamp_address = 0x100000 + index*64
+                recovery_stamp = emitted_stamp(words,engine,stamp_address)
+                assert recovery_stamp==target
                 if outcome=='retired':
-                    # Electrical execution is modeled by decoding the command
-                    # emitted above, not by assuming the requested stamp ran.
-                    put(stamps,index*64,words[3],'I')
-                    signal(event,index,words[3])
+                    # Conditional input to the notification consumer: the GPU
+                    # delivered the emitted stamp. A LOAD alone cannot do so.
+                    put(stamps,index*64,recovery_stamp,'I')
+                    signal(event,index,recovery_stamp)
                     assert process(fence_machine,head,False)
                     assert delivered[-1][2][6]==reports[-1] and len(delivered)==before+1
                     assert not process(fence_machine,head,False) and len(delivered)==before+1
@@ -420,8 +518,8 @@ def replay(accelerator, ioaccel, library):
                 def late_retirement():
                     user_sleep()
                     if sleeps[0]==5:
-                        put(stamps,index*64,words[3],'I')
-                        signal(event,index,words[3])
+                        put(stamps,index*64,recovery_stamp,'I')
+                        signal(event,index,recovery_stamp)
                 library.userSleep(io.callback(None,(),late_retirement))
                 assert finish(submitter,0)==0 and sleeps[0]==5 and error_calls==[(3,index)]
                 assert process(fence_machine,head,False)
@@ -469,12 +567,10 @@ def replay(accelerator, ioaccel, library):
                 assert len(enqueue)==1 and enqueue[0][0]==address(context)
                 assert get(channel,0x178)==target+1 and get(ring,0x64)>old_tail
                 next_words=list((U*((get(ring,0x64)-old_tail)//4)).from_buffer(command,old_tail))
-                hits=[i for i,w in enumerate(next_words) if w&0xff800000==0x13000000 and w&0x4000]
-                assert len(hits)==1
-                emitted=next_words[hits[0]:hits[0]+5]
-                assert ((emitted[2]<<32)|(emitted[1]&~7))==0x100000+index*64 and emitted[3]==target+1
-                put(stamps,index*64,emitted[3],'I')
-                signal(event,index,emitted[3])
+                emitted=emitted_stamp(next_words,engine,stamp_address)
+                assert emitted==target+1
+                put(stamps,index*64,emitted,'I')
+                signal(event,index,emitted)
                 count=len(delivered)
                 assert process(fence_machine,next_head,False) and len(delivered)==count+1
                 assert delivered[-1][2][6]==0 and not process(fence_machine,next_head,False)
@@ -489,20 +585,19 @@ def replay(accelerator, ioaccel, library):
                 next_tail=get(ring,0x64)
                 tgl.function('__ZN18IGAccelFIFOChannel18submitStampCommandEv',None,P)(channel)
                 waiting_words=list((U*((get(ring,0x64)-next_tail)//4)).from_buffer(command,next_tail))
-                waiting_hits=[i for i,w in enumerate(waiting_words) if w&0xff800000==0x13000000 and w&0x4000]
-                assert len(waiting_hits)==1 and len(enqueue)==2
-                waiting_stamp=waiting_words[waiting_hits[0]:waiting_hits[0]+5]
-                assert ((waiting_stamp[2]<<32)|(waiting_stamp[1]&~7))==0x100000+index*64
-                assert waiting_stamp[3]==target+2 and get(channel,0x178)==target+2
+                waiting_stamp=emitted_stamp(waiting_words,engine,stamp_address)
+                assert len(enqueue)==2 and waiting_stamp==target+2 and get(channel,0x178)==target+2
                 put(event_copy,0,index|((target+2)<<32))
                 put(event,0xf8+24*index,target+1,'I')
                 put(event,0x94,0,'I')
-                control['block']=lambda: (put(stamps,index*64,waiting_stamp[3],'I') or 0)
+                control['block']=lambda: (put(stamps,index*64,waiting_stamp,'I') or 0)
                 assert finish(submitter,0)==0
                 assert get(event,0xf8+24*index)==target+2
                 assert get(waits,index*4)==0 and error_calls==([] if outcome=='retired' else [(3,index)])
             io.mem[call:call+6]=previous
-            native_results.append({'engine':engine,'outcome':outcome,'native_replay':state['exec'],
+            native_results.append({'engine':engine,'outcome':outcome,'native_replay':load,
+                                   'restart_type':restart_type,'fence_error':get(f,0xc0),
+                                   'image_tail_after_restart':image_tail,'ring_tail_after_restart':restart_tail,
                                    'reset_failures':get(channel,0x17c),'client_callbacks':len(delivered)-before,
                                    'original_waiter':gap,'candidate_user_result':hex(sync_result),
                                    'async_pending':outcome=='reset_stuck',
@@ -546,7 +641,7 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='xe-native-chain-') as temporary:
         directory=Path(temporary)
         headers={}
-        if mutant:
+        if mutant and mutant not in DONOR_MUTANTS:
             text=(root/'WhateverXe/kern_tgl_user_wait.hpp').read_text()
             if mutant=='discard_observed_cache':text=text.replace('const auto result=io.wait','uint32_t discarded=0;const auto result=io.wait')
             old,new=mutations[mutant]
@@ -559,12 +654,16 @@ if __name__ == '__main__':
         subprocess.run(['clang++','-std=c++17','-O1','-I'+str(directory),'-I'+str(root/'WhateverXe'),
             str(root/'tests/tgl_user_wait.cpp'),'-o',str(directory/'core')],check=True)
         subprocess.run([str(directory/'core')],check=True)
-        result=replay(*sys.argv[1:3],build(directory,Path(sys.argv[3]),headers))
+        result=replay(*sys.argv[1:3],build(directory,Path(sys.argv[3]),headers),
+                      mutant if mutant in DONOR_MUTANTS else None)
         if not mutant:
             result['mutants']=[]
-            for name in mutations:
+            for name in (*mutations, *DONOR_MUTANTS):
                 run=subprocess.run([sys.executable,__file__,*sys.argv[1:4],name],text=True,
                     stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=20)
                 assert run.returncode!=0 and 'assert' in run.stdout.lower() and 'mutation anchor missing' not in run.stdout,(name,run.stdout)
+                if name in DONOR_MUTANTS:
+                    expected = 'wrong reset descriptor' if name=='clear_force_restore' else 'reset replay did not publish LOAD'
+                    assert expected in run.stdout, (name,run.stdout)
                 result['mutants'].append(name)
         print(json.dumps(result,indent=2))
