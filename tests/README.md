@@ -27,15 +27,15 @@ the VECS bit above bit 7 and detects timeout, truncation and cleanup mutants.
 MMIO acknowledgement, time/forcewake and the scheduler replay leaf are models;
 this does not establish electrical reset or GPU progress.
 
-`tgl_recovery_native` takes `--accelerator`, `--ioaccel` and `--hde-source`.
+`tgl_recovery_native` takes `--accelerator` and `--ioaccel`.
 The accepted Big Sur through Tahoe originals execute eventTimeout, FIFO restart,
 diagnosis selection, native stamp resubmission, stamp comparison/deduplication,
 fence notifier/list retirement, the real BlockFence client payload callback and
-the synchronous finish_fence_event caller. It installs the production user-wait
-call-site patch, preserves the native generic/resource wait, and verifies timeout
-return, active-reset retry, late retirement once, a real stamp arriving during
-native wait (including its shared observed-cache writeback), a following normal stamp
-submit and foreign-accelerator delegation. For Compute, the native watchdog
+the synchronous finish_fence_event caller. Native IOAccel owns the synchronous wait, its shared
+cache writeback, interrupt deregistration and wait-time accounting. The replay
+checks both an already-reached target (zero wait time) and a normal arrival
+inside the wait (the same duration reaches both reporter channels). It also
+checks late fence retirement once and a subsequent normal submission. For Compute, the native watchdog
 progress check cancels a stale restart before the engine halt and admits a still-stalled channel.
 The exact timeout routine returns the affected channel to FIFO while RESET_CTRL
 indicates readiness. The device model clears that hold on an acknowledged
@@ -50,14 +50,9 @@ The notification cases take hardware stamp arrival as an independent input,
 using the address and value decoded from Compute PIPE_CONTROL or media
 MI_FLUSH_DW. Kernel scheduling/locks, VM mappings, forcewake, interrupt
 delivery, diagnostic report publication, idle accounting, DMA and normal
-scheduler enqueue capacity remain modeled. An observer bounds original
-permanent waits in a child; candidate waits must return IOReturnTimeout with
-native waiter counts cleaned up and asynchronous fences/resources still pending.
-That retained state is not successful recovery, safe device teardown or idle.
-`tgl_user_wait` covers bounded abort and stopped-clock cases without originals.
-Semantic mutants must fail behavioral assertions, including invented completion,
-lost/duplicated error requests, discarded native observation and permanent retry. Host operand/timeout-ABI
-changes are refused independently of build metadata/function placement.
+scheduler enqueue capacity remain modeled. An observer bounds the native
+pending-wait case in a child. A permanently missing stamp can leave callers
+waiting. The retained state does not establish recovery, safe teardown or idle.
 
 Apply these rules to implementation changes and test additions, corrections,
 merges and removals. An existing passing test is not an approved specification.

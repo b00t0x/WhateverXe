@@ -85,7 +85,6 @@ public:
     void setHostSleepReady(bool ready) { hostSleepReady=ready; }
     void setHostWakeRecoveryReady(bool ready) { hostWakeRecoveryReady=ready; }
     void setHostFramebufferEvent(mach_vm_address_t event) { hostFramebufferEvent=event; }
-    bool processUserFenceWait(KernelPatcher &,size_t,mach_vm_address_t,size_t);
 
 private:
     bool adlpLoadOnly {};
@@ -914,9 +913,6 @@ private:
 	mach_vm_address_t orgTGLAcceleratorStop {};
 	static void wrapTGLAcceleratorStop(IOService *that, IOService *provider);
 	void *tglAcceleratorOwner {};
-    bool hostUserWaitReady {};
-    mach_vm_address_t hostSignalHardwareError {};
-    static uint32_t wrapTGLUserFenceWait(void *,const uint64_t *);
 	uint64_t tglAcceleratorBARSize {};
 	static void *wrapTGLGuCBuffer(void *task, size_t size, uint32_t options, uint32_t flags);
 	static uint64_t wrapTGLGuCGPUAddress(void *buffer);

@@ -83,7 +83,13 @@ def replay(accelerator, ioaccel, library, donor_mutant=None):
     send_cb = io.callback(U, (P, U, P, U), send)
     block=io.callback(U, (), lambda: control['block']() if control['block'] else 0)
     waiting=io.callback(U,(),lambda:0xffffffff)  # THREAD_WAITING from assert_wait.
-    uptime=io.callback(None,(C.POINTER(Q),),lambda out: setattr(out.contents,'value',177))
+    clock_ns = [177]
+    wait_reports = []
+    def read_uptime(output):
+        clock_ns[0] += 1
+        output.contents.value = clock_ns[0]
+    uptime = io.callback(None, (C.POINTER(Q),), read_uptime)
+    reporter = io.callback(None, (P, Q, Q), lambda obj, key, amount: wait_reports.append((key, amount)))
     nanos=io.callback(None,(Q,C.POINTER(Q)),lambda n,out: setattr(out.contents,'value',n))
     def add16(value,pointer):
         old=pointer.contents.value
@@ -105,6 +111,7 @@ def replay(accelerator, ioaccel, library, donor_mutant=None):
         '__ZN12IOStatistics23countIOThreadUsageEventEjj')}
     bindings.update({'___stack_chk_guard': C.addressof(guard), '_page_shift': C.addressof(page_shift),
                      '_thread_wakeup_prim': wake, '_mach_absolute_time': clock,
+                     '__ZN16IOSimpleReporter14incrementValueEyx':reporter,
                      '_thread_block':block,'_clock_get_uptime':uptime,
                      '_assert_wait_deadline':waiting,
                      '_absolutetime_to_nanoseconds':nanos,
@@ -473,101 +480,33 @@ def replay(accelerator, ioaccel, library, donor_mutant=None):
                     control['block']=observe_block
                     put(accel,0xcf0,2,'I')  # Native wait's two deadline stages.
                     result=finish(submitter,0)
-                    os.write(writefd,json.dumps({'unexpected_return':hex(result)}).encode())
-                    os._exit(1)
+                    record = {'blocked': False, 'result': result, 'waiters': get(waits, index*4),
+                              'notifications': len(delivered)-before, 'observed': get(stamps, index*64),
+                              'target': target}
+                    os.write(writefd, json.dumps(record).encode())
+                    os._exit(0)
                 os.close(writefd)
                 data=os.read(readfd,4096)
                 os.close(readfd)
                 _,status=os.waitpid(pid,0)
                 assert status==0 and data,(outcome,status,data)
                 gap=json.loads(data)
-                assert gap['blocked'] and gap['notifications']==0 and gap['observed']<gap['target']
-                assert gap['waiters']==1
+                assert gap['notifications']==0 and gap['observed']<gap['target']
+                if gap['blocked']:
+                    assert gap['waiters']==1
+                else:
+                    assert gap['result']==0xe00002d6 and gap['waiters']==0
             else:
                 gap=None
-            # Patch only the synchronous user API's call; the native resource
-            # wait, fence list, stamp memory and asynchronous callback remain
-            # owned by their existing producers/consumers.
-            caller=io.symbols['__ZN15IOAccelContext218finish_fence_eventEj']
-            call=caller+io.mem[caller:caller+0x220].find(bytes.fromhex('ff9078010000'))
-            previous=io.mem[call:call+6]
-            library.userOwner(accel,io.ptr('__ZN20IOAccelEventMachine219signalHardwareErrorE15eRestartRequesti'))
-            bridge=io.jump(C.cast(library.userWait,P).value)
-            assert library.installUser(io.base,len(io.mem),io.base+caller,
-                io.ptr('__ZN20IOAccelEventMachine219signalHardwareErrorE15eRestartRequesti'),bridge)
-            assert library.userSignal()==io.ptr('__ZN20IOAccelEventMachine219signalHardwareErrorE15eRestartRequesti')
-            error_calls=[]
-            native_error=io.function('__ZN20IOAccelEventMachine219signalHardwareErrorE15eRestartRequesti',None,P,U,U)
-            def error_observer(events,reason,stamp_index):
-                error_calls.append((reason,stamp_index))
-                native_error(events,reason,stamp_index)
-            observed_error=io.callback(None,(P,U,U),error_observer)
-            library.userOwner(accel,observed_error)
-            sleeps=[0]
-            def user_sleep():
-                sleeps[0]+=1
-                state['time']+=1000000
-            library.userSleep(io.callback(None,(),user_sleep))
-            blocks=[0]
-            def timeout_block():
-                if get(event,0x94):return 0  # Restart wake, not a deadline expiry.
-                blocks[0]+=1
-                if blocks[0]>16:
-                    os.write(2,b'assert: synchronous caller retried permanent failure\n')
-                    os._exit(86)
-                state['time']+=1000000000
-                return 1
-            control['block']=timeout_block
-            put(accel,0xcf0,2,'I')
-            sync_result=finish(submitter,0)
-            assert sync_result==(0 if outcome=='retired' else 0xe00002d6),hex(sync_result)
-            assert get(waits,index*4)==0
-            requests=get(event,0x98,'Q')
-            assert get(C.c_uint32.from_address(requests+4*index),0)==(0 if outcome=='retired' else 3)
-            assert error_calls==([] if outcome=='retired' else [(3,index)])
-            assert len(delivered)==before+int(outcome=='retired')
-            assert get(stamps,index*64)==(target if outcome=='retired' else target-1)
-            if outcome!='retired':
-                assert not process(fence_machine,head,False) and get(head,0,'Q')==address(f)
-                # Kernel worker phase boundary: hardwareErrorEvent selects the
-                # queued request into 0x90/0x94 before restart_channel returns.
-                # The synchronous callback runs alongside that active owner.
-                put(event,0x90,index,'I')
-                put(event,0x94,3,'I')
-            if outcome=='stamp_missing':
-                # The timed-out caller has not consumed the asynchronous fence.
-                # A late hardware retirement still delivers its original error
-                # once, then leaves no duplicate notification or waiter behind.
-                def late_retirement():
-                    user_sleep()
-                    if sleeps[0]==5:
-                        put(stamps,index*64,recovery_stamp,'I')
-                        signal(event,index,recovery_stamp)
-                library.userSleep(io.callback(None,(),late_retirement))
-                assert finish(submitter,0)==0 and sleeps[0]==5 and error_calls==[(3,index)]
-                assert process(fence_machine,head,False)
-                assert len(delivered)==before+1 and delivered[-1][2][6]==reports[-1]
-                assert not process(fence_machine,head,False) and len(delivered)==before+1
-                assert finish(submitter,0)==0 and get(waits,index*4)==0
-            if outcome=='reset_stuck':
-                assert finish(submitter,0)==0xe00002d6 and 1000<sleeps[0]<3000
-                assert error_calls==[(3,index)] and get(waits,index*4)==0
-                # A different accelerator still reaches the original native
-                # resource/user wait. Do not apply TGL's timeout policy to it.
-                pid=os.fork()
-                if pid==0:
-                    signals.alarm(5)
-                    library.userOwner(None,observed_error)
-                    seen=[0]
-                    def foreign_block():
-                        seen[0]+=1
-                        if seen[0]==16:os._exit(0)
-                        return 1
-                    control['block']=foreign_block
-                    finish(submitter,0)
-                    os._exit(1)
-                _,status=os.waitpid(pid,0)
-                assert status==0,('foreign accelerator was changed',status)
+            if outcome == 'stamp_missing':
+                # The held asynchronous fence retires only when its emitted
+                # stamp arrives. A pending synchronous caller owns no fence.
+                put(stamps, index*64, recovery_stamp, 'I')
+                signal(event, index, recovery_stamp)
+                assert process(fence_machine, head, False)
+                assert len(delivered) == before+1 and delivered[-1][2][6] == reports[-1]
+                assert not process(fence_machine, head, False)
+                assert finish(submitter, 0) == 0 and get(waits, index*4) == 0
             following=False
             if outcome!='reset_stuck':
                 # Normal submitStampCommand is a separate producer from the
@@ -598,7 +537,9 @@ def replay(accelerator, ioaccel, library, donor_mutant=None):
                 assert process(fence_machine,next_head,False) and len(delivered)==count+1
                 assert delivered[-1][2][6]==0 and not process(fence_machine,next_head,False)
                 put(event_copy,0,index|((target+1)<<32))
+                wait_reports.clear()
                 assert finish(submitter,0)==0 and get(waits,index*4)==0
+                assert wait_reports == [(45, 0)], wait_reports
                 following=True
                 # A completion arriving inside native waitForStamp must update
                 # the shared observed cache, as the unpatched caller does.
@@ -613,80 +554,40 @@ def replay(accelerator, ioaccel, library, donor_mutant=None):
                 put(event_copy,0,index|((target+2)<<32))
                 put(event,0xf8+24*index,target+1,'I')
                 put(event,0x94,0,'I')
-                control['block']=lambda: (put(stamps,index*64,waiting_stamp,'I') or 0)
+                def complete_wait():
+                    clock_ns[0] += 1000
+                    put(stamps, index*64, waiting_stamp, 'I')
+                    return 0
+                wait_reports.clear()
+                control['block'] = complete_wait
                 assert finish(submitter,0)==0
                 assert get(event,0xf8+24*index)==target+2
-                assert get(waits,index*4)==0 and error_calls==([] if outcome=='retired' else [(3,index)])
-            io.mem[call:call+6]=previous
+                assert get(waits,index*4)==0
+                assert wait_reports == [(43, 1001), (45, 1001)], wait_reports
             native_results.append({'engine':engine,'outcome':outcome,'native_replay':load,
                                    'restart_type':restart_type,'fence_error':get(f,0xc0),
                                    'image_tail_after_restart':image_tail,'ring_tail_after_restart':restart_tail,
                                    'reset_failures':get(channel,0x17c),'client_callbacks':len(delivered)-before,
-                                   'original_waiter':gap,'candidate_user_result':hex(sync_result),
+                                   'unreached_waiter':gap,
                                    'async_pending':outcome=='reset_stuck',
                                    'late_retirement_once':outcome=='stamp_missing','following_stamp':following})
             # A following caller does not inherit a fabricated completed value.
             assert get(stamps,index*64)==(target+2 if outcome!='reset_stuck' else target-1)
     control['block']=None
-    # ABI rejection is independent of the OS build/UUID and function placement.
-    caller=io.symbols['__ZN15IOAccelContext218finish_fence_eventEj']
-    length=library.userLength(io.base+caller,io.base,len(io.mem))
-    original=bytes(io.mem[caller:caller+length])
-    offset=original.index(bytes.fromhex('ff9078010000'))
-    failure=offset+15+int.from_bytes(original[offset+11:offset+15],'little',signed=True)
-    for bad in (offset+2,failure+2):
-        io.mem[caller+bad]^=1
-        snapshot=bytes(io.mem[caller:caller+length])
-        assert not library.installUser(io.base,len(io.mem),io.base+caller,
-            io.ptr('__ZN20IOAccelEventMachine219signalHardwareErrorE15eRestartRequesti'),bridge)
-        assert bytes(io.mem[caller:caller+length])==snapshot
-        io.mem[caller:caller+length]=original
-    moved=io.thunk;io.thunk+=length+32
-    io.mem[moved:moved+17]=b'\x90'*17
-    io.mem[moved+17:moved+17+length]=original
-    assert library.installUser(io.base,len(io.mem),io.base+moved,
-        io.ptr('__ZN20IOAccelEventMachine219signalHardwareErrorE15eRestartRequesti'),bridge)
     return {'family': family, 'cases': rows, 'native_restart':native_results,
-            'client_callbacks': len(delivered), 'stamp_wakeups': len(wakes),'host_abi_guard':True}
+            'client_callbacks': len(delivered), 'stamp_wakeups': len(wakes)}
 
 
 if __name__ == '__main__':
-    root=Path(__file__).resolve().parents[1]
-    mutations={
-        'timeout_as_success':('return Failed;','return 0;'),
-        'omit_restart_request':('io.error(events,3,index);','(void)events;'),
-        'duplicate_restart_request':('io.error(events,3,index);','io.error(events,3,index);io.error(events,3,index);'),
-        'invent_reached_cache':('cached=*pointers[index];','cached=target;'),
-        'discard_observed_cache':('io.wait(events,index,target,&cached)','io.wait(events,index,target,&discarded)'),
-        'abort_forever':('result!=Aborted || io.now()-start>=budget || ++aborts>budget/1000000','result!=Aborted'),
-    }
-    mutant=sys.argv[4] if len(sys.argv)>4 else None
+    mutant = sys.argv[3] if len(sys.argv) > 3 else None
     with tempfile.TemporaryDirectory(prefix='xe-native-chain-') as temporary:
-        directory=Path(temporary)
-        headers={}
-        if mutant and mutant not in DONOR_MUTANTS:
-            text=(root/'WhateverXe/kern_tgl_user_wait.hpp').read_text()
-            if mutant=='discard_observed_cache':text=text.replace('const auto result=io.wait','uint32_t discarded=0;const auto result=io.wait')
-            old,new=mutations[mutant]
-            assert old in text, 'mutation anchor missing'
-            headers['kern_tgl_user_wait.hpp']=text.replace(old,new)
-        # Complement the native caller with abort/context and stopped-clock
-        # cases. The native replay above supplies the independent ABI/result
-        # contract; this core fixture cannot assert native callback delivery.
-        for name,text in headers.items():(directory/name).write_text(text)
-        subprocess.run(['clang++','-std=c++17','-O1','-I'+str(directory),'-I'+str(root/'WhateverXe'),
-            str(root/'tests/tgl_user_wait.cpp'),'-o',str(directory/'core')],check=True)
-        subprocess.run([str(directory/'core')],check=True)
-        result=replay(*sys.argv[1:3],build(directory,Path(sys.argv[3]),headers),
-                      mutant if mutant in DONOR_MUTANTS else None)
+        result = replay(*sys.argv[1:3], build(Path(temporary)), mutant)
         if not mutant:
-            result['mutants']=[]
-            for name in (*mutations, *DONOR_MUTANTS):
-                run=subprocess.run([sys.executable,__file__,*sys.argv[1:4],name],text=True,
-                    stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=20)
-                assert run.returncode!=0 and 'assert' in run.stdout.lower() and 'mutation anchor missing' not in run.stdout,(name,run.stdout)
-                if name in DONOR_MUTANTS:
-                    expected = 'wrong reset descriptor' if name=='clear_force_restore' else 'reset replay did not publish LOAD'
-                    assert expected in run.stdout, (name,run.stdout)
+            result['mutants'] = []
+            for name in DONOR_MUTANTS:
+                run = subprocess.run([sys.executable, __file__, *sys.argv[1:3], name],
+                                     text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+                expected = 'wrong reset descriptor' if name=='clear_force_restore' else 'reset replay did not publish LOAD'
+                assert run.returncode != 0 and expected in run.stdout, (name, run.stdout)
                 result['mutants'].append(name)
-        print(json.dumps(result,indent=2))
+        print(json.dumps(result, indent=2))

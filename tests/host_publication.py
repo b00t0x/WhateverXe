@@ -126,8 +126,6 @@ struct XeHost {
  void setHostFramebufferEvent(uintptr_t){}
  void setHostSleepReady(bool){}
  void setHostWakeRecoveryReady(bool){}
- unsigned userWaitCalls=0;
- bool processUserFenceWait(KernelPatcher&,size_t index,mach_vm_address_t,size_t){assert(index==7);++userWaitCalls;return true;}
  std::vector<IOService*> owned;bool ownedDisplay13Framebuffer(IOService *f)const{return std::find(owned.begin(),owned.end(),f)!=owned.end();}
  IOFramebuffer *degraded=nullptr; bool failedDSIWakeFor(IOFramebuffer *f) const {return f && f==degraded;}
  void processKernel(KernelPatcher &,DeviceInfo *){events.push_back(8);}
@@ -289,7 +287,6 @@ for(unsigned first:{1U,2U,3U}) {
  host.processKext(patcher,1,0,0);
  assert(host.dataAccessSeen && host.backlightSeen && host.graphicsSeen && host.surfaceSeen);
  assert(XeDataAccess::installs==1);
- assert(host.userWaitSeen && host.xe.userWaitCalls==1);
  for(unsigned id:{4U,5U,8U})host.processKext(patcher,id,0,0);
  assert(XeDataAccess::installs==1 && std::count(events.begin(),events.end(),8)==1);
 }
@@ -303,7 +300,7 @@ unsigned order[]={1,2,3,4,6,7};do {for(bool display13:{false,true})for(bool vali
   if(id==1 || id==2)expected.push_back(100+id);
   host.processKext(patcher,id,0,0);
   assert(events==expected);
-  if(id==1 || id==2){assert(host.surfaceSeen && host.userWaitSeen && host.xe.userWaitCalls==1);if(display13)assert(host.graphicsSeen && host.accelSeen);}
+  if(id==1 || id==2){assert(host.surfaceSeen);if(display13)assert(host.graphicsSeen && host.accelSeen);}
  }
  assert(events==expected && events.size()==2);
  assert(host.xe.rejectedDonors==(validProvider?0U:1U));

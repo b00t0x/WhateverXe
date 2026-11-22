@@ -86,7 +86,6 @@
 #include "kern_tgl_hang_select.hpp"
 #include "kern_tgl_recovery.hpp"
 #include "kern_tgl_reset_poll.hpp"
-#include "kern_tgl_user_wait.hpp"
 #include "kern_tgl_aux_call.hpp"
 #include "kern_xelp_video_irq.hpp"
 
@@ -316,15 +315,7 @@ static bool tglBlitDeferredSerialize(void *,void *,OSSerialize *serializer) {
 namespace {
 uint32_t tglRecoveryCalls {}, tglRecoveryReturns {};
 uint64_t tglRecoveryRecords[16][16] {};
-uint64_t tglUserWaitCalls{},tglUserWaitReturns{},tglUserWaitTimeouts{},tglUserWaitDelegates{};
 TGLRecovery::StampOps tglRecoveryStamp {};
-bool tglUserWaitSerialize(void *,void *,OSSerialize *serializer) {
- uint64_t data[]{1,__atomic_load_n(&tglUserWaitCalls,__ATOMIC_ACQUIRE),
-  __atomic_load_n(&tglUserWaitReturns,__ATOMIC_ACQUIRE),__atomic_load_n(&tglUserWaitTimeouts,__ATOMIC_ACQUIRE),
-  __atomic_load_n(&tglUserWaitDelegates,__ATOMIC_ACQUIRE)};
- auto out=OSData::withBytes(data,sizeof(data));if(!out)return false;
- const bool ok=out->serialize(serializer);out->release();return ok;
-}
 bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
 	uint64_t data[2+16*16] {};
 	data[0]=__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE);
@@ -352,33 +343,6 @@ void XE::wrapTGLRecovery(void *channel) {
 		__atomic_store_n(&q[15],1,__ATOMIC_RELEASE);
 	}
 	__atomic_fetch_add(&tglRecoveryReturns,1,__ATOMIC_RELEASE);
-}
-
-uint32_t XE::wrapTGLUserFenceWait(void *events,const uint64_t *event) {
- auto *s=callbackXE;
- auto *owner=TGLUserWait::field<void *>(events,0x10);
- if(!owner || owner!=__atomic_load_n(&s->tglAcceleratorOwner,__ATOMIC_ACQUIRE)) {
-  __atomic_fetch_add(&tglUserWaitDelegates,1,__ATOMIC_RELAXED);
-  using Native=uint32_t (*)(void *,const uint64_t *);
-  return TGLUserWait::field<Native>(TGLUserWait::field<void *>(events,0),0x178)(events,event);
- }
- __atomic_fetch_add(&tglUserWaitCalls,1,__ATOMIC_RELAXED);
- struct IO {
-  mach_vm_address_t signal;
-  uint64_t now(){uint64_t t,ns;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);return ns;}
-  void delay(){IOSleep(1);}
-  uint32_t wait(void *events,int index,uint32_t target,uint32_t *actual) {
-   using Wait=uint32_t (*)(void *,int,uint32_t,uint32_t *);
-   return TGLUserWait::field<Wait>(TGLUserWait::field<void *>(events,0),0x238)(events,index,target,actual);
-  }
-  void error(void *events,int reason,int index) {
-   reinterpret_cast<void (*)(void *,int,int)>(signal)(events,reason,index);
-  }
- } io{s->hostSignalHardwareError};
- const auto result=TGLUserWait::finish(io,events,event);
- if(result==TGLUserWait::Failed)__atomic_fetch_add(&tglUserWaitTimeouts,1,__ATOMIC_RELAXED);
- __atomic_fetch_add(&tglUserWaitReturns,1,__ATOMIC_RELEASE);
- return result;
 }
 
 // Native reset has already asserted its domain and saved the context here.
@@ -12823,7 +12787,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				const auto submit=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN18IGAccelFIFOChannel18submitStampCommandEv",address,size);
 				// hostOK already qualifies and routes this exact sleep entry. Call
 				// the routed entry, as the native E8 does, not the saved trampoline.
-				recoveryOK=hostUserWaitReady && hostOK && orgTGLHostWait && size>0xDF668 && submit==address+0x4C506 &&
+				recoveryOK=hostOK && orgTGLHostWait && size>0xDF668 && submit==address+0x4C506 &&
 					patcher.solveSymbol<mach_vm_address_t>(index,recovery,address,size)==address+0x4CA1E &&
 					patcher.solveSymbol<mach_vm_address_t>(index,"__ZN20IGHardwareRingBuffer19resetGraphicsEngineEP17IGHardwareContext",address,size)==address+0x43576 &&
 					patcher.solveSymbol<mach_vm_address_t>(index,"__ZN12IGScheduler56resumeEv",address,size)==address+0x3906C &&
@@ -12861,9 +12825,6 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				}
 				if (recoveryOK) if (auto live=OSSerializer::forTarget(nullptr,tglRecoverySerialize)) {
 					IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoveryLive",live);live->release();
-				}
-				if (recoveryOK) if (auto live=OSSerializer::forTarget(nullptr,tglUserWaitSerialize)) {
-					IORegistryEntry::getRegistryRoot()->setProperty("TGLUserFenceWaitLive",live);live->release();
 				}
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
