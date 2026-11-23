@@ -31,7 +31,7 @@ See [tested features and known issues](#tested-features-and-known-issues) for OS
 
 ### Expected to work, not yet tested on hardware
 
-- Other supported Tiger Lake-U/H35 configurations, including 96 EU, and Tiger Lake-H45.
+- Other supported Tiger Lake-U/H35 configurations, including 96 EU and GT2 video-engine layouts with only VCS2, and Tiger Lake-H45.
 - Other supported Alder Lake-N / Twin Lake configurations.
 - Other supported Alder Lake-H/P/U and Raptor Lake-H/P/U configurations, including video-engine layouts with only VCS2.
 - Other supported Alder Lake-S/HX and Raptor Lake-S/HX configurations.

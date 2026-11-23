@@ -1,8 +1,9 @@
-"""Execute the signed TGL donor's enumeration, primary contexts and EL submission on RAM."""
+"""Replay TGL GT2 and ADL-P fuse admission through the native media rings."""
 import ctypes as C
 import hashlib
 import mmap
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import struct
@@ -16,7 +17,10 @@ assert hashlib.sha256(original).hexdigest() in {
 }
 source = (root / 'WhateverXe/kern_xe.cpp').read_text()
 patch_body = source[source.index('bool videoRoutingReady ='):source.index('patcher.clearError();',source.index('replace(mediaContext'))]
-selection = next(line.strip() for line in source.splitlines() if 'adlpPrimaryVCS2 = renderReady' in line)
+adl_readout = re.search(r'auto gt=AlderLakeN::readGT\(io,barReady && xelpMemoryMatches\(pci\),[^;]+;',source)[0]
+tgl_readout = re.search(r'auto gt=AlderLakeN::readGT\(io,true,&edram,tglGT2Detected[^;]+;',source)[0]
+tgl_admission = source[source.index('const bool readoutReady='):source.index('physicalGPU->setProperty("TGLGT2Qualified"')] + '}'
+adl_selection = re.search(r'mobilePrimaryVCS2 = renderReady[^;]+;',source)[0]
 # Stand in for Lilu's bounded byte replacement only. Compile the production
 # fuse selection, all preconditions, patch sites and post-write checks.
 gt_fixture = (root/'tests/alderlake_n.cpp').read_text()
@@ -38,32 +42,53 @@ struct KernelPatcher {
         else memcpy(site,p->to,p->length);
     }
 };
-extern "C" bool install(uintptr_t address,size_t size,uint32_t mask) {
+extern "C" bool install(uintptr_t address,size_t size,bool tgl,uint32_t mediaFuse,bool urbReady) {
     auto io = firmwareGT();
-    io.regs[0x913c]=15; io.regs[0x9134]=0; io.regs[0x9118]=0xc0;
-    io.regs[0x9140]=0xe00ffU ^ mask;
+    io.regs[0x913c]=tgl ? 7 : 15;
+    io.regs[0x9134]=0;
+    io.regs[0x9118]=0xc0;
+    io.regs[0x9140]=mediaFuse;
     uint32_t edram=UINT32_MAX;
-    auto gt=AlderLakeN::readGT(io,true,&edram,XELP::decodeADLPGT);
-    bool renderReady=false,display13BootReady=true,adlnNativeReady=false;
-    RENDER_GATE
-    BOOT_GATE
-    if(!adlnNativeReady) return false;
-    assert(gt.releasedMask==3 && gt.resources.eus==64 && gt.resources.urbKiB==384);
-    bool adlpRenderRequested=true,adlpPrimaryVCS2=false,urbReady=true;
+    bool mobilePrimaryVCS2=false;
+    if(tgl) {
+        bool tglGT2Detected=true,tglGT2Ready=false,display12SmallGTDetected=false,display12SmallGTReady=false;
+        XELP::GTResources display12SmallGT,tglGT2Resources;
+        TGL_READOUT
+        TGL_ADMISSION
+        if(!tglGT2Ready) return false;
+        assert(tglGT2Resources.eus==48 && tglGT2Resources.l3Banks==6);
+        assert(gt.fuses[4]==mediaFuse && gt.releasedMask==3 && gt.resources.urbKiB==384);
+    } else {
+        bool barReady=true,adlnNativeRequested=true,adlpRenderRequested=true;
+        bool renderReady=false,display13BootReady=true,adlnNativeReady=false;
+        auto pci=nullptr;
+        auto xelpMemoryMatches=[](void *) { return true; };
+        ADL_READOUT
+        RENDER_GATE
+        ADL_SELECT
+        BOOT_GATE
+        if(!adlnNativeReady) return false;
+        assert(gt.fuses[4]==mediaFuse && gt.releasedMask==3 && gt.resources.eus==64 && gt.resources.urbKiB==384);
+    }
     void *currentGraphics=nullptr;
     KernelPatcher patcher;
-    SELECT
     PATCH
     return videoRoutingReady;
 }
-""".replace('GT_IO',io).replace('RENDER_GATE',render_gate).replace('BOOT_GATE',boot_gate).replace('SELECT',selection).replace('PATCH',patch_body)
+"""
+for key, body in {
+    'GT_IO':io, 'TGL_READOUT':tgl_readout, 'TGL_ADMISSION':tgl_admission,
+    'ADL_READOUT':adl_readout,
+    'RENDER_GATE':render_gate, 'ADL_SELECT':adl_selection, 'BOOT_GATE':boot_gate, 'PATCH':patch_body,
+}.items():
+    adapter = adapter.replace(key, body)
 tmp = tempfile.TemporaryDirectory()
 directory = Path(tmp.name)
 (directory/'adapter.cpp').write_text(adapter)
 subprocess.run(['clang++','-arch','x86_64','-std=c++17','-dynamiclib','-I'+str(root/'WhateverXe'),
                 str(directory/'adapter.cpp'),'-o',str(directory/'adapter.dylib')],check=True)
 install = C.CDLL(str(directory/'adapter.dylib')).install
-install.argtypes = [C.c_size_t,C.c_size_t,C.c_uint32]
+install.argtypes = [C.c_size_t,C.c_size_t,C.c_bool,C.c_uint32,C.c_bool]
 install.restype = C.c_bool
 registers = C.c_uint64 * (0x200000 // 8)
 accel = C.create_string_buffer(0x2000)
@@ -78,20 +103,24 @@ struct.pack_into('<Q', frame, 0x40, sentinel)
 args = C.CFUNCTYPE(C.c_uint64, C.c_void_p, C.c_uint64, C.c_void_p)
 
 
-def replay(mask):
+def replay(tgl, mask):
     image = mmap.mmap(-1, len(original), prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
     image[:] = original
     base = C.addressof(C.c_char.from_buffer(image))
-    for invalid in (0, 2, 8):
-        assert not install(base,len(image),invalid)
+    fuse = 0xe00ff ^ mask
+    for invalid in (0xe00ff, 0xe00fd, 0xe00f7, 0xe00f3, 0xf00fb, 0xffffffff):
+        assert not install(base,len(image),tgl,invalid,True) and image[:] == original
     if mask == 4:
         # A changed donor at any site must prevent admission before the first write.
+        assert not install(base,len(image),tgl,fuse,False) and image[:] == original
         for offset in (0x25c8e,0xb09b0,0xbe8a0):
             image[offset] ^= 1
             damaged = image[:]
-            assert not install(base,len(image),mask) and image[:] == damaged
+            assert not install(base,len(image),tgl,fuse,True) and image[:] == damaged
             image[offset] ^= 1
-    assert install(base,len(image),mask)
+    assert install(base,len(image),tgl,fuse,True)
+    if mask != 4:
+        assert image[:] == original
 
     def run(start, stops, prefix, result, arg1=0, arg2=0, arg3=0):
         # Save ABI registers touched by the original block and fixture.
@@ -104,9 +133,14 @@ def replay(mask):
             image[stop:stop+len(tail)] = tail
         return args(base + begin)(arg1, arg2, arg3)
 
-    # R15=accelerator, R13D=enabled media bits from getGPUInfo.
+    # Read 0x9140, invert the physical disable bits and apply the donor filter.
+    # ForceWake and logging frame the block in getGPUInfo and are modeled here.
+    struct.pack_into('<I', bar, 0x9140, fuse)
+    enabled = run(0x284f7,[0x2850b],'48 89 f8 41 56','44 89 e8 41 5e',C.addressof(bar))
+    assert enabled == mask | 0x10000
+    # R15=accelerator, R13D=the real result of the donor's fuse read.
     struct.pack_into('<Q', accel, 0x1300, 0x3f)
-    run(0x28591, [0x28605], '49 89 ff 49 89 f5', '', C.addressof(accel), mask | 0x10000)
+    run(0x28591, [0x28605], '49 89 ff 49 89 f5', '', C.addressof(accel), enabled)
     present, = struct.unpack_from('<Q', accel, 0x1300)
     assert present == {1:0x2f,4:0x37,5:0x3f}[mask]
     # Startup tests the enumerated engine and copies the system context template.
@@ -156,8 +190,10 @@ def replay(mask):
     other = 0x1c0000 if mask == 4 else 0x1d0000
     assert struct.unpack_from('<I',bar,other+0x550)[0] == 0
     image.close()
-    print(f'VCS mask {mask}, native type {engine}, EL queue {target+0x510:#x}, load {target+0x550:#x}')
+    family = 'TGL GT2 (48 EU)' if tgl else 'ADL-P/U (64 EU)'
+    print(f'{family}, VCS mask {mask}, native type {engine}, EL queue {target+0x510:#x}, load {target+0x550:#x}')
 
 
-for video in (1, 4, 5):
-    replay(video)
+for tiger_lake in (True, False):
+    for video in (1, 4, 5):
+        replay(tiger_lake, video)

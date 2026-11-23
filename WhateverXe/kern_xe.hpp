@@ -121,6 +121,7 @@ private:
     bool display12SmallGTDetected {},display12SmallGTReady {};
     bool tglGT2Detected {},tglGT2Ready {};
     XELP::GTResources tglGT2Resources;
+    bool mobilePrimaryVCS2 {};
     bool adlsDisplaySelected {},adlsDisplayHooksReady {};
     bool adlsPortInitReady {},tglHPDHookReady {};
     bool adlsPLLTableReady {},adlsClockReady {},adlsPowerReady {},adlsPanelPWMReady {};
@@ -244,7 +245,6 @@ private:
  bool display13DPAltProbeReady {},display13DPProbeReady {},display13TCProbeReady {},display13TCDPProbeReady {};
  bool adlpDisplaySelected {};
  bool adlpRenderRequested {};
- bool adlpPrimaryVCS2 {};
  Display13OutputWiring display13BoardWiring(IOService *);
  unsigned display13PreparedDDI {UINT32_MAX};
  bool prepareDisplay13BootScanout(IOPCIDevice *);
