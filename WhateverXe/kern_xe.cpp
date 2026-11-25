@@ -45,6 +45,29 @@
 #include "kern_alderlake_n_gpu.hpp"
 #include "kern_display13_fb_memory.hpp"
 #include "kern_display13_handoff.hpp"
+#include "kern_tgl_edp_handoff.hpp"
+
+namespace {
+enum TGLBootPhase : unsigned { Unseen, Available, Checking, Retained, Finished };
+struct TGLBootPanel {
+    Display13Handoff::Stream firmware {};
+    unsigned phase {};
+    void *fb {}, *path {};
+    uint32_t mode {};
+    IODetailedTimingInformationV2 request {};
+};
+TGLBootPanel tglBootPanels[4];
+void invalidateTGLBootPanels() {
+    for (auto &boot : tglBootPanels)
+        __atomic_store_n(&boot.phase, Finished, __ATOMIC_RELEASE);
+}
+void endTGLBootMode(void *path) {
+    if (!path) return;
+    const auto pipe = Display13FBMemory::field<uint32_t>(path,0x3640);
+    if (pipe < 4) __atomic_store_n(&tglBootPanels[pipe].phase, Finished, __ATOMIC_RELEASE);
+}
+}
+
 #include "kern_display13_fb_gtt.hpp"
 #include "kern_display13_fb_sysmem.hpp"
 #include "kern_display13_fb_topology.hpp"
@@ -4578,6 +4601,15 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 						{0x1638A0, 0}, {0x163890, 0}, {0x163894, 0}};
 					auto base = reinterpret_cast<volatile uint8_t *>(mmio->getVirtualAddress());
 					if (!adlsDisplaySelected && base && mmio->getLength() >= 0x1638A4) {
+                        if (mmio->getLength() >= 0x164294) {
+                            const auto read = [&](uint32_t reg) { return *reinterpret_cast<volatile uint32_t *>(base + reg); };
+                            for (unsigned pipe = 0; pipe < 4; ++pipe) {
+                                auto &boot = tglBootPanels[pipe];
+                                if (TGLEDPHandoff::capture(read, pipe, boot.firmware))
+                                    __atomic_store_n(&boot.phase, Available, __ATOMIC_RELEASE);
+                            }
+                        }
+
 						for (auto &reg : registers)
 							reg[1] = *reinterpret_cast<volatile uint32_t *>(base + reg[0]);
 						pci->setProperty("TGLBootPortRegisters", registers, sizeof(registers));
@@ -18310,6 +18342,74 @@ uint32_t XE::wrapTGLGMBus(void *controller, uint32_t bus, uint32_t speed, void *
 	return result;
 }
 
+bool XE::selectTGLBootDepth(bool update, void *controller, void *fb, void *path, void *params,
+                            const void *timing, void *scaler) {
+    using Display13FBMemory::field;
+    auto self = callbackXE;
+    if (!fb || !path || !timing || !params || !controller || controller != self->tglObservationController ||
+        field<void *>(fb,0x1d0) != controller) return update;
+    const auto pipe = field<uint32_t>(path,0x3640);
+    if (pipe >= 4) return update;
+    auto &boot = tglBootPanels[pipe];
+    unsigned phase = __atomic_load_n(&boot.phase,__ATOMIC_ACQUIRE);
+    if (phase == Finished || phase == Unseen) return update;
+    if (phase == Checking || !__atomic_compare_exchange_n(&boot.phase,&phase,Checking,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+        endTGLBootMode(path);
+        return update;
+    }
+    const auto mode = field<uint32_t>(fb,0x4250);
+    void *port = field<void *>(path,0x3648);
+    const auto ddi = tglPanelDepthPort(port);
+    const auto wanted = static_cast<uint32_t *>(params);
+    uint32_t record[] = {pipe, phase, uint32_t(update), boot.firmware.func, wanted[1], 0};
+    const auto finish = [&](unsigned reason) {
+        __atomic_store_n(&boot.phase,Finished,__ATOMIC_RELEASE);
+        record[5]=reason;
+        IORegistryEntry::getRegistryRoot()->setProperty("TGLBootDepthEnd",record,sizeof(record));
+        return update;
+    };
+    if (!update || ddi > 1 || ((boot.firmware.func >> 27) & 15) != ddi+1 ||
+        !self->orgTGLReadAUX || (phase == Retained && (boot.fb != fb || boot.path != path ||
+        boot.mode != mode || memcmp(&boot.request,timing,sizeof(boot.request))))) return finish(1);
+    // A request which needs no depth promotion has no bootstrap alternative.
+    if (!((wanted[1] ^ boot.firmware.func) & 0x700000)) return finish(2);
+    auto access = field<void *>(controller,0xc40);
+    if (!access) return finish(3);
+    const auto read = [&](uint32_t reg) {
+        return FunctionCast(wrapTGLRegisterRead,self->orgTGLRegisterRead)(access,reg);
+    };
+    const auto sameSource = [&] {
+        Display13Handoff::Stream live {};
+        return TGLEDPHandoff::capture(read,pipe,live) && !memcmp(&boot.firmware,&live,sizeof(live)) &&
+            !(read(0x60410+pipe*0x1000) & 0xc006);
+    };
+    if (!sameSource()) return finish(4);
+    const auto aux = [&](uint32_t reg,void *out,uint32_t size) {return !wrapTGLReadAUX(port,reg,out,size);};
+    Display13Handoff::Receiver sink {}, confirmed {};
+    if (!Display13Handoff::receiver(aux,boot.firmware.lanes(),true,sink)) return finish(5);
+    uint32_t plan[0xf0/4];
+    memcpy(plan,params,sizeof(plan));
+    if (!TGLEDPHandoff::propose(boot.firmware,sink,timing,plan)) return finish(6);
+    if (FunctionCast(wrapTGLRetainedMode,self->orgTGLRetainedMode)(controller,fb,path,plan,timing,scaler))
+        return finish(7);
+    if (!Display13Handoff::receiver(aux,boot.firmware.lanes(),true,confirmed) ||
+        sink.symbolKHz != confirmed.symbolKHz || sink.enhanced != confirmed.enhanced ||
+        sink.alternateReset != confirmed.alternateReset || !sameSource()) return finish(8);
+    boot.fb=fb; boot.path=path; boot.mode=mode;
+    memcpy(&boot.request,timing,sizeof(boot.request));
+    unsigned checking=Checking;
+    if (!__atomic_compare_exchange_n(&boot.phase,&checking,Retained,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))
+        return finish(9);
+    // setupClocks cached the proposed port clock on the framebuffer. The
+    // donor recomputes it at the next modeset; this partial mode uses the GOP clock.
+    const uint64_t linkHz = uint64_t(sink.symbolKHz) * 1000;
+    memcpy(static_cast<uint8_t *>(fb) + 0x4358, &linkHz, sizeof(linkHz));
+    memcpy(params,plan,sizeof(plan));
+    record[5]=10;
+    IORegistryEntry::getRegistryRoot()->setProperty("TGLBootDepthKept",record,sizeof(record));
+    return false;
+}
+
 // hwSetMode copies CRTCParams into the path on a partial update, without
 // programming the MSA. paramsFbCompare checks MSA bit 14 but omits BPC.
 // Reconcile the live stream and the copy used by subsequent setColorMode.
@@ -18317,8 +18417,10 @@ uint32_t XE::wrapTGLGMBus(void *controller, uint32_t bus, uint32_t speed, void *
 bool XE::wrapTGLRetainedMode(void *controller, void *fb, void *path, void *params,
                              const void *timing, void *scaler) {
 	auto self = callbackXE;
-	const bool update = FunctionCast(wrapTGLRetainedMode, self->orgTGLRetainedMode)(
+	bool update = FunctionCast(wrapTGLRetainedMode, self->orgTGLRetainedMode)(
 		controller, fb, path, params, timing, scaler);
+	if (reinterpret_cast<uintptr_t>(__builtin_return_address(0)) == self->tglRetainedModeCaller)
+		update = selectTGLBootDepth(update,controller,fb,path,params,timing,scaler);
 	if (update || reinterpret_cast<uintptr_t>(__builtin_return_address(0)) != self->tglRetainedModeCaller ||
 	    !controller || controller != self->tglObservationController || !fb || !path || !timing || !params)
 		return update;
@@ -18962,6 +19064,7 @@ void XE::wrapTGLControllerStop(void *controller, IOService *provider) {
   __atomic_store_n(&s->tglStopInProgress,false,__ATOMIC_RELEASE);return;
  }
  if(__atomic_load_n(&tglBootstrapAUX.enabled,__ATOMIC_ACQUIRE))__atomic_fetch_add(&tglBootstrapAUX.stopSeen,1,__ATOMIC_RELAXED);
+ invalidateTGLBootPanels();
  tglRecordStartOrder(7,controller);
  IORecursiveLockLock(s->tglPathPoolLock);
  s->tglLeasesStopping=true;
@@ -19562,6 +19665,8 @@ uint32_t XE::wrapTGLLightUpDP(void *controller, void *fb, void *path, const void
 }
 
 uint32_t XE::wrapTGLDisableDisplay(void *controller, void *fb, void *path, uint8_t flag) {
+	if (callbackXE->tglRetainedModeCaller && controller == callbackXE->tglObservationController)
+		endTGLBootMode(path);
 	auto caller = __builtin_return_address(0);
 	tglObservePath(nullptr, path, 4, false, 0, flag, caller);
 	auto s = callbackXE;
@@ -21030,6 +21135,12 @@ void XE::tglComboAUXReference(void *port,bool acquire) {
 }
 
 uint32_t XE::wrapTGLDisablePort(void *port) {
+	if (callbackXE->tglRetainedModeCaller) {
+		const auto ddi=tglPanelDepthPort(port);
+		for (auto &boot : tglBootPanels)
+			if (ddi < 2 && ((boot.firmware.func >> 27) & 15) == ddi+1)
+				__atomic_store_n(&boot.phase,Finished,__ATOMIC_RELEASE);
+	}
 	const auto result=FunctionCast(wrapTGLDisablePort,callbackXE->orgTGLDisablePort)(port);
 	tglComboAUXReference(port,false);
 	return result;

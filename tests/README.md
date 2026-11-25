@@ -21,6 +21,14 @@ The host supplies register readback and the parent mode decision. Panel
 output and link training require hardware observation. The 6-to-8 bpc input
 comes from the [TL156MDMP01 register captures](https://github.com/WilliamAlexanda/macOS-for-RedmiBook-Pro-15-2021/blob/main/docs/igpu-whateverxe-native.md).
 
+The optional original-framebuffer mode of `tgl_boot_depth` runs the
+`hwRegsNeedUpdate` decision on the initial 6-to-8 bpc request from the
+TL156MDMP01 record and on the alternative plan for the retained link.
+Timing, PLL, M/N and AUX values supplied by the fixture are synthetic.
+Checks cover source changes, receiver lane loss, native forced modesets,
+HDR, DSC, VSC, refresh changes and retirement at the next mode or stop.
+The physical takeover and subsequent scanout require a separate hardware run.
+
 ## Maintaining test contracts
 
 `tgl_recovery` runs the production wrapper and helper against ABI-matched
