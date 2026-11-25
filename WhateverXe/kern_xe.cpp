@@ -12982,6 +12982,46 @@ uint32_t XE::wrapDisplay13Shutdown(void *controller,void *fb) {
  return result;
 }
 
+// DP_TRAINING_AUX_RD_INTERVAL belongs to the receiver caps selected by the
+// donor. Its top bit advertises extended caps; only bits 6:0 encode the delay.
+static bool installDPTrainingInterval(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN14AppleIntelPort11getDPCDInfoEv",address,size);
+ patcher.clearError();
+ if(fn!=address+0x1de0e || size<0x1e97c)return false;
+ const auto image=reinterpret_cast<const uint8_t *>(address);
+ const uint8_t frame[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0x98,0,0,0};
+ const uint8_t selected[]={0x48,0x8b,0x45,0xa0,0x48,0x8b,0x4d,0xa8,0x48,0x89,0x4b,8,0x48,0x89,3,0x44,0x88,0x73,8};
+ const uint8_t save[]={0x48,0x89,0x9d,0x48,0xff,0xff,0xff,0x4c,0x89,0xa5,0x60,0xff,0xff,0xff};
+ const uint8_t restore[]={0x4c,0x8b,0xb5,0x60,0xff,0xff,0xff,0x48,0x8b,0x9d,0x48,0xff,0xff,0xff};
+ const uint8_t store[]={0x8a,0x45,0xc0,0x24,3,0x41,0x88,0x87,0xf9,0,0,0,
+                        0x8a,0x45,0xc1,0x41,0x88,0x87,0xfa,0,0,0};
+ if(memcmp(image+0x1de0e,frame,sizeof(frame)) || memcmp(image+0x1dfac,selected,sizeof(selected)) ||
+    memcmp(image+0x1dfc9,save,sizeof(save)) || memcmp(image+0x1e890,restore,sizeof(restore)) ||
+    memcmp(image+0x1e964,store,sizeof(store)) || image[0x1e97a]!=0x84 || image[0x1e97b]!=0xdb)return false;
+
+ // At the base/extended join, [rbp-0x40] holds the effective block. BL is
+ // the donor's selection flag. Carry byte 14 in BH alongside it, through
+ // the same stack spill/reload. RSP = RBP-0xc0 throughout these two spills.
+ const uint8_t capture[]={0x8a,0x7d,0xce,                     // mov bh,[rbp-0x32]
+                          0x48,0x89,0x5c,0x24,8,              // mov [rsp+8],rbx
+                          0x4c,0x89,0x64,0x24,0x20,0x90};     // mov [rsp+0x20],r12
+ // Keep the donor's separate AUX read for byte 0x0d and its two low bits.
+ // Cache the interval from the successful capability read even when that
+ // later transaction fails or returns different basic receiver capabilities.
+ const uint8_t cache[]={0x8a,0x45,0xc0,                       // mov al,[rbp-0x40]
+                        0x88,0xfc,                            // mov ah,bh
+                        0x66,0x25,3,0x7f,                     // and ax,0x7f03
+                        0x66,0x41,0x89,0x87,0xf9,0,0,0,      // mov [r15+0xf9],ax
+                        0x90,0x90,0x90,0x90,0x90};
+ static_assert(sizeof(capture)==sizeof(save) && sizeof(cache)==sizeof(store),"DPCD interval patch size");
+ patcher.routeBlock(address+0x1dfc9,capture,sizeof(capture));
+ patcher.clearError();
+ if(memcmp(image+0x1dfc9,capture,sizeof(capture)))return false;
+ patcher.routeBlock(address+0x1e964,cache,sizeof(cache));
+ patcher.clearError();
+ return !memcmp(image+0x1e964,cache,sizeof(cache));
+}
+
 // One entry owns donor ABI/lifecycle repairs for every hardware backend.
 // Backend installers cannot independently opt into or replace these hooks.
 bool XE::processFramebufferKext(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
@@ -12998,6 +13038,7 @@ bool XE::processFramebufferKext(KernelPatcher &patcher,size_t index,mach_vm_addr
  if(display13FramebufferRequested)
   processDisplay13Shutdown(patcher,index,address,size);
 
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXDPTrainingIntervalReady",installDPTrainingInterval(patcher,index,address,size));
  framebufferDonorCommonReady=processFramebufferCommon(patcher,index,address,size);
  // Install hardware routes even after a common failure so their diagnostics
  // remain available. The common start gate never enters native startup then.
