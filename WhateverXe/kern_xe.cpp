@@ -13606,6 +13606,21 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRouteGammaWrites", routed);
 				patcher.clearError();
 			}
+			if (tglPanelDepthReady && XELP::displayAdapter(xeProfile.family) == XELP::DisplayAdapter::TGL &&
+				!display13FramebufferRequested && !adlsDisplaySelected && orgTGLRegisterRead && orgTGLRegisterWrite) {
+				const char *symbol = "__ZN31AppleIntelFramebufferController16hwRegsNeedUpdateEP21AppleIntelFramebufferP21AppleIntelDisplayPathP10CRTCParamsPK29IODetailedTimingInformationV2PN16AppleIntelScaler12SCALERPARAMSE";
+				const uint8_t call[] = {0xe8,0x9e,0xf3,0xff,0xff,0x84,0xc0,0x74,0x3d};
+				const auto target = patcher.solveSymbol(index, symbol, address, size);
+				const bool known = size >= 0x4fca1 + sizeof(call) && target == address + 0x4f044 &&
+					!memcmp(reinterpret_cast<void *>(address + 0x4fca1), call, sizeof(call));
+				patcher.clearError();
+				KernelPatcher::RouteRequest route(symbol, wrapTGLRetainedMode, orgTGLRetainedMode);
+				if (known && patcher.routeMultiple(index, &route, 1, address, size))
+					tglRetainedModeCaller = address + 0x4fca6;
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLRetainedHook", bool(tglRetainedModeCaller));
+				patcher.clearError();
+			}
+
 			{
 				tglStreamLock = IOSimpleLockAlloc();
 				tglProgramLock = IOSimpleLockAlloc();
@@ -14359,6 +14374,7 @@ void XE::processNativePanel(KernelPatcher &patcher,size_t index,mach_vm_address_
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLPanelDepthReady",tglPanelDepthReady);
 				patcher.clearError();
 			}
+
 
    if(tglActive) {
     // PANEL_TIMING_INSTALL: exact property writer and its native consumer.
@@ -18292,6 +18308,62 @@ uint32_t XE::wrapTGLGMBus(void *controller, uint32_t bus, uint32_t speed, void *
 		IORegistryEntry::getRegistryRoot()->setProperty(key, r, sizeof(r));
 	}
 	return result;
+}
+
+// hwSetMode copies CRTCParams into the path on a partial update, without
+// programming the MSA. paramsFbCompare checks MSA bit 14 but omits BPC.
+// Reconcile the live stream and the copy used by subsequent setColorMode.
+// Full modesets own the transition to a new link depth.
+bool XE::wrapTGLRetainedMode(void *controller, void *fb, void *path, void *params,
+                             const void *timing, void *scaler) {
+	auto self = callbackXE;
+	const bool update = FunctionCast(wrapTGLRetainedMode, self->orgTGLRetainedMode)(
+		controller, fb, path, params, timing, scaler);
+	if (update || reinterpret_cast<uintptr_t>(__builtin_return_address(0)) != self->tglRetainedModeCaller ||
+	    !controller || controller != self->tglObservationController || !fb || !path || !timing || !params)
+		return update;
+
+	auto displayPath = static_cast<uint8_t *>(path);
+	auto mode = static_cast<uint32_t *>(params);
+	auto port = *reinterpret_cast<void **>(displayPath + 0x3648);
+	const auto ddi = tglPanelDepthPort(port);
+	const auto pipe = *reinterpret_cast<uint32_t *>(displayPath + 0x3640);
+	if (ddi > 1 || pipe >= 4 || *reinterpret_cast<void **>(static_cast<uint8_t *>(fb) + 0x1d0) != controller ||
+	    *reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(timing) + 0x88) != 1)
+		return update;
+
+	auto access = *reinterpret_cast<void **>(static_cast<uint8_t *>(controller) + 0xc40);
+	if (!access) return update;
+	const auto read = FunctionCast(wrapTGLRegisterRead, self->orgTGLRegisterRead);
+	const auto write = FunctionCast(wrapTGLRegisterWrite, self->orgTGLRegisterWrite);
+	const auto offset = pipe * 0x1000U;
+	const auto link = read(access, 0x60400 + offset);
+	// Enabled DP SST, physically routed to this internal port. Respect every
+	// native link setting including an explicit change of transport depth.
+	if (link != mode[1] || (link & 0xff000000U) != (0x82000000U | ((ddi + 1) << 27)))
+		return update;
+	const auto depth = (link >> 20) & 7;
+	if (depth > 2) return update;
+	const auto pipeMisc = read(access, 0x70030 + offset);
+	const auto msa = read(access, 0x60410 + offset);
+	auto &plannedMSA = mode[0xc / 4];
+	const auto plannedPipe = mode[0x30 / 4];
+	// MSA bit 14 delegates colorimetry to VSC SDP. Pre-Display13 PIPE_MISC
+	// BPC is the dithering target, meaningful only with dithering enabled.
+	if (pipeMisc == UINT32_MAX || msa == UINT32_MAX || ((msa | plannedMSA) & 0xc006) ||
+	    ((plannedPipe & 0x10) && ((plannedPipe >> 5) & 7) != depth))
+		return update;
+	const uint32_t msaDepth[] = {0x20, 0x40, 0x00}; // transport 8, 10, 6 bpc
+	const auto correctedMSA = (msa & ~0xe0U) | msaDepth[depth];
+	auto correctedPipe = pipeMisc;
+	if ((pipeMisc & plannedPipe & 0x10) != 0)
+		correctedPipe = (pipeMisc & ~0xe0U) | (plannedPipe & 0xe0U);
+	if (pipeMisc != correctedPipe) write(access, 0x70030 + offset, correctedPipe);
+	if (msa != correctedMSA) write(access, 0x60410 + offset, correctedMSA);
+	plannedMSA = (plannedMSA & ~0xe0U) | msaDepth[depth];
+	uint32_t state[] = {ddi, pipe, link, pipeMisc, correctedPipe, msa, correctedMSA};
+	IORegistryEntry::getRegistryRoot()->setProperty("TGLRetainedDepthLast", state, sizeof(state));
+	return update;
 }
 
 // Successful base reads belong to a concrete port, not an FB index. Clear

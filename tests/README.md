@@ -12,6 +12,15 @@ the mandatory local dependencies of each OS's actual VA driver and exercises
 the production WebKit GPU access decision for their installed paths. The
 kernel signing queries are modeled. Safari playback requires a separate test.
 
+`tgl_retained_depth` exercises the Tiger Lake RGB eDP partial-mode callback and
+its writes to the selected pipe and transcoder. It varies 6, 8 and 10 bpc,
+a separately routed panel, full modesets and VSC color signaling. With the
+original framebuffer, `tgl_retained_depth_native` also executes its
+`paramsFbCompare` against stale MSA depth and requested transport changes.
+The host supplies register readback and the parent mode decision. Panel
+output and link training require hardware observation. The 6-to-8 bpc input
+comes from the [TL156MDMP01 register captures](https://github.com/WilliamAlexanda/macOS-for-RedmiBook-Pro-15-2021/blob/main/docs/igpu-whateverxe-native.md).
+
 ## Maintaining test contracts
 
 `tgl_recovery` runs the production wrapper and helper against ABI-matched
