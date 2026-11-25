@@ -6,6 +6,9 @@
 #include <vector>
 #include <sys/mman.h>
 
+static const char *bootArgument = "";
+static bool checkKernelArgument(const char *name) { return !strcmp(name,bootArgument); }
+
 // PRODUCTION_STATE
 using Compare = bool(*)(void*,void*,void*,void*,const void*,void*);
 struct IORegistryEntry {
@@ -69,8 +72,10 @@ int main(int argc,char **argv) {
             {0x60040,6},{0x60044,5},{0x70030,0x01000050},{0x60410,1}};
         for(unsigned i=0;i<6;++i)registers[0x60000+4*i]=0x10203040+i;
         auto &boot=tglBootPanels[0];boot={};
-        assert(TGLEDPHandoff::capture([](auto r){return reg(nullptr,r);},0,boot.firmware));
-        boot.phase=Available;
+        // Capture under the same boot policy as the framebuffer entry.
+        bootArgument="-wex-tgl-edp-keep";
+        captureTGLBootPanels([](auto r){return reg(nullptr,r);});
+        assert(boot.phase==Available);
         uint32_t plan[60]{};
         alignas(8) uint8_t ctl[0x1000]{},fb[0x4400]{},path[0x3660]{},port[0x600]{},cfg[16]{};
         put(fb,0x1d0,ctl+0);put(ctl,0xc40,ctl+0);put(path,0x3644,2U);
@@ -112,5 +117,49 @@ int main(int argc,char **argv) {
         if(fault==0)invalidateTGLBootPanels();else put(fb,0x4250,1U);
         memcpy(plan,old,sizeof(plan));
         assert(XE::selectTGLBootDepth(true,ctl,fb,path,plan,&timing,nullptr) && !memcmp(old,plan,sizeof(plan)));
+    }
+    if (!donor) return 0;
+    fault=0;
+    // Model an ordinary running 8-bpc GOP at 2560x1440@80, 4 lanes of HBR2.
+    registers={{0x45404,5},{0x70008,0xc0000000},{0x60400,0x8a030006},{0x60404,0},
+      {0x64000,0x80000006},{0x46140,0x10000000},{0x60540,0x80040300},
+      {0x78000,0},{0x78004,0},{0x164280,0},{0x46010,0xcc000000},{0x51004,0},
+      {0x164284,337|(16384<<10)},{0x164288,(2<<2)|(1<<6)},
+      {0x6001c,2559U<<16|1439U},{0x60030,18},{0x60034,40},
+      {0x60040,3},{0x60044,5},{0x70030,0x01000010},{0x60410,0x21}};
+    const uint32_t raster[] = {2699U<<16|2559U,2699U<<16|2559U,2639U<<16|2599U,
+                               1499U<<16|1439U,1499U<<16|1439U,1450U<<16|1444U};
+    for (unsigned i=0; i<6; ++i) registers[0x60000+4*i]=raster[i];
+    tglBootPanels[0]={};
+    bootArgument="";
+    captureTGLBootPanels([](uint32_t)->uint32_t {assert(false && "default handoff read MMIO");return 0;});
+    IODetailedTimingInformationV2 timing{};
+    timing.horizontalActive=2560; timing.horizontalBlanking=140;
+    timing.horizontalSyncOffset=40; timing.horizontalSyncPulseWidth=40;
+    timing.verticalActive=1440; timing.verticalBlanking=60;
+    timing.verticalSyncOffset=5; timing.verticalSyncPulseWidth=6;
+    timing.pixelClock=324000000; timing.pixelEncoding=1; timing.dynamicRange=1;
+    timing.bitsPerColorComponent=4;  // RGB 10 bpc
+
+    alignas(8) uint8_t ctl[0x1000]{},fb[0x4400]{},path[0x3660]{},port[0x600]{},cfg[16]{};
+    put(fb,0x1d0,ctl+0); put(ctl,0xc40,ctl+0); put(path,0x3644,2U);
+    put(path,0x3648,port+0); put(port,0x548,cfg+0);
+    self.tglObservationController=ctl; self.orgTGLRegisterRead=reg;
+    self.orgTGLRetainedMode=reinterpret_cast<Compare>(donor+0x4f044);
+    put(donor,0x138c50+0x120,uintptr_t(0));
+
+    uint32_t existing[60]{},desired[60]{},returned[60]{};
+    existing[1]=registers.at(0x60400); existing[3]=0x21; existing[12]=0x01000010;
+    memcpy(existing+4,raster,sizeof(raster)); existing[10]=registers.at(0x6001c);
+    existing[14]=3; existing[15]=5; existing[16]=18; existing[17]=40;
+    memcpy(path+0x128,existing,sizeof(existing));
+    memcpy(desired,existing,sizeof(desired));
+    desired[1]=0x8a130006; desired[3]=0x41; desired[12]=0x01800030;
+    desired[16]=9; desired[17]=16;  // 9.72 Gbit/s of 17.28 Gbit/s payload.
+    for (unsigned attempt=0; attempt<2; ++attempt) {
+        memcpy(returned,desired,sizeof(returned));
+        bool full=self.orgTGLRetainedMode(ctl,fb,path,returned,&timing,nullptr);
+        assert(full && XE::selectTGLBootDepth(full,ctl,fb,path,returned,&timing,nullptr));
+        assert(!memcmp(returned,desired,sizeof(returned)));
     }
 }

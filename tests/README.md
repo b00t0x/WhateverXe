@@ -23,7 +23,9 @@ comes from the [TL156MDMP01 register captures](https://github.com/WilliamAlexand
 
 The optional original-framebuffer mode of `tgl_boot_depth` runs the
 `hwRegsNeedUpdate` decision on the initial 6-to-8 bpc request from the
-TL156MDMP01 record and on the alternative plan for the retained link.
+TL156MDMP01 record and on the alternative plan for the retained link with
+`-wex-tgl-edp-keep`. Without that argument, an 8 bpc boot mode must allow
+the native initial and repeated 10 bpc request without changing its plan.
 Timing, PLL, M/N and AUX values supplied by the fixture are synthetic.
 Checks cover source changes, receiver lane loss, native forced modesets,
 HDR, DSC, VSC, refresh changes and retirement at the next mode or stop.

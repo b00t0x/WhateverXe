@@ -57,6 +57,16 @@ struct TGLBootPanel {
     IODetailedTimingInformationV2 request {};
 };
 TGLBootPanel tglBootPanels[4];
+// A healthy firmware link alone does not justify suppressing a native
+// full modeset. Only arm the initial handoff when explicitly requested.
+template<class Read> void captureTGLBootPanels(Read read) {
+    if (!checkKernelArgument("-wex-tgl-edp-keep")) return;
+    for (unsigned pipe = 0; pipe < 4; ++pipe) {
+        auto &boot = tglBootPanels[pipe];
+        if (TGLEDPHandoff::capture(read, pipe, boot.firmware))
+            __atomic_store_n(&boot.phase, Available, __ATOMIC_RELEASE);
+    }
+}
 void invalidateTGLBootPanels() {
     for (auto &boot : tglBootPanels)
         __atomic_store_n(&boot.phase, Finished, __ATOMIC_RELEASE);
@@ -4605,11 +4615,7 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 					if (!adlsDisplaySelected && base && mmio->getLength() >= 0x1638A4) {
                         if (mmio->getLength() >= 0x164294) {
                             const auto read = [&](uint32_t reg) { return *reinterpret_cast<volatile uint32_t *>(base + reg); };
-                            for (unsigned pipe = 0; pipe < 4; ++pipe) {
-                                auto &boot = tglBootPanels[pipe];
-                                if (TGLEDPHandoff::capture(read, pipe, boot.firmware))
-                                    __atomic_store_n(&boot.phase, Available, __ATOMIC_RELEASE);
-                            }
+                            captureTGLBootPanels(read);
                         }
 
 						for (auto &reg : registers)
