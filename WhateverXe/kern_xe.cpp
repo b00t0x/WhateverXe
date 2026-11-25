@@ -123,6 +123,8 @@ void endTGLBootMode(void *path) {
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOEventSource.h>
+#include <kern/thread_call.h>
+#include <kern/clock.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSSerialize.h>
@@ -11744,6 +11746,8 @@ static void (*xelpIRQWake)(void *,bool,unsigned);
 static IOSimpleLock *xelpIRQLock;
 static IOTimerEventSource *xelpIRQTimer;
 static IOWorkLoop *xelpIRQLoop;
+static thread_call_t xelpIRQCall;
+static bool xelpIRQInstalled;
 static OSObject *xelpIRQBridge;
 static XELPVideoIRQ::State xelpIRQState;
 static bool xelpIRQEnabled,xelpIRQArmed;
@@ -11753,7 +11757,14 @@ static XELPVideoIRQIO xelpIRQIO(void *bridge) {
 }
 static void xelpIRQArm() {
  if(xelpIRQState.pending && !xelpIRQArmed) {
-  xelpIRQArmed=true;xelpIRQTimer->setTimeoutMS(xelpIRQState.delayMS);
+  xelpIRQArmed=true;
+  if(xelpIRQCall) {
+   uint64_t deadline;
+   clock_interval_to_deadline(xelpIRQState.delayMS,kMillisecondScale,&deadline);
+   thread_call_enter_delayed(xelpIRQCall,deadline);
+  } else {
+   xelpIRQTimer->setTimeoutMS(xelpIRQState.delayMS);
+  }
  }
 }
 static void xelpIRQRetry(OSObject *,IOTimerEventSource *) {
@@ -11782,19 +11793,35 @@ static void xelpIRQRetry(OSObject *,IOTimerEventSource *) {
  if(events)xelpIRQDispatch(bridge,&events);
  xelpIRQWake(owner,false,4);
 }
+static void xelpIRQThreadRetry(thread_call_param_t,thread_call_param_t) {
+ xelpIRQRetry(nullptr,nullptr);
+}
 static bool xelpIRQPrepare() {
- if(!xelpIRQLock)xelpIRQLock=IOSimpleLockAlloc();
- if(!xelpIRQTimer)xelpIRQTimer=IOTimerEventSource::timerEventSource(
+ xelpIRQLock=IOSimpleLockAlloc();
+ if(!xelpIRQLock)return false;
+
+ // Acquire a working retry source before replacing the donor bank reader.
+ // It belongs to the plugin: restarting a bridge does not reattach the timer.
+ xelpIRQTimer=IOTimerEventSource::timerEventSource(
   kIOTimerEventSourceOptionsPriorityWorkLoop,IORegistryEntry::getRegistryRoot(),xelpIRQRetry);
- if(!xelpIRQLoop)xelpIRQLoop=IOWorkLoop::workLoop();
- return xelpIRQLock && xelpIRQTimer && xelpIRQLoop;
+ if(xelpIRQTimer) {
+  xelpIRQLoop=IOWorkLoop::workLoop();
+  if(xelpIRQLoop && xelpIRQLoop->addEventSource(xelpIRQTimer)==kIOReturnSuccess) {
+   xelpIRQTimer->enable();
+   return true;
+  }
+  OSSafeReleaseNULL(xelpIRQLoop);
+  OSSafeReleaseNULL(xelpIRQTimer);
+ }
+ xelpIRQCall=thread_call_allocate_with_options(xelpIRQThreadRetry,nullptr,
+  THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
+ if(xelpIRQCall)return true;
+ IOSimpleLockFree(xelpIRQLock);xelpIRQLock=nullptr;
+ return false;
 }
 static bool xelpIRQBind(void *bridge) {
- if(!xelpIRQTimer)return true; // Host IRQ hooks can be used without this installer.
+ if(!xelpIRQInstalled)return true; // The donor still owns both banks.
  if(xelpIRQBridge)return xelpIRQBridge==bridge;
- if(xelpIRQLoop->addEventSource(xelpIRQTimer)!=kIOReturnSuccess)return false;
- // removeEventSource disables the timer. Reattaching it alone cannot deliver a timeout.
- xelpIRQTimer->enable();
  xelpIRQBridge=static_cast<OSObject *>(bridge);xelpIRQBridge->retain();
  return true;
 }
@@ -11813,14 +11840,20 @@ static void xelpIRQStart(void *bridge) {
  xelpIRQEnabled=true;
  IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
 }
+static IOReturn xelpIRQCancelTimer(OSObject *,void *,void *,void *,void *) {
+ xelpIRQTimer->cancelTimeout();
+ return kIOReturnSuccess;
+}
 static void xelpIRQStop(void *bridge) {
  if(xelpIRQBridge!=bridge)return;
  const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
  xelpIRQEnabled=false;xelpIRQArmed=false;
  IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
- xelpIRQTimer->cancelTimeout();
- xelpIRQLoop->removeEventSource(xelpIRQTimer);
- // Removal joins a callout that passed the enabled check before stop. Retire
+ // Admission and rearming are closed. Join the last callback on its own
+ // execution context before dropping the bridge or allowing another epoch.
+ if(xelpIRQCall)thread_call_cancel_wait(xelpIRQCall);
+ else xelpIRQLoop->runAction(xelpIRQCancelTimer,nullptr);
+ // Retire
  // after it finishes, so it cannot recreate an obligation in a dead epoch.
  const auto finalPrior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
  XELPVideoIRQ::retire(xelpIRQState);
@@ -12337,13 +12370,16 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
                  }
                  const auto service=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN17IGInterruptBridge17serviceInterruptsERK8IGBitSetILm46EE",address,size);
                  const auto wake=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator22SafeForceWakeInterruptEbj",address,size);
-                 hostOK=hostOK && service==address+0x4B3A0 && wake==address+0x2DA26 && xelpIRQPrepare();
+                 hostOK=hostOK && service==address+0x4B3A0 && wake==address+0x2DA26;
                  xelpIRQDispatch=reinterpret_cast<decltype(xelpIRQDispatch)>(service);
                  xelpIRQWake=reinterpret_cast<decltype(xelpIRQWake)>(wake);
                  patcher.clearError();
                  KernelPatcher::RouteRequest videoIRQ {symbol,xelpVideoIRQ};
-                 if(hostOK)hostOK=patcher.routeMultiple(index,&videoIRQ,1,address,size);
-                 if(hostOK)if(auto live=OSSerializer::forTarget(nullptr,xelpIRQSerialize)) {
+                 if(hostOK && xelpIRQPrepare()) {
+                  hostOK=patcher.routeMultiple(index,&videoIRQ,1,address,size);
+                  xelpIRQInstalled=hostOK;
+                 }
+                 if(xelpIRQInstalled)if(auto live=OSSerializer::forTarget(nullptr,xelpIRQSerialize)) {
                   IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQState",live);live->release();
                  }
                  patcher.clearError();
@@ -15714,11 +15750,11 @@ void XE::wrapTGLHostIRQClassEnable(void *bridge) {
  xelpIRQStop(bridge); // Join the previous epoch before native resets its latch/masks.
  if(!xelpIRQBind(bridge)) {
   IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQReady",false);
-  SYSLOG("igfx","cannot attach video IRQ retry owner");return;
+  SYSLOG("igfx","video IRQ bridge already owned");return;
  }
  FunctionCast(wrapTGLHostIRQClassEnable,callbackXE->orgTGLHostIRQClassEnable)(bridge);
  xelpIRQStart(bridge);
- IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQReady",true);
+ IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQReady",xelpIRQInstalled);
  tglFBIRQEnd(r,0);
 }
 void XE::wrapTGLHostIRQClassDisable(void *bridge) {
