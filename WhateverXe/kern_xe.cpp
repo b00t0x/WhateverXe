@@ -7300,8 +7300,14 @@ bool XE::syncDisplay13RetainedMSA(void *ctl,void *fb,void *path,uint32_t *mode,c
     if (depth>=4 || (pipeMisc&0x08000800U) || ((pipeMisc>>5)&7)!=pipeBPC[depth]) return true;
     const auto reg=0x60410+bank;
     const auto msa=io.read(reg);
-    if (msa==UINT32_MAX) return false;
-    if ((msa|mode[3])&0xc006) return true; // VSC SDP or non-RGB signaling
+    if (mode[3]&0xc006) return true; // Requested VSC SDP or non-RGB signaling.
+    if (msa==UINT32_MAX) {
+        // The full native modeset consumes this plan even though the old
+        // notification is unreadable. Its RGB depth follows its own DDI_CTL.
+        mode[3]=(mode[3]&~0xe0U)|msaBPC[depth];
+        return false;
+    }
+    if (msa&0xc006) return true;
     const auto target=(msa&~0xe0U)|msaBPC[depth];
     mode[3]=(mode[3]&~0xe0U)|msaBPC[depth];
     if (target!=msa) {
@@ -18583,6 +18589,7 @@ bool XE::selectTGLBootDepth(bool update, void *controller, void *fb, void *path,
     unsigned checking=Checking;
     if (!__atomic_compare_exchange_n(&boot.phase,&checking,Retained,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))
         return finish(9);
+    if (updateDisplay12RetainedDepth(controller,path,plan)) return finish(11);
     // setupClocks cached the proposed port clock on the framebuffer. The
     // donor recomputes it at the next modeset; this partial mode uses the GOP clock.
     const uint64_t linkHz = uint64_t(sink.symbolKHz) * 1000;
@@ -18602,43 +18609,61 @@ bool XE::wrapTGLRetainedMode(void *controller, void *fb, void *path, void *param
 	auto self = callbackXE;
 	bool update = FunctionCast(wrapTGLRetainedMode, self->orgTGLRetainedMode)(
 		controller, fb, path, params, timing, scaler);
-	if (reinterpret_cast<uintptr_t>(__builtin_return_address(0)) == self->tglRetainedModeCaller)
-		update = selectTGLBootDepth(update,controller,fb,path,params,timing,scaler);
-	if (update || reinterpret_cast<uintptr_t>(__builtin_return_address(0)) != self->tglRetainedModeCaller ||
-	    !controller || controller != self->tglObservationController || !fb || !path || !timing || !params)
-		return update;
+    if (reinterpret_cast<uintptr_t>(__builtin_return_address(0)) != self->tglRetainedModeCaller ||
+        !controller || controller!=self->tglObservationController || !fb || !path || !timing || !params ||
+        Display13FBMemory::field<void *>(fb,0x1d0)!=controller) return update;
+    if (update) return selectTGLBootDepth(true,controller,fb,path,params,timing,scaler);
+    // A native partial decision also ends any bootstrap alternative.
+    selectTGLBootDepth(false,controller,fb,path,params,timing,scaler);
+    if (Display13FBMemory::field<uint16_t>(timing,0x88)!=1) return false;
+    return updateDisplay12RetainedDepth(controller,path,static_cast<uint32_t *>(params));
+}
 
-	auto displayPath = static_cast<uint8_t *>(path);
-	auto mode = static_cast<uint32_t *>(params);
-	auto port = *reinterpret_cast<void **>(displayPath + 0x3648);
-	const auto ddi = tglPanelDepthPort(port);
-	const auto pipe = *reinterpret_cast<uint32_t *>(displayPath + 0x3640);
-	if (ddi > 1 || pipe >= 4 || *reinterpret_cast<void **>(static_cast<uint8_t *>(fb) + 0x1d0) != controller ||
-	    *reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(timing) + 0x88) != 1)
-		return update;
-
-	auto access = *reinterpret_cast<void **>(static_cast<uint8_t *>(controller) + 0xc40);
-	if (!access) return update;
+// A true result asks the native caller to execute its complete modeset.
+bool XE::updateDisplay12RetainedDepth(void *controller,void *path,uint32_t *mode) {
+    using Display13FBMemory::field;
+    auto self=callbackXE;
+    auto port=field<void *>(path,0x3648);
+    auto access=field<void *>(controller,0xc40);
+    const auto pipe=field<uint32_t>(path,0x3640);
+    if (!access || !port || pipe>=4) return false;
+    auto ddi=tglPanelDepthPort(port);
+    if (ddi>1) {
+        const auto config=field<uint32_t *>(port,0x548);
+        auto platform=field<uint8_t *>(controller,0xd40);
+        if (!platform || platform!=reinterpret_cast<uint8_t *>(self->tglPlatformCopy) || !config || config[0]>=9 ||
+            config!=reinterpret_cast<uint32_t *>(platform+0x20+24*config[0]) || config[2]!=1 ||
+            field<void *>(port,0x578)!=access || field<uint8_t>(port,0x117) ||
+            field<uint32_t>(port,0x120)!=config[0] || field<uint32_t>(port,0x590)!=0x64000+0x100*config[0] ||
+            !self->tglDPSSTMode(config[0],field<uint32_t>(port,0x550))) return false;
+        ddi=config[0];
+    }
 	const auto read = FunctionCast(wrapTGLRegisterRead, self->orgTGLRegisterRead);
 	const auto write = FunctionCast(wrapTGLRegisterWrite, self->orgTGLRegisterWrite);
 	const auto offset = pipe * 0x1000U;
 	const auto link = read(access, 0x60400 + offset);
-	// Enabled DP SST, physically routed to this internal port. Respect every
+	// Enabled DP SST, physically routed to this SST port. Respect every
 	// native link setting including an explicit change of transport depth.
 	if (link != mode[1] || (link & 0xff000000U) != (0x82000000U | ((ddi + 1) << 27)))
-		return update;
+		return false;
 	const auto depth = (link >> 20) & 7;
-	if (depth > 2) return update;
+	if (depth > 3) return false;
 	const auto pipeMisc = read(access, 0x70030 + offset);
 	const auto msa = read(access, 0x60410 + offset);
 	auto &plannedMSA = mode[0xc / 4];
 	const auto plannedPipe = mode[0x30 / 4];
 	// MSA bit 14 delegates colorimetry to VSC SDP. Pre-Display13 PIPE_MISC
 	// BPC is the dithering target, meaningful only with dithering enabled.
-	if (pipeMisc == UINT32_MAX || msa == UINT32_MAX || ((msa | plannedMSA) & 0xc006) ||
+	if ((plannedMSA & 0xc006) || (plannedPipe & 0x08000800U) ||
+	    (depth==3 && (plannedPipe&0x10)) ||
 	    ((plannedPipe & 0x10) && ((plannedPipe >> 5) & 7) != depth))
-		return update;
-	const uint32_t msaDepth[] = {0x20, 0x40, 0x00}; // transport 8, 10, 6 bpc
+		return false;
+	const uint32_t msaDepth[] = {0x20, 0x40, 0x00, 0x60}; // transport 8, 10, 6, 12 bpc
+    if (pipeMisc==UINT32_MAX || msa==UINT32_MAX) {
+        plannedMSA=(plannedMSA&~0xe0U)|msaDepth[depth];
+        return true;
+    }
+    if ((msa&0xc006) || (pipeMisc&0x08000800U)) return false;
 	const auto correctedMSA = (msa & ~0xe0U) | msaDepth[depth];
 	auto correctedPipe = pipeMisc;
 	if ((pipeMisc & plannedPipe & 0x10) != 0)
@@ -18646,9 +18671,11 @@ bool XE::wrapTGLRetainedMode(void *controller, void *fb, void *path, void *param
 	if (pipeMisc != correctedPipe) write(access, 0x70030 + offset, correctedPipe);
 	if (msa != correctedMSA) write(access, 0x60410 + offset, correctedMSA);
 	plannedMSA = (plannedMSA & ~0xe0U) | msaDepth[depth];
-	uint32_t state[] = {ddi, pipe, link, pipeMisc, correctedPipe, msa, correctedMSA};
+	if ((pipeMisc!=correctedPipe && read(access,0x70030+offset)!=correctedPipe) ||
+        (msa!=correctedMSA && read(access,0x60410+offset)!=correctedMSA)) return true;
+    uint32_t state[] = {ddi, pipe, link, pipeMisc, correctedPipe, msa, correctedMSA};
 	IORegistryEntry::getRegistryRoot()->setProperty("TGLRetainedDepthLast", state, sizeof(state));
-	return update;
+	return false;
 }
 
 // Successful base reads belong to a concrete port, not an FB index. Clear

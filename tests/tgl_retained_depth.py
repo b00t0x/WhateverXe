@@ -18,15 +18,22 @@ harness = r"""
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include "kern_display13_fb_memory.hpp"
+#include "kern_xelp_sst_route.hpp"
 uintptr_t caller = 1;
 uint32_t regs[3];
 unsigned writes;
 bool nativeUpdate;
+unsigned currentScenario;
 struct Root { void setProperty(const char *, void *, unsigned long) {} };
 struct IORegistryEntry { static Root *getRegistryRoot() {static Root root; return &root;} };
 struct XE {
     uintptr_t tglRetainedModeCaller = 1;
-    void *tglObservationController;
+    void *tglObservationController, *tglPlatformCopy;
+    bool tglDPSSTMode(unsigned ddi,unsigned mode) const {
+        return XELP::Display12SSTRoutes{2,8,8,0}.external(ddi,mode).valid();
+    }
+    static bool updateDisplay12RetainedDepth(void*,void*,uint32_t*);
     bool (*orgTGLRetainedMode)(void*,void*,void*,void*,const void*,void*);
     uint32_t (*orgTGLRegisterRead)(void*,unsigned long);
     void (*orgTGLRegisterWrite)(void*,unsigned long,uint32_t);
@@ -34,7 +41,7 @@ struct XE {
     // alternative is exercised separately with the original mode comparator.
     static bool selectTGLBootDepth(bool update,void*,void*,void*,void*,const void*,void*) {return update;}
     static bool wrapTGLRetainedMode(void*,void*,void*,void*,const void*,void*);
-    static uint32_t tglPanelDepthPort(void *p) {return p ? 1 : 9;}
+    static uint32_t tglPanelDepthPort(void *p) {return p && currentScenario<4 ? 1 : 9;}
 } xe, *callbackXE = &xe;
 #define FunctionCast(f,p) (p)
 #define __builtin_return_address(n) caller
@@ -50,21 +57,30 @@ static unsigned indexOf(unsigned long reg) {
 extern "C" unsigned replay(bool full, uint32_t liveLink, uint32_t requestedLink, uint32_t pipe,
                            uint32_t msa, uint32_t plannedMSA, uint32_t plannedPipe,
                            unsigned scenario, uint32_t *result) {
-    alignas(8) uint8_t ctrl[0xc48]{}, fb[0x200]{}, path[0x3650]{};
+    alignas(8) uint8_t ctrl[0xe00]{}, fb[0x200]{}, path[0x3650]{}, port[0x600]{}, platform[0x200]{};
     uint32_t params[60]{};
     uint16_t timing[80]{};
     auto putPtr=[](uint8_t *out, void *ptr){memcpy(out,&ptr,sizeof(ptr));};
     putPtr(fb+0x1d0,ctrl); putPtr(ctrl+0xc40,ctrl);
-    putPtr(path+0x3648,scenario==1 ? nullptr : path);
+    currentScenario=scenario;
+    unsigned ddi=scenario==7 || scenario==8 ? 3:1;
+    auto config=reinterpret_cast<uint32_t *>(platform+0x20+24*ddi);
+    config[0]=ddi;config[2]=1;
+    putPtr(path+0x3648,scenario==1 ? nullptr : port);
+    putPtr(ctrl+0xd40,platform);xe.tglPlatformCopy=platform;putPtr(port+0x548,config);
+    putPtr(port+0x578,scenario==6 ? nullptr : ctrl);
+    *reinterpret_cast<uint32_t *>(port+0x120)=ddi;
+    *reinterpret_cast<uint32_t *>(port+0x590)=0x64000+0x100*ddi;
+    *reinterpret_cast<uint32_t *>(port+0x550)=scenario==7 ? 3:scenario==8 ? 4:1;
     path[0x3640]=2;
     timing[0x88/2]=scenario==2 ? 2 : 1;
     params[1]=requestedLink; params[3]=plannedMSA; params[12]=plannedPipe;
     xe.tglObservationController=ctrl; caller=scenario==3 ? 2 : 1;
     xe.orgTGLRetainedMode=[](void*,void*,void*,void*,const void*,void*){return nativeUpdate;};
     xe.orgTGLRegisterRead=[](void*,unsigned long reg){return regs[indexOf(reg)];};
-    xe.orgTGLRegisterWrite=[](void*,unsigned long reg,uint32_t v){regs[indexOf(reg)]=v; ++writes;};
+    xe.orgTGLRegisterWrite=[](void*,unsigned long reg,uint32_t v){if(currentScenario!=5)regs[indexOf(reg)]=v; ++writes;};
     nativeUpdate=full; regs[0]=liveLink; regs[1]=pipe; regs[2]=msa; writes=0;
-    assert(XE::wrapTGLRetainedMode(ctrl,fb,path,params,timing,nullptr)==full);
+    assert(XE::wrapTGLRetainedMode(ctrl,fb,path,params,timing,nullptr)==(full || scenario==5 || scenario==9));
     result[0]=regs[1]; result[1]=regs[2]; result[2]=params[3];
     return writes;
 }
@@ -72,7 +88,7 @@ extern "C" unsigned replay(bool full, uint32_t liveLink, uint32_t requestedLink,
 with tempfile.TemporaryDirectory() as d:
     cpp, lib = Path(d)/"replay.cpp", Path(d)/"replay.dylib"
     cpp.write_text(harness.replace("WRAPPER", wrapper))
-    subprocess.run(["clang++","-std=c++17","-shared","-fPIC",str(cpp),"-o",str(lib)],check=True)
+    subprocess.run(["clang++","-std=c++17","-I"+str(root/"WhateverXe"),"-shared","-fPIC",str(cpp),"-o",str(lib)],check=True)
     replay = ctypes.CDLL(str(lib)).replay
     word = ctypes.c_uint32
     replay.argtypes = [ctypes.c_bool] + [word]*7 + [ctypes.POINTER(word)]
@@ -125,6 +141,20 @@ with tempfile.TemporaryDirectory() as d:
         assert list(result)==[pipe,1|msaBits,1|msaBits]
         assert replay(False,active,active,wrong,0x4001,0x4001,pipe,0,result)==0
         assert list(result)==[wrong,0x4001,0x4001]
+    # Live link, requested link and intended/native depth are held constant.
+    # Fixed Combo B, fixed Dekel and DP-alt all use their physical SST port.
+    for scenario, ddi in [(4,1),(5,1),(6,1),(7,3),(8,3),(9,1)]:
+        link=0x82000006 | ((ddi+1)<<27)
+        result=(word*3)()
+        initial=0xffffffff if scenario==9 else 1
+        replay(False,link,link,0x01000010,initial,1,0x01000010,scenario,result)
+        assert result[1]==(initial if scenario in (5,6,9) else 0x21)
+        assert result[2]==(1 if scenario==6 else 0x21)
+    # Display12 can carry a 12-bpc stream without a 12-bpc dither encoding.
+    for scenario in [0,4]:
+        link=0x92300006; result=(word*3)()
+        replay(False,link,link,0x01000000,1,1,0x01000000,scenario,result)
+        assert list(result)==[0x01000000,0x61,0x61]
     if compare:
         # Captured 6 bpc firmware and 8 bpc request on TL156MDMP01. The donor
         # requests a complete modeset even with every other field equal.

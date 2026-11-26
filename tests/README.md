@@ -12,9 +12,10 @@ the mandatory local dependencies of each OS's actual VA driver and exercises
 the production WebKit GPU access decision for their installed paths. The
 kernel signing queries are modeled. Safari playback requires a separate test.
 
-`tgl_retained_depth` exercises the Tiger Lake RGB eDP partial-mode callback and
-its writes to the selected pipe and transcoder. It varies 6, 8 and 10 bpc,
-a separately routed panel, full modesets and VSC color signaling. With the
+`tgl_retained_depth` exercises the Display12 partial-mode callback for RGB
+eDP, fixed external DP and DP Alt Mode. It checks 6/8/10 bpc and an undithered
+12-bpc stream, independent port ownership, full modesets, VSC signaling, and
+fallback when a register is unreadable or a write fails readback. With the
 original framebuffer, `tgl_retained_depth_native` also executes its
 `paramsFbCompare` against stale MSA depth and requested transport changes.
 The host supplies register readback and the parent mode decision. Panel

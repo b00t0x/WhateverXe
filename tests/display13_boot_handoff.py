@@ -316,7 +316,10 @@ void firstMode(Fixture &f,Map &m) {
   m.drop=0x60410;
   assert(XE::selectBootMode(f.ctl,f.fb,f.path,params,timing,nullptr));
   assert(params[3]==0x61 && m.regs.at(0x60410)==1);
-  m.drop=0;m.regs[0x60400]=originalLink;m.regs[0x70030]=originalPipe;
+  m.drop=0;params[3]=1;m.regs[0x60410]=UINT32_MAX;memcpy(f.path+0x128,params,sizeof(params));
+  assert(XE::selectBootMode(f.ctl,f.fb,f.path,params,timing,nullptr));
+  assert(params[3]==0x61 && m.regs.at(0x60410)==UINT32_MAX);
+  m.regs[0x60400]=originalLink;m.regs[0x70030]=originalPipe;
   display13FBPower.firmwareLink=port;
  }
  else {assert(!memcmp(original,params,sizeof(params)));assert(m.regs.at(0x60410)==liveMSA);}
