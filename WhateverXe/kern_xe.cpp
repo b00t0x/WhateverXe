@@ -20088,7 +20088,26 @@ void XE::restoreTGLDisplayPower(void *controller) {
         // but return to the caller if the hardware cannot lock.
         if (read(access,0x46000) != saved.control) return;
         const auto ratio = saved.pll & 0xffU;
-        wrapTGLMailboxWrite(controller,7,3,false);
+        if (!tglPcodeNativeReady()) return;
+        using RegisterRead = decltype(read);
+        using RegisterWrite = decltype(write);
+        struct ClockMailbox {
+            void *access;
+            RegisterRead load;
+            RegisterWrite store;
+            uint32_t length;
+            bool readable(uint32_t reg) const { return reg <= length-sizeof(uint32_t); }
+            uint32_t read(uint32_t reg) const { return load(access,reg); }
+            void write(uint32_t reg,uint32_t value) { store(access,reg,value); }
+            void delayUs(unsigned us) { IODelay(us); }
+        } io {access,read,write,*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(access)+0x60)};
+        if (!io.readable(Display13Clock::Data1)) return;
+        TGLPcodeWait wait;
+        TGLPcodeGate::Lease<TGLPcodeWait> lease(tglPcodeGate,wait,
+            reinterpret_cast<uintptr_t>(current_thread()),TGLPcodeGate::Wait::Delay1us);
+        Display13Clock::Change transaction {};
+        if (!lease.acquired() || !Display13Clock::prepare(io,transaction)) return;
+        if (read(access,0x46070) != before || read(access,0x46000) != saved.control) return;
         write(access,0x46070,ratio);
         write(access,0x46070,ratio | (1U<<31));
         uint32_t pll = read(access,0x46070);
@@ -20101,9 +20120,10 @@ void XE::restoreTGLDisplayPower(void *controller) {
         } else if (pll == (ratio | (1U<<31))) {
             write(access,0x46070,before);
         }
+        if (pll != saved.pll || read(access,0x46070) != saved.pll ||
+            read(access,0x46000) != saved.control) return;
         const auto voltage = reinterpret_cast<uint32_t (*)(void *)>(tglDisplayVoltageLevel)(controller);
-        wrapTGLMailboxWrite(controller,7,voltage,false);
-        if (pll != saved.pll) return;
+        if (!Display13Clock::mailbox(io,transaction,voltage)) return;
     }
     if (read(access,0x46070) != saved.pll || read(access,0x46000) != saved.control) return;
 

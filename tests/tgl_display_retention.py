@@ -23,18 +23,23 @@ fixture = r'''
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include "kern_display13_clock.hpp"
+#include "kern_tgl_pcode_gate.hpp"
 using mach_vm_address_t=uintptr_t;
 #define FunctionCast(f,p) reinterpret_cast<decltype(&f)>(p)
 #define arrsize(a) (sizeof(a)/sizeof(*(a)))
 #define SYSLOG(...) ((void)0)
 static unsigned microseconds;
 static void IODelay(unsigned us) { microseconds += us; }
+static TGLPcodeGate tglPcodeGate;
+static void *current_thread(){return reinterpret_cast<void *>(1);}
+struct TGLPcodeWait {void delayUs(unsigned n){IODelay(n);}void sleepMs(unsigned n){IODelay(1000*n);}};
 struct XE {
+ bool tglPcodeNativeReady(){return true;}
 FIELDS
  void *tglObservationController;
  uintptr_t orgTGLRegisterRead,orgTGLRegisterWrite;
  static uint32_t wrapTGLRegisterRead(void *,unsigned long);
- static void wrapTGLMailboxWrite(void *,uint32_t,uint32_t,bool);
  static void wrapTGLRegisterWrite(void *,unsigned long,uint32_t);
 };
 static XE target,*callbackXE=&target;
@@ -51,13 +56,25 @@ static constexpr ClockSetting clocks[][3] = {
  {{16,612,614400000},{29,1112,1113600000},{34,1304,1305600000}}
 };
 static ClockSetting clockSetting;
-enum Scenario { Normal, OtherCaller, PllLockFailure, PowerReleased };
+enum Scenario { Normal, OtherCaller, PllLockFailure, PowerReleased, GateBusy, MailboxBusy, MailboxRejected, MissingReady, FinalVoteRejected };
+static Scenario scenario;
+static unsigned prepares;
 static bool pllCanLock;
 static unsigned nativeEntries,nativeExits;
 template<class T> static void put(unsigned char *p,unsigned off,T value){memcpy(p+off,&value,sizeof(value));}
 static uint32_t read(void *a,unsigned long r){assert(a==access);return regs.at(r);}
 static void write(void *a,unsigned long r,uint32_t v){
  assert(a==access);
+ if(r==Display13Clock::Data || r==Display13Clock::Data1){regs[r]=v;return;}
+ if(r==Display13Clock::Mailbox) {
+  assert(v==0x80000007 && tglPcodeGate.owner==1);
+  unsigned vote=regs[Display13Clock::Data];
+  if(vote==3)++prepares;
+  if(prepares==1 || vote!=3)work.push_back(vote);
+  regs[r]=(scenario==MailboxRejected || (scenario==FinalVoteRejected && vote!=3))?1:0;
+  regs[Display13Clock::Data]=(scenario==MissingReady)?0:1;
+  return;
+ }
  if(r==0x46070) {
   assert((v&0xff)==clockSetting.ratio);
   work.push_back(v&(1u<<31)?0x46071:0x46070);
@@ -69,10 +86,6 @@ static void write(void *a,unsigned long r,uint32_t v){
  assert(v==(regs[r]|0x80000000u));work.push_back(r);regs[r]=v|0x40000000u;
 }
 static uint32_t voltage(void *c){assert(c==ctl);return 2;}
-void XE::wrapTGLMailboxWrite(void *c,uint32_t cmd,uint32_t data,bool microWait) {
- assert(c==ctl && cmd==7 && !microWait && (data==2 || data==3));
- work.push_back(data);
-}
 static void enter(void *){++nativeEntries;regs[0x45504]=2;put<uint32_t>(ctl,0xc24,1);}
 static void exitDC(void *){++nativeExits;regs[0x45504]=0;put<uint32_t>(ctl,0xc24,0);}
 extern "C" void runEnter(),runExit(),afterEnter(),afterExit();
@@ -97,10 +110,12 @@ int main(int argc,char **argv){
  for(unsigned reference=0;reference<3;++reference)for(auto gear:clocks[reference]) {
   clockSetting=gear;put<uint64_t>(ctl,0xe98,gear.hz);put<uint32_t>(ctl,0xea8,reference);
  for(unsigned owned=0;owned<4;++owned)for(unsigned lost=0;lost<4;++lost)
- for(unsigned clockLost=0;clockLost<2;++clockLost)for(auto scenario:{Normal,OtherCaller,PllLockFailure,PowerReleased}){
+ for(unsigned clockLost=0;clockLost<2;++clockLost)for(auto current:{Normal,OtherCaller,PllLockFailure,PowerReleased,GateBusy,MailboxBusy,MailboxRejected,MissingReady,FinalVoteRejected}){
+  scenario=current;prepares=0;tglPcodeGate.owner=(scenario==GateBusy)?1:0;
   regs={{0x46070,0xc0000000u|gear.ratio},{0x46000,0x380000u|gear.decimal},{0x51004,reference<<29},{0x45504,0},
         {0x45008,0x60c000|((owned&1)?0xc0000000u:0u)},
         {0x44fe8,0x4010|((owned&2)?0xc0000000u:0u)}};
+  regs[Display13Clock::Mailbox]=scenario==MailboxBusy?0x80000000u:0;
   work.clear();microseconds=0;nativeEntries=nativeExits=0;pllCanLock=scenario!=PllLockFailure;
   put<uint32_t>(ctl,0xc24,0);target.tglDisplayRetention={};
   const auto expected=regs;
@@ -112,11 +127,14 @@ int main(int argc,char **argv){
   callExit();put<uint32_t>(power,0x20,1);
   std::vector<unsigned long> wanted;
   if(scenario!=OtherCaller && scenario!=PowerReleased) {
-   if(clockLost) {
-    wanted={3,0x46070,0x46071,pllCanLock?0x46000UL:0x46070UL,2};
+   bool prepared=scenario!=GateBusy && scenario!=MailboxBusy && scenario!=MailboxRejected && scenario!=MissingReady;
+   if(clockLost && !prepared && (scenario==MailboxRejected || scenario==MissingReady))wanted={3};
+   if(clockLost && prepared) {
+    wanted={3,0x46070,0x46071,pllCanLock?0x46000UL:0x46070UL};
+    if(pllCanLock)wanted.push_back(2);
     if(!pllCanLock)assert(microseconds==200 && regs[0x46070]==gear.ratio);
    }
-   if(!clockLost || pllCanLock){
+   if(!clockLost || (prepared && pllCanLock && scenario!=FinalVoteRejected)){
     if(owned&lost&1)wanted.push_back(0x45008);
     if(owned&lost&2)wanted.push_back(0x44fe8);
     assert(regs[0x45008]==expected.at(0x45008) && regs[0x44fe8]==expected.at(0x44fe8));
@@ -149,5 +167,5 @@ with tempfile.TemporaryDirectory() as directory:
     d = Path(directory)
     (d/'fixture.cpp').write_text(fixture.replace('FIELDS',fields).replace('BODY',body))
     (d/'caller.S').write_text(assembly)
-    subprocess.run(['xcrun','clang++','-std=c++17','-arch','x86_64','-O1',d/'fixture.cpp',d/'caller.S','-o',d/'check'], check=True)
+    subprocess.run(['xcrun','clang++','-I',root/'WhateverXe','-std=c++17','-arch','x86_64','-O1',d/'fixture.cpp',d/'caller.S','-o',d/'check'], check=True)
     subprocess.run([d/'check',sys.argv[1]],check=True)
