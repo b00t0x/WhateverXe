@@ -20002,7 +20002,7 @@ void XE::routeTGLDisplayRetention(KernelPatcher &patcher,size_t index,mach_vm_ad
     KernelPatcher::SolveRequest symbols[] {
         {enter, enterFn}, {exit, exitFn},
         {"__ZN31AppleIntelFramebufferController10setDCStateEb",stateFn},
-        {"__ZN31AppleIntelFramebufferController19setCDClockFrequencyEy",tglCDClockSetter},
+        {"__ZN31AppleIntelFramebufferController21calculateVoltageLevelEv",tglDisplayVoltageLevel},
         {"__ZN31AppleIntelFramebufferController18fPllRatioCdClkPairE",tglCDClockTable}
     };
     const uint8_t enterCall[] = {0xe8,0x5a,0x08,0,0};
@@ -20010,7 +20010,7 @@ void XE::routeTGLDisplayRetention(KernelPatcher &patcher,size_t index,mach_vm_ad
     const bool known = patcher.solveMultiple(index,symbols,arrsize(symbols),address,size) &&
         size >= 0x99fc0 + 9*12 && stateFn == address+0x472b4 &&
         enterFn == address+0x47d02 && exitFn == address+0x48054 &&
-        tglCDClockSetter == address+0x6bda0 && tglCDClockTable == address+0x99fc0 &&
+        tglPcodeFBReady && tglDisplayVoltageLevel == address+0x6bf6e && tglCDClockTable == address+0x99fc0 &&
         !memcmp(reinterpret_cast<void *>(address+0x474a3),enterCall,sizeof(enterCall)) &&
         !memcmp(reinterpret_cast<void *>(address+0x474fc),exitCall,sizeof(exitCall));
     KernelPatcher::RouteRequest routes[] {
@@ -20080,16 +20080,36 @@ void XE::restoreTGLDisplayPower(void *controller) {
 
     const auto read = FunctionCast(wrapTGLRegisterRead,orgTGLRegisterRead);
     if ((read(access,0x45504)&0xb) || (read(access,0x51004)>>29) != saved.reference) return;
+    const auto write = FunctionCast(wrapTGLRegisterWrite,orgTGLRegisterWrite);
     const uint32_t before = read(access,0x46070);
-    if (!(before&0xc0000000))
-        reinterpret_cast<void (*)(void *,uint64_t)>(tglCDClockSetter)(controller,saved.nativeHz);
-    if (read(access,0x46070) != saved.pll || (read(access,0x46000)&0x7ff) != (saved.control&0x7ff))
-        return;
+    if (!(before & 0xc0000000U)) {
+        // Resume the existing frequency only. The native frequency setter
+        // panics on lock timeout. Keep its voltage handshake and PLL sequence,
+        // but return to the caller if the hardware cannot lock.
+        if (read(access,0x46000) != saved.control) return;
+        const auto ratio = saved.pll & 0xffU;
+        wrapTGLMailboxWrite(controller,7,3,false);
+        write(access,0x46070,ratio);
+        write(access,0x46070,ratio | (1U<<31));
+        uint32_t pll = read(access,0x46070);
+        for (unsigned us=0; us<200 && pll != UINT32_MAX && !(pll & (1U<<30)); ++us) {
+            IODelay(1);
+            pll = read(access,0x46070);
+        }
+        if (pll == saved.pll) {
+            write(access,0x46000,saved.control);
+        } else if (pll == (ratio | (1U<<31))) {
+            write(access,0x46070,before);
+        }
+        const auto voltage = reinterpret_cast<uint32_t (*)(void *)>(tglDisplayVoltageLevel)(controller);
+        wrapTGLMailboxWrite(controller,7,voltage,false);
+        if (pll != saved.pll) return;
+    }
+    if (read(access,0x46070) != saved.pll || read(access,0x46000) != saved.control) return;
 
     // A retained PG1 reference keeps the normal engine-enable path from
     // running again. Restore only requests actually owned before DC6.
     const uint32_t regs[] = {0x45008,0x44fe8};
-    const auto write = FunctionCast(wrapTGLRegisterWrite,orgTGLRegisterWrite);
     for (unsigned i=0; i<arrsize(regs); ++i) {
         if (!(saved.requestedSlices & (1U<<i))) continue;
         const uint32_t value = read(access,regs[i]);

@@ -27,12 +27,14 @@ using mach_vm_address_t=uintptr_t;
 #define FunctionCast(f,p) reinterpret_cast<decltype(&f)>(p)
 #define arrsize(a) (sizeof(a)/sizeof(*(a)))
 #define SYSLOG(...) ((void)0)
-static void IODelay(unsigned) {}
+static unsigned microseconds;
+static void IODelay(unsigned us) { microseconds += us; }
 struct XE {
 FIELDS
  void *tglObservationController;
  uintptr_t orgTGLRegisterRead,orgTGLRegisterWrite;
  static uint32_t wrapTGLRegisterRead(void *,unsigned long);
+ static void wrapTGLMailboxWrite(void *,uint32_t,uint32_t,bool);
  static void wrapTGLRegisterWrite(void *,unsigned long,uint32_t);
 };
 static XE target,*callbackXE=&target;
@@ -55,12 +57,21 @@ static unsigned nativeEntries,nativeExits;
 template<class T> static void put(unsigned char *p,unsigned off,T value){memcpy(p+off,&value,sizeof(value));}
 static uint32_t read(void *a,unsigned long r){assert(a==access);return regs.at(r);}
 static void write(void *a,unsigned long r,uint32_t v){
- assert(a==access && (r==0x45008 || r==0x44fe8));
+ assert(a==access);
+ if(r==0x46070) {
+  assert((v&0xff)==clockSetting.ratio);
+  work.push_back(v&(1u<<31)?0x46071:0x46070);
+  regs[r]=v|(pllCanLock && (v&(1u<<31))?1u<<30:0);
+  return;
+ }
+ if(r==0x46000) {assert(regs[0x46070]>>30==3 && v==regs[r]);work.push_back(r);return;}
+ assert(r==0x45008 || r==0x44fe8);
  assert(v==(regs[r]|0x80000000u));work.push_back(r);regs[r]=v|0x40000000u;
 }
-static void setClock(void *c,uint64_t hz){
- assert(c==ctl && hz==clockSetting.hz);work.push_back(0x46070);
- regs[0x46070]=(pllCanLock?0xc0000000u:0x80000000u)|clockSetting.ratio;
+static uint32_t voltage(void *c){assert(c==ctl);return 2;}
+void XE::wrapTGLMailboxWrite(void *c,uint32_t cmd,uint32_t data,bool microWait) {
+ assert(c==ctl && cmd==7 && !microWait && (data==2 || data==3));
+ work.push_back(data);
 }
 static void enter(void *){++nativeEntries;regs[0x45504]=2;put<uint32_t>(ctl,0xc24,1);}
 static void exitDC(void *){++nativeExits;regs[0x45504]=0;put<uint32_t>(ctl,0xc24,0);}
@@ -74,7 +85,7 @@ static void callExit(){
 int main(int argc,char **argv){
  assert(argc==2);std::ifstream f(argv[1],std::ios::binary);
  f.seekg(0x99fc0);f.read(reinterpret_cast<char *>(table),sizeof(table));assert(f);
- target.tglCDClockTable=(uintptr_t)table;target.tglCDClockSetter=(uintptr_t)setClock;
+ target.tglCDClockTable=(uintptr_t)table;target.tglDisplayVoltageLevel=(uintptr_t)voltage;
  target.orgTGLEnableHWDC6=(uintptr_t)enter;target.orgTGLDisableHWDC6=(uintptr_t)exitDC;
  target.orgTGLRegisterRead=(uintptr_t)read;target.orgTGLRegisterWrite=(uintptr_t)write;
  target.tglObservationController=ctl;
@@ -90,7 +101,7 @@ int main(int argc,char **argv){
   regs={{0x46070,0xc0000000u|gear.ratio},{0x46000,0x380000u|gear.decimal},{0x51004,reference<<29},{0x45504,0},
         {0x45008,0x60c000|((owned&1)?0xc0000000u:0u)},
         {0x44fe8,0x4010|((owned&2)?0xc0000000u:0u)}};
-  work.clear();nativeEntries=nativeExits=0;pllCanLock=scenario!=PllLockFailure;
+  work.clear();microseconds=0;nativeEntries=nativeExits=0;pllCanLock=scenario!=PllLockFailure;
   put<uint32_t>(ctl,0xc24,0);target.tglDisplayRetention={};
   const auto expected=regs;
   callEnter(scenario!=OtherCaller);
@@ -101,7 +112,10 @@ int main(int argc,char **argv){
   callExit();put<uint32_t>(power,0x20,1);
   std::vector<unsigned long> wanted;
   if(scenario!=OtherCaller && scenario!=PowerReleased) {
-   if(clockLost)wanted.push_back(0x46070);
+   if(clockLost) {
+    wanted={3,0x46070,0x46071,pllCanLock?0x46000UL:0x46070UL,2};
+    if(!pllCanLock)assert(microseconds==200 && regs[0x46070]==gear.ratio);
+   }
    if(!clockLost || pllCanLock){
     if(owned&lost&1)wanted.push_back(0x45008);
     if(owned&lost&2)wanted.push_back(0x44fe8);
