@@ -14,7 +14,7 @@ kernel signing queries are modeled. Safari playback requires a separate test.
 
 `tgl_retained_depth` exercises the Display12 partial-mode callback for RGB
 eDP, fixed external DP and DP Alt Mode. It checks 6/8/10 bpc and a 12-bpc stream
-with the native dither plan or with dithering off, independent port ownership, full modesets, VSC signaling, and
+with the donor’s reserved dither target corrected or with dithering off, independent port ownership, full modesets, VSC signaling, and
 fallback for unreadable DDI, pipe or MSA registers and failed write readback. With the
 original framebuffer, `tgl_retained_depth_native` also executes its
 `paramsFbCompare` against stale MSA depth and requested transport changes.

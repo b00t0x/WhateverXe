@@ -573,7 +573,7 @@ private:
  static void tglApplyPanelTiming(void *controller,bool apply);
  static void wrapTGLPanelConfig(void *controller,uint32_t config);
  static uint32_t wrapTGLPanelTiming(void *controller);
-	static bool updateDisplay12RetainedDepth(void *controller,void *path,uint32_t *mode);
+	static bool prepareDisplay12RGBMode(void *controller,void *path,uint32_t *mode,bool retained);
 	static uint32_t tglPanelDepthPort(void *port);
 	static void wrapTGLModeTiming(void *controller,void *fb,void *timing);
 	mach_vm_address_t orgTGLGamma10 {}, orgTGLRegisterWrite {}, orgTGLFastRegisterWrite {};

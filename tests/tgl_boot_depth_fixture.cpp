@@ -25,7 +25,7 @@ struct XE {
     static unsigned wrapTGLReadAUX(void*,unsigned,void*,unsigned);
     // This fixture exercises boot adoption's publication boundary. The
     // retained-depth suite exercises the actual register transaction.
-    static bool updateDisplay12RetainedDepth(void*,void*,uint32_t*) {return fault==13;}
+    static bool prepareDisplay12RGBMode(void*,void*,uint32_t*,bool) {return fault==13;}
     static bool selectTGLBootDepth(bool,void*,void*,void*,void*,const void*,void*);
 } self,*callbackXE=&self;
 #define FunctionCast(fn,p) (p)

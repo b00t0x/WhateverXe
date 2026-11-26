@@ -7294,7 +7294,7 @@ bool XE::prepareDisplay13RGBMode(void *ctl,void *fb,void *path,uint32_t *mode,co
         // SetupParams uses the donor's DDI code 3 in PIPE_MISC for SDR
         // 12 bpc. Display13 expects 4. Correct the request before comparing
         // it to the cached mode and before enablePipe can program it.
-        if (depth.code==3 && ((mode[12]>>5)&7)==3)
+        if (depth.code==3)
             mode[12]=(mode[12]&~0xe0U)|(4U<<5);
         return true;
     }
@@ -18593,7 +18593,7 @@ bool XE::selectTGLBootDepth(bool update, void *controller, void *fb, void *path,
     unsigned checking=Checking;
     if (!__atomic_compare_exchange_n(&boot.phase,&checking,Retained,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))
         return finish(9);
-    if (updateDisplay12RetainedDepth(controller,path,plan)) {
+    if (prepareDisplay12RGBMode(controller,path,plan,true)) {
         // The full modeset uses the original requested depth, which can
         // differ from the rejected boot alternative.
         Display13Handoff::RGBStreamDepth requested {};
@@ -18617,21 +18617,25 @@ bool XE::selectTGLBootDepth(bool update, void *controller, void *fb, void *path,
 // Full modesets own the transition to a new link depth.
 bool XE::wrapTGLRetainedMode(void *controller, void *fb, void *path, void *params,
                              const void *timing, void *scaler) {
-	auto self = callbackXE;
-	bool update = FunctionCast(wrapTGLRetainedMode, self->orgTGLRetainedMode)(
-		controller, fb, path, params, timing, scaler);
-    if (reinterpret_cast<uintptr_t>(__builtin_return_address(0)) != self->tglRetainedModeCaller ||
+    auto self=callbackXE;
+    const auto native=FunctionCast(wrapTGLRetainedMode,self->orgTGLRetainedMode);
+    if (reinterpret_cast<uintptr_t>(__builtin_return_address(0))!=self->tglRetainedModeCaller ||
         !controller || controller!=self->tglObservationController || !fb || !path || !timing || !params ||
-        Display13FBMemory::field<void *>(fb,0x1d0)!=controller) return update;
+        Display13FBMemory::field<void *>(fb,0x1d0)!=controller)
+        return native(controller,fb,path,params,timing,scaler);
+    const bool rgb=Display13FBMemory::field<uint16_t>(timing,0x88)==1;
+    auto mode=static_cast<uint32_t *>(params);
+    if (rgb) prepareDisplay12RGBMode(controller,path,mode,false);
+    const bool update=native(controller,fb,path,params,timing,scaler);
     if (update) return selectTGLBootDepth(true,controller,fb,path,params,timing,scaler);
     // A native partial decision also ends any bootstrap alternative.
     selectTGLBootDepth(false,controller,fb,path,params,timing,scaler);
-    if (Display13FBMemory::field<uint16_t>(timing,0x88)!=1) return false;
-    return updateDisplay12RetainedDepth(controller,path,static_cast<uint32_t *>(params));
+    return rgb && prepareDisplay12RGBMode(controller,path,mode,true);
 }
 
-// A true result asks the native caller to execute its complete modeset.
-bool XE::updateDisplay12RetainedDepth(void *controller,void *path,uint32_t *mode) {
+// Translate the native request before comparison. Only the retained phase
+// accesses live registers; a true result asks for a complete native modeset.
+bool XE::prepareDisplay12RGBMode(void *controller,void *path,uint32_t *mode,bool retained) {
     using Display13FBMemory::field;
     auto self=callbackXE;
     auto port=field<void *>(path,0x3648);
@@ -18654,6 +18658,14 @@ bool XE::updateDisplay12RetainedDepth(void *controller,void *path,uint32_t *mode
 	const auto offset = pipe * 0x1000U;
     Display13Handoff::RGBStreamDepth depth {};
     if (!Display13Handoff::RGBStreamDepth::requested(mode,ddi,depth)) return false;
+    if (depth.code==3) {
+        // TGL PRM Vol. 2c, PIPE_MISC: only 8/10/6 bpc can be dither
+        // targets. A 12-bpc RGB transport must disable dithering and
+        // clear the reserved target before native enablePipe writes it.
+        mode[12]&=~0xf0U;
+        mode[3]=depth.notification(mode[3]);
+    }
+    if (!retained) return false;
     const auto plannedPipe=mode[12];
     // On Display12 these bits describe dithering, independently of the
     // SST transport. Only repair a known dither target. Even the donor's
@@ -18666,7 +18678,9 @@ bool XE::updateDisplay12RetainedDepth(void *controller,void *path,uint32_t *mode
     if (pipeMisc==UINT32_MAX || msa==UINT32_MAX || (msa&0xc006) || (pipeMisc&0x08000800U)) return true;
     const auto correctedMSA=depth.notification(msa);
 	auto correctedPipe = pipeMisc;
-	if (knownDither && (pipeMisc & plannedPipe & 0x10) != 0)
+	if (depth.code==3)
+        correctedPipe=pipeMisc&~0xf0U;
+    else if (knownDither && (pipeMisc & plannedPipe & 0x10) != 0)
 		correctedPipe = (pipeMisc & ~0xe0U) | (plannedPipe & 0xe0U);
 	if (pipeMisc != correctedPipe) write(access, 0x70030 + offset, correctedPipe);
 	if (msa != correctedMSA) write(access, 0x60410 + offset, correctedMSA);

@@ -33,7 +33,7 @@ struct XE {
     bool tglDPSSTMode(unsigned ddi,unsigned mode) const {
         return XELP::Display12SSTRoutes{2,8,8,0}.external(ddi,mode).valid();
     }
-    static bool updateDisplay12RetainedDepth(void*,void*,uint32_t*);
+    static bool prepareDisplay12RGBMode(void*,void*,uint32_t*,bool);
     bool (*orgTGLRetainedMode)(void*,void*,void*,void*,const void*,void*);
     uint32_t (*orgTGLRegisterRead)(void*,unsigned long);
     void (*orgTGLRegisterWrite)(void*,unsigned long,uint32_t);
@@ -82,7 +82,7 @@ extern "C" unsigned replay(bool full, uint32_t liveLink, uint32_t requestedLink,
     nativeUpdate=full; regs[0]=liveLink; regs[1]=pipe; regs[2]=msa; writes=0;
     const bool changedMode=XE::wrapTGLRetainedMode(ctrl,fb,path,params,timing,nullptr);
     assert(changedMode==(full || scenario==5 || scenario>=9 || liveLink==UINT32_MAX || msa==UINT32_MAX || pipe==UINT32_MAX));
-    result[0]=regs[1]; result[1]=regs[2]; result[2]=params[3];
+    result[0]=regs[1]; result[1]=regs[2]; result[2]=params[3]; result[3]=params[12];
     return writes;
 }
 """
@@ -126,40 +126,45 @@ with tempfile.TemporaryDirectory() as d:
                         return ctypes.addressof(ctypes.c_char.from_buffer(b))
                     assert compare(ptr(ctrl),ptr(new),ptr(old)) == partial
                 for scenario in range(4):
-                    result = (word*3)()
+                    result = (word*4)()
                     changed = partial and stale and scenario==0
                     count = replay(not partial,active,other,pipe,actualMSA,plan,pipe,scenario,result)
                     assert count==int(changed)
-                    assert list(result)==[pipe,plan if changed else actualMSA,plan]
+                    # Toggling the low depth bit also covers a genuine
+                    # 6-to-12 bpc full request; live values must stay intact.
+                    twelveBitFull=not partial and ((other>>20)&7)==3 and scenario==0
+                    expectedPlan=0x61 if twelveBitFull else plan
+                    assert list(result)[:3]==[pipe,plan if changed else actualMSA,expectedPlan]
+                    assert result[3]==(pipe&~0xf0 if twelveBitFull else pipe)
         # Future setColorMode consumes the copied CRTCParams, including when
         # only the planned notification is stale and hardware is coherent.
-        result = (word*3)()
+        result = (word*4)()
         assert replay(False,active,active,pipe,1|msaBits,1|(msaBits^0x20),pipe,0,result)==0
-        assert list(result)==[pipe,1|msaBits,1|msaBits]
+        assert list(result)[:3]==[pipe,1|msaBits,1|msaBits]
         wrong = (pipe & ~0xe0) | ((code+1)%3)<<5
-        result = (word*3)()
+        result = (word*4)()
         assert replay(False,active,active,wrong,1|msaBits,1|msaBits,pipe,0,result)==1
-        assert list(result)==[pipe,1|msaBits,1|msaBits]
+        assert list(result)[:3]==[pipe,1|msaBits,1|msaBits]
         assert replay(False,active,active,wrong,0x4001,0x4001,pipe,0,result)==0
-        assert list(result)==[wrong,0x4001,0x4001]
+        assert list(result)[:3]==[wrong,0x4001,0x4001]
     # Live link, requested link and intended/native depth are held constant.
     # Fixed Combo B, fixed Dekel and DP-alt all use their physical SST port.
     for scenario, ddi in [(4,1),(5,1),(6,1),(7,3),(8,3),(9,1)]:
         link=0x82000006 | ((ddi+1)<<27)
-        result=(word*3)()
+        result=(word*4)()
         initial=0xffffffff if scenario==9 else 1
         replay(False,link,link,0x01000010,initial,1,0x01000010,scenario,result)
         assert result[1]==(initial if scenario in (5,6,9) else 0x21)
         assert result[2]==(1 if scenario==6 else 0x21)
     for live,pipe,msa in [(0xffffffff,0,1),(0x92000006,0xffffffff,1),(0x92000006,0,0xffffffff)]:
-        result=(word*3)()
+        result=(word*4)()
         replay(False,live,0x92000006,pipe,msa,1,0,10,result)
-        assert list(result)==[pipe,msa,0x21]
+        assert list(result)[:3]==[pipe,msa,0x21]
     # Display12 can carry a 12-bpc stream without a 12-bpc dither encoding.
     for scenario in [0,4]:
-        link=0x92300006; result=(word*3)()
+        link=0x92300006; result=(word*4)()
         replay(False,link,link,0x01000000,1,1,0x01000000,scenario,result)
-        assert list(result)==[0x01000000,0x61,0x61]
+        assert list(result)[:3]==[0x01000000,0x61,0x61]
     # SetupParams produces 0x800070 on a 12-bpc SDR request. Display12
     # dithering and transport notification have different owners.
     link=0x92330006; pipe=0x800070
@@ -175,10 +180,18 @@ with tempfile.TemporaryDirectory() as d:
             full=not compare(ctrl,new,old)
             assert not full
         for live,activePipe,msa in [(link,pipe,1),(0xffffffff,pipe,1),(link,0xffffffff,1),(link,pipe,0xffffffff)]:
-            result=(word*3)()
+            result=(word*4)()
             writes=replay(full,live,link,activePipe,msa,1,pipe,scenario,result)
             valid=0xffffffff not in (live,activePipe,msa)
-            assert writes==int(valid) and list(result)==[activePipe,0x61 if valid else msa,0x61]
+            assert writes==2*int(valid)
+            assert list(result)==[0x800000 if valid else activePipe,0x61 if valid else msa,0x61,0x800000]
+        # A full modeset programs its copied plan. The next original request
+        # must compare against that same normalized PIPE_MISC value.
+        result=(word*4)()
+        assert replay(True,link,link,pipe,1,0x61,pipe,scenario,result)==0
+        assert result[3]==0x800000 and result[2]==0x61
+        assert replay(False,link,link,result[3],result[2],0x61,pipe,scenario,result)==0
+        assert list(result)==[0x800000,0x61,0x61,0x800000]
     if compare:
         # Captured 6 bpc firmware and 8 bpc request on TL156MDMP01. The donor
         # requests a complete modeset even with every other field equal.
@@ -187,7 +200,7 @@ with tempfile.TemporaryDirectory() as d:
         struct.pack_into("<I",new,4,0x8a030006)
         full = not compare(ctrl,new,old)
         assert full
-        result = (word*3)()
+        result = (word*4)()
         assert replay(full,0x8a230006,0x8a030006,0x01000050,1,0x21,0x01800010,0,result)==0
-        assert list(result)==[0x01000050,1,0x21]
+        assert list(result)[:3]==[0x01000050,1,0x21]
 print("Checked retained eDP depth, unchanged full transitions and register targets")
