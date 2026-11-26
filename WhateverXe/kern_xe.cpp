@@ -5659,7 +5659,7 @@ bool XE::processDisplay13Framebuffer(KernelPatcher &patcher,size_t index,mach_vm
 	display13FBLifecycleHooksReady=processDisplay13FramebufferLifecycle(patcher,index,address,size);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBLifecycleHooksReady",display13FBLifecycleHooksReady);
 	display13FBOutputHooksReady=processDisplay13FramebufferOutput(patcher,index,address,size);
-    if(display13FBOutputHooksReady && !adlnOutputWiring.dsi) {
+    if(display13FBOutputHooksReady && (!adlnOutputWiring.dsi || adlnOutputWiring.links())) {
         const char *symbol="__ZN31AppleIntelFramebufferController16hwRegsNeedUpdateEP21AppleIntelFramebufferP21AppleIntelDisplayPathP10CRTCParamsPK29IODetailedTimingInformationV2PN16AppleIntelScaler12SCALERPARAMSE";
         const uint8_t call[]={0xe8,0x9e,0xf3,0xff,0xff,0x84,0xc0,0x74,0x3d};
         const auto target=patcher.solveSymbol(index,symbol,address,size);
@@ -7272,11 +7272,57 @@ bool XE::wrapBootModeCompare(void *ctl,void *fb,void *path,void *params,const vo
     return selectBootMode(ctl,fb,path,params,timing,scaler);
 }
 
+// hwSetMode copies the proposed MSA to the path cache on a partial modeset
+// without writing it to the transcoder. Both must describe the surviving SST
+// stream. The display lock is held; query and full modesets do not enter.
+bool XE::syncDisplay13RetainedMSA(void *ctl,void *fb,void *path,uint32_t *mode,const void *timing) {
+    using Display13FBMemory::field;
+    auto &c=display13FBPower;
+    if (!ctl || ctl!=c.controller || !fb || !path || !mode || !timing ||
+        field<uint16_t>(timing,0x88)!=1 || c.bridge.state.suspended || c.bridge.state.faulted)
+        return true;
+    const auto pipe=field<uint32_t>(path,0x3640);
+    if (pipe>=3 || c.pipe[pipe].memoryFramebuffer!=fb || c.pipe[pipe].destroyingPath ||
+        Display13FBMemory::singlePath<void *>(fb)!=path || field<uint32_t>(path,0x3644)!=2)
+        return true;
+    auto port=display13SSTPort(field<void *>(path,0x3648));
+    if (!port) return true;
+    const auto ddi=field<uint32_t>(port,0x120);
+    Display13FBBootIO power{c.map};
+    if (!c.bridge.outputHeld(power,ddi,pipe)) return true;
+    Display13FBSSTIO io{c.map};
+    const auto bank=pipe*0x1000;
+    const auto link=io.read(0x60400+bank);
+    if (link!=mode[1] || (link&0xff000000U)!=(0x82000000U|((ddi+1)<<27))) return true;
+    const unsigned depth=(link>>20)&7;
+    constexpr unsigned pipeBPC[]={0,1,2,4}, msaBPC[]={0x20,0x40,0,0x60};
+    const auto pipeMisc=io.read(0x70030+bank);
+    if (depth>=4 || (pipeMisc&0x08000800U) || ((pipeMisc>>5)&7)!=pipeBPC[depth]) return true;
+    const auto reg=0x60410+bank;
+    const auto msa=io.read(reg);
+    if (msa==UINT32_MAX) return false;
+    if ((msa|mode[3])&0xc006) return true; // VSC SDP or non-RGB signaling
+    const auto target=(msa&~0xe0U)|msaBPC[depth];
+    mode[3]=(mode[3]&~0xe0U)|msaBPC[depth];
+    if (target!=msa) {
+        io.write(reg,target);
+        if (io.read(reg)!=target) return false;
+    }
+    return true;
+}
+
 bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *timing,void *scaler) {
     using namespace Display13Handoff;
     auto &c=display13FBPower;
     const auto native=FunctionCast(wrapBootModeCompare,callbackXE->orgBootModeCompare);
-    const auto original=[&]{return native(ctl,fb,path,params,timing,scaler);};
+    const auto original=[&] {
+        if (native(ctl,fb,path,params,timing,scaler)) return true;
+        if (!c.lock) return false;
+        IOLockLock(c.lock);
+        const bool ready=syncDisplay13RetainedMSA(ctl,fb,path,static_cast<uint32_t *>(params),timing);
+        IOLockUnlock(c.lock);
+        return !ready;
+    };
     if(!c.lock || !params || !timing)return original();
     IOLockLock(c.lock);
     if(ctl!=c.controller || fb!=c.pipe[0].memoryFramebuffer || !path ||
@@ -7321,8 +7367,12 @@ bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *t
     const bool stable=partial && receiver(read,before.lanes(),panel,confirmed) &&
         sink.symbolKHz==confirmed.symbolKHz && sink.enhanced==confirmed.enhanced && sink.alternateReset==confirmed.alternateReset;
     IOLockLock(c.lock);
-    const bool keep=stable && owned() && stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,after) &&
+    const bool same=stable && owned() && stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,after) &&
         !memcmp(&before,&after,sizeof(before));
+    const bool keep=same && syncDisplay13RetainedMSA(ctl,fb,path,proposed,timing);
+    // normalize preserves the requested transport BPC. On a failed live
+    // write retain the full native plan, with its correct MSA depth.
+    if (same && !keep) static_cast<uint32_t *>(params)[3]=proposed[3];
     if(keep) {
         // hwSetMode copies these params into the path cache in BOTH partial
         // branches. setupClocks recomputes the plan for the next mode.
@@ -10664,6 +10714,48 @@ void XE::wrapAlderLakeNPowerOverride(void *power,bool enable) {
 	adlnPublishPowerRecord("N97FBPowerOverride",record);
 }
 
+// Check the resources themselves before allowing an already-enabled engine
+// to serve another framebuffer. A partial loss does not invalidate the other
+// pipes, Type-C ownership, GGTT or the system-sleep restoration epoch.
+static bool display13RetainedEngine(bool repair) {
+    auto &c=display13FBPower;
+    if (c.clockFaulted || c.dbuf.faulted || c.bridge.state.faulted) return false;
+    Display13FBPowerIO power{c.map};
+    if (!power.readable(Display13Power::Driver)) return false;
+    const auto well=power.read(Display13Power::Driver);
+    if (well==UINT32_MAX || (well&3)!=3) return false;
+    Display13FBClockIO io{c.map};
+    const auto pll=io.read(Display13Clock::PLL);
+    if (pll==UINT32_MAX) return false;
+    const bool running=(pll&0xc0000000U)==0xc0000000U;
+    Display13FBDBUFIO buffers{c.map};
+    const auto expected=c.dbuf.requested | c.dbuf.consumers | c.dbuf.unretired;
+    if (running && Display13DBUF::retainedSlices(buffers,expected,false)) return true;
+    if (!repair || !c.dbuf.begun || c.dbuf.faulted || c.dbuf.updating ||
+        !Display13Power::held(power,c.bridge.state,Display13Power::bit(Display13Power::Domain::PW1))) return false;
+    if (!running) {
+        // An in-flight PLL or a live timing engine belongs to another
+        // transition. Only re-enable the previously selected frequency.
+        const auto live=Display13Clock::read(io,display13ClockVariant());
+        if ((pll&0xc0000000U) || live.status!=Display13Clock::Status::Disabled ||
+            c.clock.status!=Display13Clock::Status::Complete || live.refKHz!=c.clock.refKHz ||
+            !c.resumeClockHz || c.resumeClockHz!=c.clock.nativeHz() ||
+            Display13WM::busyPipes(c.pipe)) return false;
+        Display13FBClockGuard guard;
+        if (!adlnBeginClockGuard(guard)) return false;
+        const auto changed=Display13Clock::set(io,c.resumeClockHz,{true,true,0},display13ClockVariant());
+        const bool ready=changed.status==Display13Clock::ChangeStatus::Complete;
+        // Firmware may decline preparation before any clock register is changed.
+        // Restore IRQ ownership so a later wake can retry that transaction.
+        if (!ready && changed.clockRegistersWritten) adlnFault(c.clockFaulted,__LINE__);
+        adlnEndClockGuard(guard,ready || !changed.clockRegistersWritten);
+        if (!ready) return false;
+        c.clock=changed.after;
+        adlnInvalidateWM();
+    }
+    return Display13DBUF::retainedSlices(buffers,expected,true);
+}
+
 // Called with the display owner lock. No framebuffer or connector owns this
 // transition. Native global wake and a transport that bypasses native wake
 // both enter here; a second caller must not reset an already running peer.
@@ -10692,7 +10784,8 @@ bool XE::restoreDisplay13ResourcesLocked(void *power,bool waking) {
     // The donor also restores from its low-power exit with waking=false.
     // Hardware state, not that hint, determines whether shared state was lost.
     const bool lost=!(driver&3) || c.bridge.state.suspended;
-    if(!lost && !c.restorePending && !c.bridge.state.suspended && c.engineEnabled && !c.clockStopped)return true;
+    if(!lost && !c.restorePending && c.engineEnabled && !c.clockStopped)
+        return display13RetainedEngine(true);
     if(lost && !c.restorePending) {
         c.firmwareLink=nullptr;c.firmwarePlane={};
         ++c.restoreEpoch;c.restorePending=true;
@@ -10786,7 +10879,8 @@ bool XE::prepareDisplay13Wake(IOService *fb) {
     IOLockLock(c.lock);
     if(controller!=c.controller || !c.bridge.begun){IOLockUnlock(c.lock);return true;}
     Display13FBBootIO io{c.map};const auto driver=io.read(Display13Power::Driver);
-    const bool needed=c.restorePending || c.bridge.state.suspended || !(driver&3);
+    const bool needed=c.restorePending || c.bridge.state.suspended || !(driver&3) ||
+        (c.engineEnabled && !c.clockStopped && !display13RetainedEngine(false));
     const bool ready=driver!=UINT32_MAX && (!needed || restoreDisplay13ResourcesLocked(c.power,true));
     unsigned ddi=UINT32_MAX;bool connected=false;
     const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
@@ -13721,8 +13815,8 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRouteGammaWrites", routed);
 				patcher.clearError();
 			}
-			if (tglPanelDepthReady && XELP::displayAdapter(xeProfile.family) == XELP::DisplayAdapter::TGL &&
-				!display13FramebufferRequested && !adlsDisplaySelected && orgTGLRegisterRead && orgTGLRegisterWrite) {
+			if (tglPanelDepthReady && !display13FramebufferRequested && orgTGLRegisterRead && orgTGLRegisterWrite &&
+				(adlsDisplaySelected || XELP::displayAdapter(xeProfile.family) == XELP::DisplayAdapter::TGL)) {
 				const char *symbol = "__ZN31AppleIntelFramebufferController16hwRegsNeedUpdateEP21AppleIntelFramebufferP21AppleIntelDisplayPathP10CRTCParamsPK29IODetailedTimingInformationV2PN16AppleIntelScaler12SCALERPARAMSE";
 				const uint8_t call[] = {0xe8,0x9e,0xf3,0xff,0xff,0x84,0xc0,0x74,0x3d};
 				const auto target = patcher.solveSymbol(index, symbol, address, size);
@@ -13976,7 +14070,9 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				patcher.clearError();
 			}
             if (orgTGLRegisterRead && orgTGLRegisterWrite && !display13FramebufferRequested &&
-                !adlsDisplaySelected && XELP::displayAdapter(xeProfile.family) == XELP::DisplayAdapter::TGL) {
+                (adlsDisplaySelected || XELP::displayAdapter(xeProfile.family) == XELP::DisplayAdapter::TGL)) {
+                // Both Xe-D backends use the donor HWDC6 owner, two DBUF slices
+                // and the same CDCLK voltage/gear interface.
                 routeTGLDisplayRetention(patcher,index,address,size);
             }
 			tglAUXLock = IOSimpleLockAlloc();

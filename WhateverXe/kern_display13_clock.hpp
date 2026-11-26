@@ -101,6 +101,7 @@ struct Change {
     uint32_t version {1};
     ChangeStatus status {ChangeStatus::NotReady};
     uint32_t writes {}, delayUs {}, mailboxReply {}, mailboxStatus {};
+    bool clockRegistersWritten {};
     uint64_t requestedHz {};
     Readout before,after;
 };
@@ -138,6 +139,7 @@ template<class IO> bool value(IO &io,uint32_t reg,uint32_t &v) {
 }
 template<class IO> void write(IO &io,Change &r,uint32_t reg,uint32_t v) {
     io.write(reg,v);++r.writes;
+    if (reg==PLL || reg==Control) r.clockRegistersWritten=true;
 }
 template<class IO> void delay(IO &io,Change &r,unsigned us) {io.delayUs(us);r.delayUs+=us;}
 template<class IO> bool wait(IO &io,Change &r,uint32_t reg,uint32_t mask,uint32_t expected,unsigned timeoutUs) {

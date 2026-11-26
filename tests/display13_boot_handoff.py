@@ -58,6 +58,7 @@ base=base.replace('struct XE {','''struct XE {
  uintptr_t orgTGLPathLookup=0,orgDisplay13PortTraining=0;
  bool display13FramingReady=true;
  static bool wrapBootModeCompare(void*,void*,void*,void*,const void*,void*);
+ static bool syncDisplay13RetainedMSA(void*,void*,void*,uint32_t*,const void*);
  static bool selectBootMode(void*,void*,void*,void*,const void*,void*);
  static void *wrapBootResourceInit(void*,uint32_t,void*);
  static bool display13AUXReady(void*,bool){return true;}
@@ -90,7 +91,7 @@ base=base.replace('struct XE {','''struct XE {
  bool adoptDSIBootPath(IOService*,OSObject*){assert(false);return false;}
 ''')
 base=base.replace('// BINDING',fn('static TGLFBBinding::Readout adlnInspectPathBinding('))
-methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(', 'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(', 'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(', 'void XE::wrapAlderLakeNSetupWorkLoop(', 'bool XE::wrapBootModeCompare(', 'bool XE::selectBootMode(', 'void *XE::wrapBootResourceInit(', 'bool XE::display13BootPanelDSCOff(', 'uint32_t XE::wrapDisplay13PortTraining('])
+methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(', 'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(', 'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(', 'void XE::wrapAlderLakeNSetupWorkLoop(', 'bool XE::wrapBootModeCompare(', 'bool XE::syncDisplay13RetainedMSA(', 'bool XE::selectBootMode(', 'void *XE::wrapBootResourceInit(', 'bool XE::display13BootPanelDSCOff(', 'uint32_t XE::wrapDisplay13PortTraining('])
 boundaries='''
 struct Display13FBBootIO:Display13FBPowerIO {
  bool readable(uint32_t r){return r<0x1000000;}
@@ -263,6 +264,7 @@ void resources(Fixture &f,Map &m) {
 void firstMode(Fixture &f,Map &m) {
  alignas(8) uint8_t timing[0xa0]{};uint32_t params[0xf0/4]{},original[0xf0/4]{};
  state.orgBootModeCompare=reinterpret_cast<uintptr_t>(nativeCompare);
+ params[3]=1; // Native plan may retain the old MSA depth.
  params[1]=m.regs[0x60400];params[10]=m.regs[0x6001c];
  for(unsigned i=0;i<6;++i)params[4+i]=m.regs[0x60000+4*i];
  params[14]=m.regs[0x60040];params[15]=m.regs[0x60044];
@@ -281,6 +283,7 @@ void firstMode(Fixture &f,Map &m) {
  if(fault==17)m.regs[0x46010]=0; // source proof fails before receiver reads
  if(fault==20)put(f.path,0x3644,1U); // inherited ownership no longer matches
  if(fault==21)assert(!XE::wrapDisplay13DisablePort(f.port)); // retire before comparison
+ const auto liveMSA=m.regs.at(0x60410);
  bool full=XE::selectBootMode(f.ctl,f.fb,f.path,params,timing,nullptr);
  bool keep=fault==0 || fault==8;
  assert(full==!keep);
@@ -288,9 +291,35 @@ void firstMode(Fixture &f,Map &m) {
  assert(display13FBPower.bootPanelDSCCheckPending); // independent of keeping the link
  if(fault==17)m.regs[0x46010]=0xcc000000;
  if(fault==20 || fault==21)put(f.path,0x3644,2U);
- if(keep){assert(!memcmp(params,f.path+0x128,sizeof(params)));
-  assert(Display13FBMemory::field<uint64_t>(f.fb,0x4358)==270000000);}
- else assert(!memcmp(original,params,sizeof(params)));
+ if(keep){
+  assert(params[3]==0x21 && m.regs.at(0x60410)==((liveMSA&~0xe0U)|0x20));
+  uint32_t expected[0xf0/4];memcpy(expected,f.path+0x128,sizeof(expected));expected[3]=0x21;
+  assert(!memcmp(params,expected,sizeof(params)));
+  assert(Display13FBMemory::field<uint64_t>(f.fb,0x4358)==270000000);
+  // After the firmware owner retires, hwSetMode can still copy a partial
+  // plan. VSC owns its own signaling. A dropped MMIO write needs full mode.
+  auto port=display13FBPower.firmwareLink;display13FBPower.firmwareLink=nullptr;
+  const auto originalLink=params[1];const auto originalPipe=m.regs[0x70030];
+  const uint32_t pipeBPC[]={0,1,2,4}, msaBPC[]={0x20,0x40,0,0x60};
+  for(unsigned depth=0;depth<4;++depth) {
+   params[1]=m.regs[0x60400]=(originalLink&~0x700000U)|(depth<<20);
+   m.regs[0x70030]=(originalPipe&~0xe0U)|(pipeBPC[depth]<<5);
+   params[3]=1|((msaBPC[depth]^0x20U));m.regs[0x60410]=params[3]|0x08;
+   memcpy(f.path+0x128,params,sizeof(params));
+   assert(!XE::selectBootMode(f.ctl,f.fb,f.path,params,timing,nullptr));
+   assert(params[3]==(1|msaBPC[depth]) && m.regs.at(0x60410)==(9|msaBPC[depth]));
+  }
+  params[3]=m.regs[0x60410]=0x4001;memcpy(f.path+0x128,params,sizeof(params));
+  assert(!XE::selectBootMode(f.ctl,f.fb,f.path,params,timing,nullptr));
+  assert(params[3]==0x4001 && m.regs.at(0x60410)==0x4001);
+  params[3]=m.regs[0x60410]=1;memcpy(f.path+0x128,params,sizeof(params));
+  m.drop=0x60410;
+  assert(XE::selectBootMode(f.ctl,f.fb,f.path,params,timing,nullptr));
+  assert(params[3]==0x61 && m.regs.at(0x60410)==1);
+  m.drop=0;m.regs[0x60400]=originalLink;m.regs[0x70030]=originalPipe;
+  display13FBPower.firmwareLink=port;
+ }
+ else {assert(!memcmp(original,params,sizeof(params)));assert(m.regs.at(0x60410)==liveMSA);}
 }
 void restartPanel(Fixture &f,Map &map,unsigned ddi) {
  auto &c=display13FBPower;
@@ -464,6 +493,7 @@ int main(int argc,char **argv){
   // The remaining handoff cases retain the pre-existing firmware requests.
   map.regs[0x45454]=donor && (fault!=0 && fault!=8) ? 0 : 15;
   map.regs[0x45444]=1U<<(2*ddi);map.regs[0x42000]=0x8e380000;
+  map.regs[0x60410]=ddi ? 0x21 : 1;
   map.regs[0x60400]=0x82030006|((ddi+1)<<27);map.regs[0x70008]=0xc0000000;
   map.regs[0x64000+ddi*0x100]=0x80000006;map.regs[0x46140]=(ddi+1)<<28;
   if(!ddi && fault==12) {
