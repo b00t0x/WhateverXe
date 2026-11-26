@@ -347,21 +347,34 @@ void firstMode(Fixture &f,Map &m) {
       state.orgTGLRegisterRead=reinterpret_cast<uintptr_t>(nativeRead);
       state.orgTGLRegisterWrite=reinterpret_cast<uintptr_t>(nativeWrite);
     }
-    const uint32_t expectedPipe=display12Producer?0x800000:0x800090;
-    for(unsigned i=0;i<3;++i) {
-      memcpy(testPlan,params,sizeof(testPlan));
-      setup(f.ctl,f.fb,f.path,testPlan,timing);
-      assert(((testPlan[1]>>20)&7)==3 && testPlan[3]==0x61 && testPlan[12]==0x800070);
-      const bool full=display12Producer
-        ? XE::wrapTGLRetainedMode(f.ctl,f.fb,f.path,testPlan,timing,nullptr)
-        : XE::selectBootMode(f.ctl,f.fb,f.path,testPlan,timing,nullptr);
-      assert(full==(i==0) && testPlan[12]==expectedPipe && testPlan[3]==0x61);
-      memcpy(f.path+0x128,testPlan,sizeof(testPlan)); // hwSetMode 0x4fe6c (0xf0 bytes)
-      m.regs[0x60400]=testPlan[1];m.regs[0x60410]=testPlan[3];
-      if(full)reinterpret_cast<Pipe>(small)(&vtptr,f.path,0);
-      assert(m.regs[0x70030]==expectedPipe);
+    const unsigned componentBits[]={2,4,1,8}, pipeCode[]={0,1,2,4}, msa[]={0x21,0x41,1,0x61};
+    for(unsigned code=0;code<4;++code) for(unsigned dynamicRange:{1U,2U,8U}) for(unsigned disable:{0U,1U}) {
+      put(f.ctl,0x1b0a,uint8_t(disable)); // native FeatureControl DitherDisable
+      put(f.fb,0x44fc,code);put(timing,0x8a,uint16_t(componentBits[code]));
+      put(timing,0x8e,uint16_t(dynamicRange)); // SDR, HDR10, Dolby tunnel
+      put(f.path,0x128+4,0U); // first request must program a new stream
+      for(unsigned i=0;i<3;++i) {
+        memcpy(testPlan,params,sizeof(testPlan));
+        setup(f.ctl,f.fb,f.path,testPlan,timing);
+        assert(((testPlan[1]>>20)&7)==code && testPlan[3]==msa[code]);
+        const auto nativePipe=testPlan[12];
+        const auto expectedPipe=display12Producer
+          ? (code==3 ? nativePipe&~0xf0U : nativePipe)
+          : (nativePipe&~0xe0U)|(pipeCode[code]<<5);
+        if(i==1)m.regs[0x60410]^=0x20; // stale depth omitted by the native comparator
+        const bool full=display12Producer
+          ? XE::wrapTGLRetainedMode(f.ctl,f.fb,f.path,testPlan,timing,nullptr)
+          : XE::selectBootMode(f.ctl,f.fb,f.path,testPlan,timing,nullptr);
+        assert(full==(i==0) && testPlan[12]==expectedPipe && testPlan[3]==msa[code]);
+        memcpy(f.path+0x128,testPlan,sizeof(testPlan)); // hwSetMode copies 0xf0 bytes
+        if(full) {
+          m.regs[0x60400]=testPlan[1];m.regs[0x60410]=testPlan[3];
+          reinterpret_cast<Pipe>(small)(&vtptr,f.path,0);
+        }
+        assert(m.regs[0x70030]==expectedPipe && m.regs[0x60410]==msa[code]);
+      }
     }
-    puts("Checked native 12-bpc setup, full pipe write and two subsequent partial modes");
+    puts("Checked native RGB setup, full pipe write and two partial requests across depth and dither modes");
     exit(0);
   }
   const auto originalLink=params[1];const auto originalPipe=m.regs[0x70030];

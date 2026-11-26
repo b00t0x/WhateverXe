@@ -7290,12 +7290,13 @@ bool XE::prepareDisplay13RGBMode(void *ctl,void *fb,void *path,uint32_t *mode,co
     const auto ddi=field<uint32_t>(port,0x120);
     Display13Handoff::RGBStreamDepth depth {};
     if (!Display13Handoff::RGBStreamDepth::requested(mode,ddi,depth)) return true;
+    // On Display13 this field describes port output depth even when the
+    // independent dither enable bit is clear. The donor initializes it as
+    // a Display12 dither target, which need not describe the RGB stream.
+    constexpr unsigned pipeBPC[]={0,1,2,4};
+    const auto outputBPC=pipeBPC[depth.code];
     if (!retained) {
-        // SetupParams uses the donor's DDI code 3 in PIPE_MISC for SDR
-        // 12 bpc. Display13 expects 4. Correct the request before comparing
-        // it to the cached mode and before enablePipe can program it.
-        if (depth.code==3)
-            mode[12]=(mode[12]&~0xe0U)|(4U<<5);
+        mode[12]=(mode[12]&~0xe0U)|(outputBPC<<5);
         return true;
     }
     // The native caller consumes this plan on either exit, including when
@@ -7307,8 +7308,7 @@ bool XE::prepareDisplay13RGBMode(void *ctl,void *fb,void *path,uint32_t *mode,co
     const auto bank=pipe*0x1000;
     if (io.read(0x60400+bank)!=mode[1]) return false;
     const auto pipeMisc=io.read(0x70030+bank);
-    constexpr unsigned pipeBPC[]={0,1,2,4};
-    if (pipeMisc==UINT32_MAX || (pipeMisc&0x08000800U) || ((pipeMisc>>5)&7)!=pipeBPC[depth.code]) return false;
+    if (pipeMisc==UINT32_MAX || (pipeMisc&0x08000800U) || ((pipeMisc>>5)&7)!=outputBPC) return false;
     const auto reg=0x60410+bank;
     const auto msa=io.read(reg);
     if (msa==UINT32_MAX || (msa&0xc006)) return false;
