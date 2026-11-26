@@ -7274,8 +7274,8 @@ bool XE::wrapBootModeCompare(void *ctl,void *fb,void *path,void *params,const vo
 
 // hwSetMode copies the proposed MSA to the path cache on a partial modeset
 // without writing it to the transcoder. Both must describe the surviving SST
-// stream. The display lock is held; query and full modesets do not enter.
-bool XE::syncDisplay13RetainedMSA(void *ctl,void *fb,void *path,uint32_t *mode,const void *timing) {
+// stream. The display lock is held. Only the retained phase accesses hardware.
+bool XE::prepareDisplay13RGBMode(void *ctl,void *fb,void *path,uint32_t *mode,const void *timing,bool retained) {
     using Display13FBMemory::field;
     auto &c=display13FBPower;
     if (!ctl || ctl!=c.controller || !fb || !path || !mode || !timing ||
@@ -7283,13 +7283,21 @@ bool XE::syncDisplay13RetainedMSA(void *ctl,void *fb,void *path,uint32_t *mode,c
         return true;
     const auto pipe=field<uint32_t>(path,0x3640);
     if (pipe>=3 || c.pipe[pipe].memoryFramebuffer!=fb || c.pipe[pipe].destroyingPath ||
-        Display13FBMemory::singlePath<void *>(fb)!=path || field<uint32_t>(path,0x3644)!=2)
+        Display13FBMemory::singlePath<void *>(fb)!=path || (retained && field<uint32_t>(path,0x3644)!=2))
         return true;
     auto port=display13SSTPort(field<void *>(path,0x3648));
     if (!port) return true;
     const auto ddi=field<uint32_t>(port,0x120);
     Display13Handoff::RGBStreamDepth depth {};
     if (!Display13Handoff::RGBStreamDepth::requested(mode,ddi,depth)) return true;
+    if (!retained) {
+        // SetupParams uses the donor's DDI code 3 in PIPE_MISC for SDR
+        // 12 bpc. Display13 expects 4. Correct the request before comparing
+        // it to the cached mode and before enablePipe can program it.
+        if (depth.code==3 && ((mode[12]>>5)&7)==3)
+            mode[12]=(mode[12]&~0xe0U)|(4U<<5);
+        return true;
+    }
     // The native caller consumes this plan on either exit, including when
     // power, the transcoder, the pipe, or the live MSA cannot be read.
     mode[3]=depth.notification(mode[3]);
@@ -7320,12 +7328,13 @@ bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *t
         if (native(ctl,fb,path,params,timing,scaler)) return true;
         if (!c.lock) return false;
         IOLockLock(c.lock);
-        const bool ready=syncDisplay13RetainedMSA(ctl,fb,path,static_cast<uint32_t *>(params),timing);
+        const bool ready=prepareDisplay13RGBMode(ctl,fb,path,static_cast<uint32_t *>(params),timing,true);
         IOLockUnlock(c.lock);
         return !ready;
     };
     if(!c.lock || !params || !timing)return original();
     IOLockLock(c.lock);
+    prepareDisplay13RGBMode(ctl,fb,path,static_cast<uint32_t *>(params),timing,false);
     if(ctl!=c.controller || fb!=c.pipe[0].memoryFramebuffer || !path ||
        c.bridge.bootPath!=reinterpret_cast<uintptr_t>(path)) {
         IOLockUnlock(c.lock);return original();
@@ -7370,7 +7379,7 @@ bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *t
     IOLockLock(c.lock);
     const bool same=stable && owned() && stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,after) &&
         !memcmp(&before,&after,sizeof(before));
-    const bool keep=same && syncDisplay13RetainedMSA(ctl,fb,path,proposed,timing);
+    const bool keep=same && prepareDisplay13RGBMode(ctl,fb,path,proposed,timing,true);
     // normalize preserves the requested transport BPC. On a failed live
     // write retain the full native plan, with its correct MSA depth.
     if (same && !keep) static_cast<uint32_t *>(params)[3]=proposed[3];
@@ -18646,7 +18655,10 @@ bool XE::updateDisplay12RetainedDepth(void *controller,void *path,uint32_t *mode
     Display13Handoff::RGBStreamDepth depth {};
     if (!Display13Handoff::RGBStreamDepth::requested(mode,ddi,depth)) return false;
     const auto plannedPipe=mode[12];
-    if ((plannedPipe&0x10) && (depth.code==3 || ((plannedPipe>>5)&7)!=depth.code)) return false;
+    // On Display12 these bits describe dithering, independently of the
+    // SST transport. Only repair a known dither target. Even the donor's
+    // 12-bpc dither encoding still needs a coherent transport notification.
+    const bool knownDither=depth.code<3 && ((plannedPipe>>5)&7)==depth.code;
     mode[3]=depth.notification(mode[3]);
     if (read(access,0x60400+offset)!=mode[1]) return true;
     const auto pipeMisc=read(access,0x70030+offset);
@@ -18654,7 +18666,7 @@ bool XE::updateDisplay12RetainedDepth(void *controller,void *path,uint32_t *mode
     if (pipeMisc==UINT32_MAX || msa==UINT32_MAX || (msa&0xc006) || (pipeMisc&0x08000800U)) return true;
     const auto correctedMSA=depth.notification(msa);
 	auto correctedPipe = pipeMisc;
-	if ((pipeMisc & plannedPipe & 0x10) != 0)
+	if (knownDither && (pipeMisc & plannedPipe & 0x10) != 0)
 		correctedPipe = (pipeMisc & ~0xe0U) | (plannedPipe & 0xe0U);
 	if (pipeMisc != correctedPipe) write(access, 0x70030 + offset, correctedPipe);
 	if (msa != correctedMSA) write(access, 0x60410 + offset, correctedMSA);

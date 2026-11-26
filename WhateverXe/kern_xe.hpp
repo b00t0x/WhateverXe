@@ -265,7 +265,7 @@ private:
  bool prepareDisplay13BootScanout(IOPCIDevice *);
  mach_vm_address_t orgBootModeCompare {}, bootModeCaller {}, orgBootResourceInit {};
  static bool wrapBootModeCompare(void *,void *,void *,void *,const void *,void *);
- static bool syncDisplay13RetainedMSA(void *,void *,void *,uint32_t *,const void *);
+ static bool prepareDisplay13RGBMode(void *,void *,void *,uint32_t *,const void *,bool retained);
  static bool selectBootMode(void *,void *,void *,void *,const void *,void *);
  static void *wrapBootResourceInit(void *,uint32_t,void *);
     bool xelpBindProbe(void *controller);

@@ -10,7 +10,7 @@ import hashlib,re,subprocess,sys,tempfile
 r=Path(__file__).resolve().parents[1];s=(r/'WhateverXe/kern_xe.cpp').read_text()
 def fn(sig):return re.search(re.escape(sig)+r'.*?\n\}',s,re.S).group()
 base=(r/'tests/display13_sst_fixture.cpp').read_text().split('int main(')[0]
-base=base.replace('// NATIVE_OBJECTS',(r/'tests/tgl_fb_binding.cpp').read_text().split('int main()')[0].replace('port[0x580]','port[0x700]'))
+base=base.replace('// NATIVE_OBJECTS',(r/'tests/tgl_fb_binding.cpp').read_text().split('int main()')[0].replace('port[0x580]','port[0x2000]'))
 base=base.replace('struct IOService:OSObject {};', '''
 struct IOService:OSObject {void *getProvider(){return this;}};
 struct IOPCIDevice:IOService {};
@@ -58,7 +58,7 @@ base=base.replace('struct XE {','''struct XE {
  uintptr_t orgTGLPathLookup=0,orgDisplay13PortTraining=0;
  bool display13FramingReady=true;
  static bool wrapBootModeCompare(void*,void*,void*,void*,const void*,void*);
- static bool syncDisplay13RetainedMSA(void*,void*,void*,uint32_t*,const void*);
+ static bool prepareDisplay13RGBMode(void*,void*,void*,uint32_t*,const void*,bool);
  static bool selectBootMode(void*,void*,void*,void*,const void*,void*);
  static void *wrapBootResourceInit(void*,uint32_t,void*);
  static bool display13AUXReady(void*,bool){return true;}
@@ -91,7 +91,7 @@ base=base.replace('struct XE {','''struct XE {
  bool adoptDSIBootPath(IOService*,OSObject*){assert(false);return false;}
 ''')
 base=base.replace('// BINDING',fn('static TGLFBBinding::Readout adlnInspectPathBinding('))
-methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(', 'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(', 'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(', 'void XE::wrapAlderLakeNSetupWorkLoop(', 'bool XE::wrapBootModeCompare(', 'bool XE::syncDisplay13RetainedMSA(', 'bool XE::selectBootMode(', 'void *XE::wrapBootResourceInit(', 'bool XE::display13BootPanelDSCOff(', 'uint32_t XE::wrapDisplay13PortTraining('])
+methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(', 'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(', 'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(', 'void XE::wrapAlderLakeNSetupWorkLoop(', 'bool XE::wrapBootModeCompare(', 'bool XE::prepareDisplay13RGBMode(', 'bool XE::selectBootMode(', 'void *XE::wrapBootResourceInit(', 'bool XE::display13BootPanelDSCOff(', 'uint32_t XE::wrapDisplay13PortTraining('])
 boundaries='''
 struct Display13FBBootIO:Display13FBPowerIO {
  bool readable(uint32_t r){return r<0x1000000;}
@@ -137,6 +137,7 @@ std::vector<Stage> lightStages;
 bool replayCleanup=false;
 void *reconstructionPort=nullptr;
 #include "display13_reconstruction_fixture.hpp"
+bool producerReplay=false;
 uint8_t *donor=nullptr,*accelerator=nullptr;
 uint32_t XE::wrapDisplay13ReadAUX(void*,uint32_t reg,void *out,uint32_t n) {
  assert(!locked);auto bytes=static_cast<uint8_t*>(out);memset(out,0,n);
@@ -299,6 +300,50 @@ void firstMode(Fixture &f,Map &m) {
   // After the firmware owner retires, hwSetMode can still copy a partial
   // plan. VSC owns its own signaling. A dropped MMIO write needs full mode.
   auto port=display13FBPower.firmwareLink;display13FBPower.firmwareLink=nullptr;
+
+  if (producerReplay && !fault && donor) {
+    put(f.fb,0x44fc,3U); // donor encoder depth 12
+    put(f.fb,0x45a8,1U); // RGB
+    put(timing,0x8a,uint16_t(8)); put(timing,0x8c,uint16_t(1)); put(timing,0x8e,uint16_t(1));
+    put(f.path,0xf8,1920U);put(f.path,0xfc,1080U);
+    // Rebase the four native profiling counter pointers at the load boundary.
+    for(unsigned i=0;i<4;++i) {
+      auto &counter=*reinterpret_cast<uintptr_t*>(donor+0xcc540+8*i);
+      if(counter<0x400000)counter+=reinterpret_cast<uintptr_t>(donor);
+    }
+    // setupPlane clearing and watermark calculation occur after the fields under review.
+    donor[0x4efb8]=0xc3; memset(donor+0x4ee26,0x90,5);
+    using Setup=void(*)(void*,void*,void*,uint32_t*,const void*);
+    auto setup=reinterpret_cast<Setup>(donor+0x4e758);
+    put(f.port,0x11,uint8_t(4));
+    put(f.fb,0x4500,0x0101U);
+    uint32_t testPlan[60];
+    // Replay the exact PIPE_MISC write in enablePipe (r14=path, rdi=register access).
+    auto small=donor+0x380000;
+    uint8_t prefix[]={0x53,0x41,0x56,0x48,0x83,0xec,0x08,0x49,0x89,0xf6,0x89,0xd3};
+    memcpy(small,prefix,sizeof(prefix));
+    memcpy(small+sizeof(prefix),donor+0x48c98,0x48cb1-0x48c98);
+    uint8_t suffix[]={0x48,0x83,0xc4,0x08,0x41,0x5e,0x5b,0xc3};
+    memcpy(small+sizeof(prefix)+0x48cb1-0x48c98,suffix,sizeof(suffix));
+    using Pipe=void(*)(void*,void*,unsigned);
+    static uintptr_t vt[64]={};
+    const auto regWrite=+[](void*,unsigned reg,uint32_t value){assert(reg==0x70030);display13FBPower.map->regs[reg]=value;};
+    vt[0x130/8]=reinterpret_cast<uintptr_t>(regWrite);
+    auto *vtptr=vt;
+    for(unsigned i=0;i<3;++i) {
+      memcpy(testPlan,params,sizeof(testPlan));
+      setup(f.ctl,f.fb,f.path,testPlan,timing);
+      assert(((testPlan[1]>>20)&7)==3 && testPlan[3]==0x61 && testPlan[12]==0x800070);
+      const bool full=XE::selectBootMode(f.ctl,f.fb,f.path,testPlan,timing,nullptr);
+      assert(full==(i==0) && testPlan[12]==0x800090 && testPlan[3]==0x61);
+      memcpy(f.path+0x128,testPlan,sizeof(testPlan)); // hwSetMode 0x4fe6c (0xf0 bytes)
+      m.regs[0x60400]=testPlan[1];m.regs[0x60410]=testPlan[3];
+      if(full)reinterpret_cast<Pipe>(small)(&vtptr,f.path,0);
+      assert(m.regs[0x70030]==0x800090);
+    }
+    puts("Checked native 12-bpc setup, full pipe write and two subsequent partial modes");
+    exit(0);
+  }
   const auto originalLink=params[1];const auto originalPipe=m.regs[0x70030];
   const uint32_t pipeBPC[]={0,1,2,4}, msaBPC[]={0x20,0x40,0,0x60};
   for(unsigned depth=0;depth<4;++depth) {
@@ -483,7 +528,8 @@ int main(int argc,char **argv){
   installReconstructionReplay(donor);
  }
 
- if(argc>2){
+ producerReplay=argc==3 && !strcmp(argv[2],"rgb12");
+ if(argc>2 && !producerReplay){
   std::ifstream input(argv[2],std::ios::binary);std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)),{});
   accelerator=static_cast<uint8_t*>(mmap(nullptr,0x400000,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_ANON|MAP_PRIVATE,-1,0));
   assert(accelerator!=MAP_FAILED && bytes.size()<0x400000);memcpy(accelerator,bytes.data(),bytes.size());
@@ -561,6 +607,7 @@ int main(int argc,char **argv){
   } else assert(!c.mainLink[ddi].owner&&!objectRefs.count(f.port));
   assert(!locked);
  }
+ assert(!producerReplay); // The dedicated producer case must execute and exit above.
  if(donor)puts("PASS native eDP modeset error unwind through port and Combo clocks, peer preserved, retry succeeds");
  puts("PASS link-loss inputs, non-DSC and unknown sinks, native DSC ownership, fastset and stopped DSC retry; same-address tiling and AUX leases");
 }
@@ -586,3 +633,4 @@ with tempfile.TemporaryDirectory(prefix='display13-handoff-') as d:
   assert target(0x7f2dd)==0x7ee9a and data[0x7f34c:0x7f354]==bytes.fromhex('31f6ff90a8090000')
   args.append(str(accel))
  subprocess.run([str(p/'test'),*args],check=True)
+ if len(args)==1:subprocess.run([str(p/'test'),args[0],'rgb12'],check=True)

@@ -80,7 +80,8 @@ extern "C" unsigned replay(bool full, uint32_t liveLink, uint32_t requestedLink,
     xe.orgTGLRegisterRead=[](void*,unsigned long reg){return regs[indexOf(reg)];};
     xe.orgTGLRegisterWrite=[](void*,unsigned long reg,uint32_t v){if(currentScenario!=5)regs[indexOf(reg)]=v; ++writes;};
     nativeUpdate=full; regs[0]=liveLink; regs[1]=pipe; regs[2]=msa; writes=0;
-    assert(XE::wrapTGLRetainedMode(ctrl,fb,path,params,timing,nullptr)==(full || scenario==5 || scenario>=9));
+    const bool changedMode=XE::wrapTGLRetainedMode(ctrl,fb,path,params,timing,nullptr);
+    assert(changedMode==(full || scenario==5 || scenario>=9 || liveLink==UINT32_MAX || msa==UINT32_MAX || pipe==UINT32_MAX));
     result[0]=regs[1]; result[1]=regs[2]; result[2]=params[3];
     return writes;
 }
@@ -159,6 +160,25 @@ with tempfile.TemporaryDirectory() as d:
         link=0x92300006; result=(word*3)()
         replay(False,link,link,0x01000000,1,1,0x01000000,scenario,result)
         assert list(result)==[0x01000000,0x61,0x61]
+    # SetupParams produces 0x800070 on a 12-bpc SDR request. Display12
+    # dithering and transport notification have different owners.
+    link=0x92330006; pipe=0x800070
+    for scenario in [0,4]:
+        full=False
+        if compare:
+            old,new=(ctypes.create_string_buffer(0xf0) for _ in range(2))
+            ctrl=ctypes.create_string_buffer(0x1200)
+            for out,notification in [(old,1),(new,0x61)]:
+                struct.pack_into('<I',out,4,link)
+                struct.pack_into('<I',out,12,notification)
+                struct.pack_into('<I',out,48,pipe)
+            full=not compare(ctrl,new,old)
+            assert not full
+        for live,activePipe,msa in [(link,pipe,1),(0xffffffff,pipe,1),(link,0xffffffff,1),(link,pipe,0xffffffff)]:
+            result=(word*3)()
+            writes=replay(full,live,link,activePipe,msa,1,pipe,scenario,result)
+            valid=0xffffffff not in (live,activePipe,msa)
+            assert writes==int(valid) and list(result)==[activePipe,0x61 if valid else msa,0x61]
     if compare:
         # Captured 6 bpc firmware and 8 bpc request on TL156MDMP01. The donor
         # requests a complete modeset even with every other field equal.
