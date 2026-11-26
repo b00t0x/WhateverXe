@@ -1,0 +1,139 @@
+"""Check DC6 entry/exit against the donor's reference-clock table and power transitions."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+donor = Path(sys.argv[1]).read_bytes()
+for site, expected in ((0x474a3, 'e85a080000'), (0x474fc, 'e8530b0000'),
+                       (0x480a9, '83e0fc'), (0x5a8b7, 'be08500400')):
+    if donor[site:site + len(bytes.fromhex(expected))] != bytes.fromhex(expected):
+        raise ValueError(f'Unexpected display power transition at {site:#x}')
+
+source = (root/'WhateverXe/kern_xe.cpp').read_text()
+body = source[source.index('void *XE::tglDisplayRetentionAccess'):source.index('void XE::wrapTGLComboEnableClocks(')]
+header = (root/'WhateverXe/kern_xe.hpp').read_text()
+fields = header[header.index('    struct TGLDisplayRetention'):header.index('    mach_vm_address_t orgComboEnableClocks')]
+fixture = r'''
+#include <array>
+#include <map>
+#include <vector>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+using mach_vm_address_t=uintptr_t;
+#define FunctionCast(f,p) reinterpret_cast<decltype(&f)>(p)
+#define arrsize(a) (sizeof(a)/sizeof(*(a)))
+#define SYSLOG(...) ((void)0)
+static void IODelay(unsigned) {}
+struct XE {
+FIELDS
+ void *tglObservationController;
+ uintptr_t orgTGLRegisterRead,orgTGLRegisterWrite;
+ static uint32_t wrapTGLRegisterRead(void *,unsigned long);
+ static void wrapTGLRegisterWrite(void *,unsigned long,uint32_t);
+};
+static XE target,*callbackXE=&target;
+BODY
+alignas(8) unsigned char ctl[0x1000] asm("_fixtureController");
+alignas(8) static unsigned char power[0x100],access[0x100];
+static uint32_t table[27];
+static std::map<unsigned long,uint32_t> regs;
+static std::vector<unsigned long> work;
+struct ClockSetting { uint32_t ratio, decimal, hz; };
+static constexpr ClockSetting clocks[][3] = {
+ {{26,622,624000000},{46,1102,1104000000},{54,1294,1296000000}},
+ {{32,612,614400000},{58,1112,1113600000},{68,1304,1305600000}},
+ {{16,612,614400000},{29,1112,1113600000},{34,1304,1305600000}}
+};
+static ClockSetting clockSetting;
+enum Scenario { Normal, OtherCaller, PllLockFailure, PowerReleased };
+static bool pllCanLock;
+static unsigned nativeEntries,nativeExits;
+template<class T> static void put(unsigned char *p,unsigned off,T value){memcpy(p+off,&value,sizeof(value));}
+static uint32_t read(void *a,unsigned long r){assert(a==access);return regs.at(r);}
+static void write(void *a,unsigned long r,uint32_t v){
+ assert(a==access && (r==0x45008 || r==0x44fe8));
+ assert(v==(regs[r]|0x80000000u));work.push_back(r);regs[r]=v|0x40000000u;
+}
+static void setClock(void *c,uint64_t hz){
+ assert(c==ctl && hz==clockSetting.hz);work.push_back(0x46070);
+ regs[0x46070]=(pllCanLock?0xc0000000u:0x80000000u)|clockSetting.ratio;
+}
+static void enter(void *){++nativeEntries;regs[0x45504]=2;put<uint32_t>(ctl,0xc24,1);}
+static void exitDC(void *){++nativeExits;regs[0x45504]=0;put<uint32_t>(ctl,0xc24,0);}
+extern "C" void runEnter(),runExit(),afterEnter(),afterExit();
+static void callEnter(bool qualified){
+ target.tglDC6EnterCaller=qualified?(uintptr_t)afterEnter:0;runEnter();
+}
+static void callExit(){
+ target.tglDC6ExitCaller=(uintptr_t)afterExit;runExit();
+}
+int main(int argc,char **argv){
+ assert(argc==2);std::ifstream f(argv[1],std::ios::binary);
+ f.seekg(0x99fc0);f.read(reinterpret_cast<char *>(table),sizeof(table));assert(f);
+ target.tglCDClockTable=(uintptr_t)table;target.tglCDClockSetter=(uintptr_t)setClock;
+ target.orgTGLEnableHWDC6=(uintptr_t)enter;target.orgTGLDisableHWDC6=(uintptr_t)exitDC;
+ target.orgTGLRegisterRead=(uintptr_t)read;target.orgTGLRegisterWrite=(uintptr_t)write;
+ target.tglObservationController=ctl;
+ put(ctl,0xc8,power);put(ctl,0xc40,access);put(power,0x10,ctl);put(power,0x78,access);
+ put<uint32_t>(power,0x20,1);put(access,0x50,access);put<uint32_t>(access,0x60,0x200000);
+ put<uint32_t>(ctl,0xb48,1);
+ // Exercise the real wrappers, substituting only the native calls and hardware.
+ // The return PC follows the indirect call in the architecture's host shim.
+ for(unsigned reference=0;reference<3;++reference)for(auto gear:clocks[reference]) {
+  clockSetting=gear;put<uint64_t>(ctl,0xe98,gear.hz);put<uint32_t>(ctl,0xea8,reference);
+ for(unsigned owned=0;owned<4;++owned)for(unsigned lost=0;lost<4;++lost)
+ for(unsigned clockLost=0;clockLost<2;++clockLost)for(auto scenario:{Normal,OtherCaller,PllLockFailure,PowerReleased}){
+  regs={{0x46070,0xc0000000u|gear.ratio},{0x46000,0x380000u|gear.decimal},{0x51004,reference<<29},{0x45504,0},
+        {0x45008,0x60c000|((owned&1)?0xc0000000u:0u)},
+        {0x44fe8,0x4010|((owned&2)?0xc0000000u:0u)}};
+  work.clear();nativeEntries=nativeExits=0;pllCanLock=scenario!=PllLockFailure;
+  put<uint32_t>(ctl,0xc24,0);target.tglDisplayRetention={};
+  const auto expected=regs;
+  callEnter(scenario!=OtherCaller);
+  if(clockLost)regs[0x46070]=gear.ratio;
+  if(lost&1)regs[0x45008]&=0x3fffffff;
+  if(lost&2)regs[0x44fe8]&=0x3fffffff;
+  if(scenario==PowerReleased)put<uint32_t>(power,0x20,0);
+  callExit();put<uint32_t>(power,0x20,1);
+  std::vector<unsigned long> wanted;
+  if(scenario!=OtherCaller && scenario!=PowerReleased) {
+   if(clockLost)wanted.push_back(0x46070);
+   if(!clockLost || pllCanLock){
+    if(owned&lost&1)wanted.push_back(0x45008);
+    if(owned&lost&2)wanted.push_back(0x44fe8);
+    assert(regs[0x45008]==expected.at(0x45008) && regs[0x44fe8]==expected.at(0x44fe8));
+   }
+  }
+  assert(nativeEntries==1 && nativeExits==1 && work==wanted);
+  // A second native exit has no saved state left to replay.
+  callExit();assert(work==wanted && nativeExits==2);
+ }
+ }
+}
+'''
+# Call the wrappers from small, labeled native call sites. This verifies exact
+# return-address qualification, including the pass-through for another caller.
+assembly = ".text\n"
+for entry, method in (("Enter", "wrapTGLEnableHWDC6"), ("Exit", "wrapTGLDisableHWDC6")):
+    symbol = f"__ZN2XE{len(method)}{method}EPv"
+    assembly += f"""
+.globl _run{entry}, _after{entry}
+_run{entry}:
+    pushq %rbp
+    movq %rsp, %rbp
+    leaq _fixtureController(%rip), %rdi
+    callq {symbol}
+_after{entry}:
+    popq %rbp
+    retq
+"""
+with tempfile.TemporaryDirectory() as directory:
+    d = Path(directory)
+    (d/'fixture.cpp').write_text(fixture.replace('FIELDS',fields).replace('BODY',body))
+    (d/'caller.S').write_text(assembly)
+    subprocess.run(['xcrun','clang++','-std=c++17','-arch','x86_64','-O1',d/'fixture.cpp',d/'caller.S','-o',d/'check'], check=True)
+    subprocess.run([d/'check',sys.argv[1]],check=True)

@@ -135,6 +135,19 @@ private:
     mach_vm_address_t orgADLSPowerPG {};
     static uint8_t *adlsPowerTarget(void *power);
     static void wrapADLSPowerPG(void *power,bool enable,uint32_t requested);
+    __attribute__((noinline)) void routeTGLDisplayRetention(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
+    struct TGLDisplayRetention {
+        void *controller {};
+        uint64_t nativeHz {};
+        uint32_t pll {}, control {}, reference {}, requestedSlices {};
+    } tglDisplayRetention;
+    mach_vm_address_t orgTGLEnableHWDC6 {}, orgTGLDisableHWDC6 {}, tglDC6EnterCaller {}, tglDC6ExitCaller {};
+    mach_vm_address_t tglCDClockSetter {}, tglCDClockTable {};
+    static void wrapTGLEnableHWDC6(void *controller);
+    static void wrapTGLDisableHWDC6(void *controller);
+    void *tglDisplayRetentionAccess(void *controller);
+    void saveTGLDisplayPower(void *controller);
+    void restoreTGLDisplayPower(void *controller);
     mach_vm_address_t orgComboEnableClocks {};
     static bool adlsClockTarget(void *controller,void *port,void *otherPort);
     mach_vm_address_t framebufferClockImage {};
