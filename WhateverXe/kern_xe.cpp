@@ -7288,28 +7288,23 @@ bool XE::syncDisplay13RetainedMSA(void *ctl,void *fb,void *path,uint32_t *mode,c
     auto port=display13SSTPort(field<void *>(path,0x3648));
     if (!port) return true;
     const auto ddi=field<uint32_t>(port,0x120);
+    Display13Handoff::RGBStreamDepth depth {};
+    if (!Display13Handoff::RGBStreamDepth::requested(mode,ddi,depth)) return true;
+    // The native caller consumes this plan on either exit, including when
+    // power, the transcoder, the pipe, or the live MSA cannot be read.
+    mode[3]=depth.notification(mode[3]);
     Display13FBBootIO power{c.map};
-    if (!c.bridge.outputHeld(power,ddi,pipe)) return true;
+    if (!c.bridge.outputHeld(power,ddi,pipe)) return false;
     Display13FBSSTIO io{c.map};
     const auto bank=pipe*0x1000;
-    const auto link=io.read(0x60400+bank);
-    if (link!=mode[1] || (link&0xff000000U)!=(0x82000000U|((ddi+1)<<27))) return true;
-    const unsigned depth=(link>>20)&7;
-    constexpr unsigned pipeBPC[]={0,1,2,4}, msaBPC[]={0x20,0x40,0,0x60};
+    if (io.read(0x60400+bank)!=mode[1]) return false;
     const auto pipeMisc=io.read(0x70030+bank);
-    if (depth>=4 || (pipeMisc&0x08000800U) || ((pipeMisc>>5)&7)!=pipeBPC[depth]) return true;
+    constexpr unsigned pipeBPC[]={0,1,2,4};
+    if (pipeMisc==UINT32_MAX || (pipeMisc&0x08000800U) || ((pipeMisc>>5)&7)!=pipeBPC[depth.code]) return false;
     const auto reg=0x60410+bank;
     const auto msa=io.read(reg);
-    if (mode[3]&0xc006) return true; // Requested VSC SDP or non-RGB signaling.
-    if (msa==UINT32_MAX) {
-        // The full native modeset consumes this plan even though the old
-        // notification is unreadable. Its RGB depth follows its own DDI_CTL.
-        mode[3]=(mode[3]&~0xe0U)|msaBPC[depth];
-        return false;
-    }
-    if (msa&0xc006) return true;
-    const auto target=(msa&~0xe0U)|msaBPC[depth];
-    mode[3]=(mode[3]&~0xe0U)|msaBPC[depth];
+    if (msa==UINT32_MAX || (msa&0xc006)) return false;
+    const auto target=depth.notification(msa);
     if (target!=msa) {
         io.write(reg,target);
         if (io.read(reg)!=target) return false;
@@ -18589,7 +18584,14 @@ bool XE::selectTGLBootDepth(bool update, void *controller, void *fb, void *path,
     unsigned checking=Checking;
     if (!__atomic_compare_exchange_n(&boot.phase,&checking,Retained,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))
         return finish(9);
-    if (updateDisplay12RetainedDepth(controller,path,plan)) return finish(11);
+    if (updateDisplay12RetainedDepth(controller,path,plan)) {
+        // The full modeset uses the original requested depth, which can
+        // differ from the rejected boot alternative.
+        Display13Handoff::RGBStreamDepth requested {};
+        if (Display13Handoff::RGBStreamDepth::requested(wanted,ddi,requested))
+            wanted[3]=requested.notification(wanted[3]);
+        return finish(11);
+    }
     // setupClocks cached the proposed port clock on the framebuffer. The
     // donor recomputes it at the next modeset; this partial mode uses the GOP clock.
     const uint64_t linkHz = uint64_t(sink.symbolKHz) * 1000;
@@ -18641,39 +18643,24 @@ bool XE::updateDisplay12RetainedDepth(void *controller,void *path,uint32_t *mode
 	const auto read = FunctionCast(wrapTGLRegisterRead, self->orgTGLRegisterRead);
 	const auto write = FunctionCast(wrapTGLRegisterWrite, self->orgTGLRegisterWrite);
 	const auto offset = pipe * 0x1000U;
-	const auto link = read(access, 0x60400 + offset);
-	// Enabled DP SST, physically routed to this SST port. Respect every
-	// native link setting including an explicit change of transport depth.
-	if (link != mode[1] || (link & 0xff000000U) != (0x82000000U | ((ddi + 1) << 27)))
-		return false;
-	const auto depth = (link >> 20) & 7;
-	if (depth > 3) return false;
-	const auto pipeMisc = read(access, 0x70030 + offset);
-	const auto msa = read(access, 0x60410 + offset);
-	auto &plannedMSA = mode[0xc / 4];
-	const auto plannedPipe = mode[0x30 / 4];
-	// MSA bit 14 delegates colorimetry to VSC SDP. Pre-Display13 PIPE_MISC
-	// BPC is the dithering target, meaningful only with dithering enabled.
-	if ((plannedMSA & 0xc006) || (plannedPipe & 0x08000800U) ||
-	    (depth==3 && (plannedPipe&0x10)) ||
-	    ((plannedPipe & 0x10) && ((plannedPipe >> 5) & 7) != depth))
-		return false;
-	const uint32_t msaDepth[] = {0x20, 0x40, 0x00, 0x60}; // transport 8, 10, 6, 12 bpc
-    if (pipeMisc==UINT32_MAX || msa==UINT32_MAX) {
-        plannedMSA=(plannedMSA&~0xe0U)|msaDepth[depth];
-        return true;
-    }
-    if ((msa&0xc006) || (pipeMisc&0x08000800U)) return false;
-	const auto correctedMSA = (msa & ~0xe0U) | msaDepth[depth];
+    Display13Handoff::RGBStreamDepth depth {};
+    if (!Display13Handoff::RGBStreamDepth::requested(mode,ddi,depth)) return false;
+    const auto plannedPipe=mode[12];
+    if ((plannedPipe&0x10) && (depth.code==3 || ((plannedPipe>>5)&7)!=depth.code)) return false;
+    mode[3]=depth.notification(mode[3]);
+    if (read(access,0x60400+offset)!=mode[1]) return true;
+    const auto pipeMisc=read(access,0x70030+offset);
+    const auto msa=read(access,0x60410+offset);
+    if (pipeMisc==UINT32_MAX || msa==UINT32_MAX || (msa&0xc006) || (pipeMisc&0x08000800U)) return true;
+    const auto correctedMSA=depth.notification(msa);
 	auto correctedPipe = pipeMisc;
 	if ((pipeMisc & plannedPipe & 0x10) != 0)
 		correctedPipe = (pipeMisc & ~0xe0U) | (plannedPipe & 0xe0U);
 	if (pipeMisc != correctedPipe) write(access, 0x70030 + offset, correctedPipe);
 	if (msa != correctedMSA) write(access, 0x60410 + offset, correctedMSA);
-	plannedMSA = (plannedMSA & ~0xe0U) | msaDepth[depth];
 	if ((pipeMisc!=correctedPipe && read(access,0x70030+offset)!=correctedPipe) ||
         (msa!=correctedMSA && read(access,0x60410+offset)!=correctedMSA)) return true;
-    uint32_t state[] = {ddi, pipe, link, pipeMisc, correctedPipe, msa, correctedMSA};
+    uint32_t state[] = {ddi, pipe, mode[1], pipeMisc, correctedPipe, msa, correctedMSA};
 	IORegistryEntry::getRegistryRoot()->setProperty("TGLRetainedDepthLast", state, sizeof(state));
 	return false;
 }

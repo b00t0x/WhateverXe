@@ -106,12 +106,16 @@ int main(int argc,char **argv) {
         if(fault==10)timing.dscCompressedBitsPerPixel=128;
         if(fault==11)timing.verticalBlankingExtension=100;
         if(fault==12)plan[3]|=0x4000;
+        if(fault==13)plan[3]=1;
         uint32_t old[60];memcpy(old,plan,sizeof(plan));
         assert(self.orgTGLRetainedMode(ctl,fb,path,plan,&timing,nullptr));
         bool full=XE::selectTGLBootDepth(true,ctl,fb,path,plan,&timing,nullptr);
         bool eligible=fault==0 || fault==7;
         assert(full!=eligible);
-        if(full) {assert(!memcmp(old,plan,sizeof(plan)));continue;}
+        if(full) {
+            if(fault==13)old[3]=0x21; // original 8 bpc, not the rejected 6-bpc plan
+            assert(!memcmp(old,plan,sizeof(plan)));continue;
+        }
         assert(plan[1]==0x8a230006 && plan[12]==0x01800050 && plan[3]==1);
         assert(plan[14]==6 && plan[15]==5 && plan[16]==27 && plan[17]==40);
         memcpy(plan,old,sizeof(plan));

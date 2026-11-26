@@ -303,7 +303,7 @@ void firstMode(Fixture &f,Map &m) {
   const uint32_t pipeBPC[]={0,1,2,4}, msaBPC[]={0x20,0x40,0,0x60};
   for(unsigned depth=0;depth<4;++depth) {
    params[1]=m.regs[0x60400]=(originalLink&~0x700000U)|(depth<<20);
-   m.regs[0x70030]=(originalPipe&~0xe0U)|(pipeBPC[depth]<<5);
+   params[12]=m.regs[0x70030]=(originalPipe&~0xe0U)|(pipeBPC[depth]<<5);
    params[3]=1|((msaBPC[depth]^0x20U));m.regs[0x60410]=params[3]|0x08;
    memcpy(f.path+0x128,params,sizeof(params));
    assert(!XE::selectBootMode(f.ctl,f.fb,f.path,params,timing,nullptr));
@@ -316,9 +316,15 @@ void firstMode(Fixture &f,Map &m) {
   m.drop=0x60410;
   assert(XE::selectBootMode(f.ctl,f.fb,f.path,params,timing,nullptr));
   assert(params[3]==0x61 && m.regs.at(0x60410)==1);
-  m.drop=0;params[3]=1;m.regs[0x60410]=UINT32_MAX;memcpy(f.path+0x128,params,sizeof(params));
-  assert(XE::selectBootMode(f.ctl,f.fb,f.path,params,timing,nullptr));
-  assert(params[3]==0x61 && m.regs.at(0x60410)==UINT32_MAX);
+  m.drop=0;
+  // Each missing read leaves an independently coherent full RGB request.
+  for(unsigned bad:{0x60400U,0x70030U,0x60410U}) {
+   params[3]=m.regs[0x60410]=1;memcpy(f.path+0x128,params,sizeof(params));
+   const auto saved=m.regs[bad];m.regs[bad]=UINT32_MAX;
+   assert(XE::selectBootMode(f.ctl,f.fb,f.path,params,timing,nullptr));
+   assert(params[3]==0x61 && m.regs.at(bad)==UINT32_MAX);
+   m.regs[bad]=saved;
+  }
   m.regs[0x60400]=originalLink;m.regs[0x70030]=originalPipe;
   display13FBPower.firmwareLink=port;
  }

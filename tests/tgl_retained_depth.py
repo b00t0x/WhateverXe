@@ -18,7 +18,7 @@ harness = r"""
 #include <cassert>
 #include <cstdint>
 #include <cstring>
-#include "kern_display13_fb_memory.hpp"
+#include "kern_display13_handoff.hpp"
 #include "kern_xelp_sst_route.hpp"
 uintptr_t caller = 1;
 uint32_t regs[3];
@@ -80,7 +80,7 @@ extern "C" unsigned replay(bool full, uint32_t liveLink, uint32_t requestedLink,
     xe.orgTGLRegisterRead=[](void*,unsigned long reg){return regs[indexOf(reg)];};
     xe.orgTGLRegisterWrite=[](void*,unsigned long reg,uint32_t v){if(currentScenario!=5)regs[indexOf(reg)]=v; ++writes;};
     nativeUpdate=full; regs[0]=liveLink; regs[1]=pipe; regs[2]=msa; writes=0;
-    assert(XE::wrapTGLRetainedMode(ctrl,fb,path,params,timing,nullptr)==(full || scenario==5 || scenario==9));
+    assert(XE::wrapTGLRetainedMode(ctrl,fb,path,params,timing,nullptr)==(full || scenario==5 || scenario>=9));
     result[0]=regs[1]; result[1]=regs[2]; result[2]=params[3];
     return writes;
 }
@@ -150,6 +150,10 @@ with tempfile.TemporaryDirectory() as d:
         replay(False,link,link,0x01000010,initial,1,0x01000010,scenario,result)
         assert result[1]==(initial if scenario in (5,6,9) else 0x21)
         assert result[2]==(1 if scenario==6 else 0x21)
+    for live,pipe,msa in [(0xffffffff,0,1),(0x92000006,0xffffffff,1),(0x92000006,0,0xffffffff)]:
+        result=(word*3)()
+        replay(False,live,0x92000006,pipe,msa,1,0,10,result)
+        assert list(result)==[pipe,msa,0x21]
     # Display12 can carry a 12-bpc stream without a 12-bpc dither encoding.
     for scenario in [0,4]:
         link=0x92300006; result=(word*3)()
