@@ -141,7 +141,9 @@ private:
         uint64_t nativeHz {};
         uint32_t pll {}, control {}, reference {}, requestedSlices {};
     } tglDisplayRetention;
-    mach_vm_address_t orgTGLEnableHWDC6 {}, orgTGLDisableHWDC6 {}, tglDC6EnterCaller {}, tglDC6ExitCaller {};
+    mach_vm_address_t orgTGLEnableHWDC6 {}, orgTGLDisableHWDC6 {};
+    IOLock *tglDC6Lock {};
+    bool tglDC6Ready {};
     mach_vm_address_t tglDisplayVoltageLevel {}, tglCDClockTable {};
     static void wrapTGLEnableHWDC6(void *controller);
     static void wrapTGLDisableHWDC6(void *controller);

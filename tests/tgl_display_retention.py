@@ -18,6 +18,7 @@ fields = header[header.index('    struct TGLDisplayRetention'):header.index('   
 fixture = r'''
 #include <array>
 #include <map>
+#include <mutex>
 #include <vector>
 #include <cassert>
 #include <cstdint>
@@ -34,6 +35,9 @@ static void IODelay(unsigned us) { microseconds += us; }
 static TGLPcodeGate tglPcodeGate;
 static void *current_thread(){return reinterpret_cast<void *>(1);}
 struct TGLPcodeWait {void delayUs(unsigned n){IODelay(n);}void sleepMs(unsigned n){IODelay(1000*n);}};
+using IOLock = std::mutex;
+static void IOLockLock(IOLock *m){m->lock();}
+static void IOLockUnlock(IOLock *m){m->unlock();}
 struct XE {
  bool tglPcodeNativeReady(){return true;}
 FIELDS
@@ -56,7 +60,7 @@ static constexpr ClockSetting clocks[][3] = {
  {{16,612,614400000},{29,1112,1113600000},{34,1304,1305600000}}
 };
 static ClockSetting clockSetting;
-enum Scenario { Normal, OtherCaller, PllLockFailure, PowerReleased, GateBusy, MailboxBusy, MailboxRejected, MissingReady, FinalVoteRejected };
+enum Scenario { Normal, Nested, PllLockFailure, PowerReleased, GateBusy, MailboxBusy, MailboxRejected, MissingReady, FinalVoteRejected };
 static Scenario scenario;
 static unsigned prepares;
 static bool pllCanLock;
@@ -86,31 +90,37 @@ static void write(void *a,unsigned long r,uint32_t v){
  assert(v==(regs[r]|0x80000000u));work.push_back(r);regs[r]=v|0x40000000u;
 }
 static uint32_t voltage(void *c){assert(c==ctl);return 2;}
-static void enter(void *){++nativeEntries;regs[0x45504]=2;put<uint32_t>(ctl,0xc24,1);}
-static void exitDC(void *){++nativeExits;regs[0x45504]=0;put<uint32_t>(ctl,0xc24,0);}
-extern "C" void runEnter(),runExit(),afterEnter(),afterExit();
-static void callEnter(bool qualified){
- target.tglDC6EnterCaller=qualified?(uintptr_t)afterEnter:0;runEnter();
+static void enter(void *) {
+ ++nativeEntries;
+ if(*reinterpret_cast<uint32_t *>(ctl+0xb48)!=1)return;
+ auto &count=*reinterpret_cast<int32_t *>(ctl+0xc24);
+ if(count++==0)regs[0x45504]=(regs[0x45504]&~3u)|2;
 }
-static void callExit(){
- target.tglDC6ExitCaller=(uintptr_t)afterExit;runExit();
+static void exitDC(void *) {
+ ++nativeExits;
+ if(*reinterpret_cast<uint32_t *>(ctl+0xb48)!=1)return;
+ auto &count=*reinterpret_cast<int32_t *>(ctl+0xc24);
+ if(count--==1)regs[0x45504]&=~3u;
 }
+static void callEnter(){XE::wrapTGLEnableHWDC6(ctl);}
+static void callExit(){XE::wrapTGLDisableHWDC6(ctl);}
 int main(int argc,char **argv){
  assert(argc==2);std::ifstream f(argv[1],std::ios::binary);
  f.seekg(0x99fc0);f.read(reinterpret_cast<char *>(table),sizeof(table));assert(f);
  target.tglCDClockTable=(uintptr_t)table;target.tglDisplayVoltageLevel=(uintptr_t)voltage;
  target.orgTGLEnableHWDC6=(uintptr_t)enter;target.orgTGLDisableHWDC6=(uintptr_t)exitDC;
  target.orgTGLRegisterRead=(uintptr_t)read;target.orgTGLRegisterWrite=(uintptr_t)write;
+ static IOLock lock;target.tglDC6Lock=&lock;target.tglDC6Ready=true;
  target.tglObservationController=ctl;
  put(ctl,0xc8,power);put(ctl,0xc40,access);put(power,0x10,ctl);put(power,0x78,access);
  put<uint32_t>(power,0x20,1);put(access,0x50,access);put<uint32_t>(access,0x60,0x200000);
  put<uint32_t>(ctl,0xb48,1);
  // Exercise the real wrappers, substituting only the native calls and hardware.
- // The return PC follows the indirect call in the architecture's host shim.
+ // Native signed counter and DC_STATE_EN transitions follow the donor.
  for(unsigned reference=0;reference<3;++reference)for(auto gear:clocks[reference]) {
   clockSetting=gear;put<uint64_t>(ctl,0xe98,gear.hz);put<uint32_t>(ctl,0xea8,reference);
  for(unsigned owned=0;owned<4;++owned)for(unsigned lost=0;lost<4;++lost)
- for(unsigned clockLost=0;clockLost<2;++clockLost)for(auto current:{Normal,OtherCaller,PllLockFailure,PowerReleased,GateBusy,MailboxBusy,MailboxRejected,MissingReady,FinalVoteRejected}){
+ for(unsigned clockLost=0;clockLost<2;++clockLost)for(auto current:{Normal,Nested,PllLockFailure,PowerReleased,GateBusy,MailboxBusy,MailboxRejected,MissingReady,FinalVoteRejected}){
   scenario=current;prepares=0;tglPcodeGate.owner=(scenario==GateBusy)?1:0;
   regs={{0x46070,0xc0000000u|gear.ratio},{0x46000,0x380000u|gear.decimal},{0x51004,reference<<29},{0x45504,0},
         {0x45008,0x60c000|((owned&1)?0xc0000000u:0u)},
@@ -119,14 +129,16 @@ int main(int argc,char **argv){
   work.clear();microseconds=0;nativeEntries=nativeExits=0;pllCanLock=scenario!=PllLockFailure;
   put<uint32_t>(ctl,0xc24,0);target.tglDisplayRetention={};
   const auto expected=regs;
-  callEnter(scenario!=OtherCaller);
+  callEnter();
+  if(scenario==Nested){callEnter();callExit();assert(work.empty() && regs[0x45504]==2);}
+
   if(clockLost)regs[0x46070]=gear.ratio;
   if(lost&1)regs[0x45008]&=0x3fffffff;
   if(lost&2)regs[0x44fe8]&=0x3fffffff;
   if(scenario==PowerReleased)put<uint32_t>(power,0x20,0);
   callExit();put<uint32_t>(power,0x20,1);
   std::vector<unsigned long> wanted;
-  if(scenario!=OtherCaller && scenario!=PowerReleased) {
+  if(scenario!=PowerReleased) {
    bool prepared=scenario!=GateBusy && scenario!=MailboxBusy && scenario!=MailboxRejected && scenario!=MissingReady;
    if(clockLost && !prepared && (scenario==MailboxRejected || scenario==MissingReady))wanted={3};
    if(clockLost && prepared) {
@@ -140,32 +152,27 @@ int main(int argc,char **argv){
     assert(regs[0x45008]==expected.at(0x45008) && regs[0x44fe8]==expected.at(0x44fe8));
    }
   }
-  assert(nativeEntries==1 && nativeExits==1 && work==wanted);
+  assert(nativeEntries==(scenario==Nested?2u:1u) && nativeExits==nativeEntries && work==wanted);
   // A second native exit has no saved state left to replay.
-  callExit();assert(work==wanted && nativeExits==2);
+  callExit();assert(work==wanted && nativeExits==nativeEntries+1);
  }
  }
+ // A negative count represents an active blocker. Its balanced pair must
+ // neither replace the saved resources nor allow a hardware DC6 transition.
+ scenario=Normal;put<int32_t>(ctl,0xc24,-1);regs[0x45504]=0;work.clear();
+ callEnter();assert(regs[0x45504]==0 && !target.tglDisplayRetention.controller);
+ callExit();assert(work.empty() && *reinterpret_cast<int32_t *>(ctl+0xc24)==-1);
+ // A donor transition with a missing hardware permission is not an exit
+ // from retained DC6, even when its software count is one.
+ put<int32_t>(ctl,0xc24,0);regs[0x46070]=0xc0000000u|clockSetting.ratio;
+ callEnter();assert(target.tglDisplayRetention.controller==ctl);
+ regs[0x45504]=0;regs[0x46070]=clockSetting.ratio;callExit();
+ assert(work.empty() && !target.tglDisplayRetention.controller);
+
 }
 '''
-# Call the wrappers from small, labeled native call sites. This verifies exact
-# return-address qualification, including the pass-through for another caller.
-assembly = ".text\n"
-for entry, method in (("Enter", "wrapTGLEnableHWDC6"), ("Exit", "wrapTGLDisableHWDC6")):
-    symbol = f"__ZN2XE{len(method)}{method}EPv"
-    assembly += f"""
-.globl _run{entry}, _after{entry}
-_run{entry}:
-    pushq %rbp
-    movq %rsp, %rbp
-    leaq _fixtureController(%rip), %rdi
-    callq {symbol}
-_after{entry}:
-    popq %rbp
-    retq
-"""
 with tempfile.TemporaryDirectory() as directory:
     d = Path(directory)
     (d/'fixture.cpp').write_text(fixture.replace('FIELDS',fields).replace('BODY',body))
-    (d/'caller.S').write_text(assembly)
-    subprocess.run(['xcrun','clang++','-I',root/'WhateverXe','-std=c++17','-arch','x86_64','-O1',d/'fixture.cpp',d/'caller.S','-o',d/'check'], check=True)
+    subprocess.run(['xcrun','clang++','-I',root/'WhateverXe','-std=c++17','-arch','x86_64','-O1',d/'fixture.cpp','-o',d/'check'], check=True)
     subprocess.run([d/'check',sys.argv[1]],check=True)

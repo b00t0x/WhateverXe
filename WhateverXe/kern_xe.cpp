@@ -19994,34 +19994,31 @@ void XE::comboClockTranslateWrite(void *access,unsigned long &reg,uint32_t &valu
 }
 
 void XE::routeTGLDisplayRetention(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
-    // setDCState holds the native controller lock across both calls.
-    // The exit returns here before interrupts and custom AUX resume.
+    // Both functions update the same signed reference count. Their callers
+    // include panel power, AUX and color programming under different locks.
     const char *enter = "__ZN31AppleIntelFramebufferController11enableHWDC6Ev";
     const char *exit = "__ZN31AppleIntelFramebufferController12disableHWDC6Ev";
-    mach_vm_address_t enterFn {}, exitFn {}, stateFn {};
+    mach_vm_address_t enterFn {}, exitFn {};
     KernelPatcher::SolveRequest symbols[] {
         {enter, enterFn}, {exit, exitFn},
-        {"__ZN31AppleIntelFramebufferController10setDCStateEb",stateFn},
         {"__ZN31AppleIntelFramebufferController21calculateVoltageLevelEv",tglDisplayVoltageLevel},
         {"__ZN31AppleIntelFramebufferController18fPllRatioCdClkPairE",tglCDClockTable}
     };
-    const uint8_t enterCall[] = {0xe8,0x5a,0x08,0,0};
-    const uint8_t exitCall[] = {0xe8,0x53,0x0b,0,0};
+    // Identify the counter updates used by the donor to select real edges.
+    const uint8_t increment[] = {0x8b,0x87,0x24,0x0c,0,0,0x8d,0x48,1,0x89,0x8f,0x24,0x0c,0,0};
+    const uint8_t decrement[] = {0x8b,0x87,0x24,0x0c,0,0,0x8d,0x48,0xff,0x89,0x8f,0x24,0x0c,0,0};
     const bool known = patcher.solveMultiple(index,symbols,arrsize(symbols),address,size) &&
-        size >= 0x99fc0 + 9*12 && stateFn == address+0x472b4 &&
-        enterFn == address+0x47d02 && exitFn == address+0x48054 &&
+        size >= 0x99fc0 + 9*12 && enterFn == address+0x47d02 && exitFn == address+0x48054 &&
         tglPcodeFBReady && tglDisplayVoltageLevel == address+0x6bf6e && tglCDClockTable == address+0x99fc0 &&
-        !memcmp(reinterpret_cast<void *>(address+0x474a3),enterCall,sizeof(enterCall)) &&
-        !memcmp(reinterpret_cast<void *>(address+0x474fc),exitCall,sizeof(exitCall));
+        !memcmp(reinterpret_cast<void *>(enterFn+0x1a),increment,sizeof(increment)) &&
+        !memcmp(reinterpret_cast<void *>(exitFn+0x19),decrement,sizeof(decrement));
     KernelPatcher::RouteRequest routes[] {
         {enter,wrapTGLEnableHWDC6,orgTGLEnableHWDC6},
         {exit,wrapTGLDisableHWDC6,orgTGLDisableHWDC6}
     };
-    const bool ready = known && patcher.routeMultiple(index,routes,arrsize(routes),address,size);
-    if (ready) {
-        tglDC6EnterCaller = address+0x474a8;
-        tglDC6ExitCaller = address+0x47501;
-    }
+    if (known && !tglDC6Lock) tglDC6Lock = IOLockAlloc();
+    const bool ready = known && tglDC6Lock && patcher.routeMultiple(index,routes,arrsize(routes),address,size);
+    tglDC6Ready = ready;
     patcher.clearError();
     IORegistryEntry::getRegistryRoot()->setProperty("WEXTGLDisplayRetentionReady",ready);
 }
@@ -20145,17 +20142,43 @@ void XE::restoreTGLDisplayPower(void *controller) {
 
 void XE::wrapTGLEnableHWDC6(void *controller) {
     auto self = callbackXE;
-    if (reinterpret_cast<uintptr_t>(__builtin_return_address(0)) == self->tglDC6EnterCaller)
+    const auto native = FunctionCast(wrapTGLEnableHWDC6,self->orgTGLEnableHWDC6);
+    if (!self->tglDC6Ready || !controller || controller != self->tglObservationController) {
+        native(controller);
+        return;
+    }
+    IOLockLock(self->tglDC6Lock);
+    const auto c = static_cast<uint8_t *>(controller);
+    if (*reinterpret_cast<uint32_t *>(c+0xb48) == 1 && *reinterpret_cast<int32_t *>(c+0xc24) == 0)
         self->saveTGLDisplayPower(controller);
-    FunctionCast(wrapTGLEnableHWDC6,self->orgTGLEnableHWDC6)(controller);
+    native(controller);
+    IOLockUnlock(self->tglDC6Lock);
 }
 
 void XE::wrapTGLDisableHWDC6(void *controller) {
     auto self = callbackXE;
-    const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-    FunctionCast(wrapTGLDisableHWDC6,self->orgTGLDisableHWDC6)(controller);
-    if (caller == self->tglDC6ExitCaller)
-        self->restoreTGLDisplayPower(controller);
+    const auto native = FunctionCast(wrapTGLDisableHWDC6,self->orgTGLDisableHWDC6);
+    if (!self->tglDC6Ready || !controller || controller != self->tglObservationController) {
+        native(controller);
+        return;
+    }
+    IOLockLock(self->tglDC6Lock);
+    const auto c = static_cast<uint8_t *>(controller);
+    const bool last = *reinterpret_cast<uint32_t *>(c+0xb48) == 1 &&
+        *reinterpret_cast<int32_t *>(c+0xc24) == 1;
+    bool enabled = false;
+    if (last && self->tglDisplayRetention.controller == controller) {
+        if (auto access = self->tglDisplayRetentionAccess(controller)) {
+            const auto read = FunctionCast(wrapTGLRegisterRead,self->orgTGLRegisterRead);
+            enabled = (read(access,0x45504) & 0xb) == 2;
+        }
+    }
+    native(controller);
+    if (last) {
+        if (enabled) self->restoreTGLDisplayPower(controller);
+        else self->tglDisplayRetention = {};
+    }
+    IOLockUnlock(self->tglDC6Lock);
 }
 
 void XE::wrapTGLComboEnableClocks(void *controller,void *port,void *other,uint32_t *params) {
