@@ -11841,6 +11841,47 @@ void *XE::wrapBootResourceInit(void *pipe,uint32_t index,void *resource) {
     return result;
 }
 
+static bool installTGLHeapDepthResolve(KernelPatcher &patcher, KernelPatcher::KextInfo *graphics, size_t index, mach_vm_address_t address, size_t size) {
+    // ResourceInfoEntry owns the selected texture's Hi-Z offset, including
+    // heap suballocations. Keep the native dirty tests, replay and resolver.
+    const uint8_t renderFind[] {0x41,0x83,0xBF,0x9C,0x01,0,0,0,0x74,0x4A};
+    const uint8_t renderReplace[] {0x83,0x7B,0x1C,0,0x90,0x90,0x90,0x90,0x74,0x4A};
+    const uint8_t computeFind[] {0x83,0xBF,0x9C,0x01,0,0,0,0x74,0x3A};
+    const uint8_t computeReplace[] {0x41,0x83,0x7E,0x1C,0,0x90,0x90,0x74,0x3A};
+    const char *renderSymbol="__ZN23IntelMTLRenderFunctions7executeEN14IntelMTLRender7eTokensER19IGAccelCommandQueueR26IGAccelSegmentResourceListRK20IOAccelKernelCommandR24IGAccelCommandDescriptorR13IGHeapsAccessR22IOGraphicsAccelerator2R17IGHardwareContextR12IOAccelEvent";
+    const char *computeSymbol="__ZN24IntelMTLComputeFunctions7executeEN15IntelMTLCompute7eTokensER19IGAccelCommandQueueR26IGAccelSegmentResourceListRK20IOAccelKernelCommandR24IGAccelCommandDescriptorR22IOGraphicsAccelerator2R17IGHardwareContextR12IOAccelEvent";
+    if (size <= 0x6C44A ||
+        patcher.solveSymbol<mach_vm_address_t>(index,renderSymbol,address,size) != address+0x4F1F0 ||
+        patcher.solveSymbol<mach_vm_address_t>(index,computeSymbol,address,size) != address+0x6BF20) {
+        patcher.clearError();
+        return false;
+    }
+    auto renderSite=reinterpret_cast<uint8_t *>(address+0x500C1);
+    auto computeSite=reinterpret_cast<uint8_t *>(address+0x6C407);
+    if (memcmp(renderSite,renderFind,sizeof(renderFind)) ||
+        memcmp(computeSite,computeFind,sizeof(computeFind))) {
+        patcher.clearError();
+        return false;
+    }
+    auto apply = [&](uint8_t *site,const uint8_t *from,const uint8_t *to,size_t length) {
+        KernelPatcher::LookupPatch patch {graphics,from,to,length,1};
+        patcher.clearError();
+        patcher.applyLookupPatch(&patch,site,length+1);
+        return patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,to,length);
+    };
+    const bool ready=apply(renderSite,renderFind,renderReplace,sizeof(renderFind)) &&
+        apply(computeSite,computeFind,computeReplace,sizeof(computeFind));
+    if (!ready) {
+        // A failure after the first write must not leave only one path fixed.
+        if (!memcmp(renderSite,renderReplace,sizeof(renderReplace)))
+            apply(renderSite,renderReplace,renderFind,sizeof(renderFind));
+        if (!memcmp(computeSite,computeReplace,sizeof(computeReplace)))
+            apply(computeSite,computeReplace,computeFind,sizeof(computeFind));
+    }
+    patcher.clearError();
+    return ready;
+}
+
 // XELP video IRQ ownership: shared bank1 latch, retry and lifecycle.
 namespace {
 struct XELPVideoIRQIO {
@@ -11997,6 +12038,7 @@ static void xelpVideoIRQ(void *bridge,uint64_t *events) {
  IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
 }
 }
+
 
 bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
  if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
@@ -12257,6 +12299,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLHiZPageReservationReady",hizReady);
 			patcher.clearError();
+            const bool heapDepthReady=hizReady && installTGLHeapDepthResolve(patcher,currentGraphics,index,address,size);
+            IORegistryEntry::getRegistryRoot()->setProperty("TGLHeapDepthResolveReady",heapDepthReady);
 			// The original block emits type2 with Fast Clear Enable=0, a
 			// forbidden pairing. Only this exact emitter's type2 gains bit8.
 			const uint8_t ccsPSBlock[] {0xC1,0xE0,0x06,0x83,0xC8,0x02,0x66,0x41,0x89,0x87,0xA0,0,0,0,0x66,0x41,0xC7,0x87,0xA2,0,0,0,0x80,0x1F};
@@ -13028,7 +13072,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// accelerator rejected before either native lifecycle callback.
 			const bool resourcesReady=(!tglGT2Detected || tglGT2Ready) &&
 				(!display12SmallGTDetected || display12SmallGTReady);
-			tglAcceleratorReady = resourcesReady && surfaceABIReady && adlnObserved && skuReady && urbReady && videoRoutingReady && ccsReady && hizReady && ccsPSReady && ggttOK && observed && ok && gucOK && dmaWriteOK && hostOK && scratchOK && blitInitOK && tglMMIOUCReady && copyOK && auxAlignOK && iosCCSOK && ffModeOK && cpsOK && flushOK && tlbPreparserOK && semaphoreTLBOK && hangOK && recoveryOK && completionCacheOK && contextCacheOK;
+			tglAcceleratorReady = resourcesReady && surfaceABIReady && adlnObserved && skuReady && urbReady && videoRoutingReady && ccsReady && hizReady && heapDepthReady && ccsPSReady && ggttOK && observed && ok && gucOK && dmaWriteOK && hostOK && scratchOK && blitInitOK && tglMMIOUCReady && copyOK && auxAlignOK && iosCCSOK && ffModeOK && cpsOK && flushOK && tlbPreparserOK && semaphoreTLBOK && hangOK && recoveryOK && completionCacheOK && contextCacheOK;
 			// r201: resource/copy diagnostics are absent, not admission requirements.
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLResourceDiagnosticsRemoved",true);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLAcceleratorAdmissionReady", tglAcceleratorReady);
