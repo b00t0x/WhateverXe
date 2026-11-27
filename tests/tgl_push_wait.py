@@ -171,12 +171,16 @@ if len(sys.argv)>1:
  prerequisites=re.search(r'prerequisites = """(.*?)"""\.split\(\)',resources,re.S)[1].split()
  modeled='bool resourcesReady=true; bool '+','.join(n+'=true' for n in prerequisites if n!='pushWaitReady')+';'
  native_fixture=r'''
+#include "kern_tgl_push_wait.hpp"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 using mach_vm_address_t=uintptr_t;
+// Platform symbol addresses model the two Mach KPI providers. Their bodies
+// are not executed; KXLD's signed BRANCH relocation is replayed below.
+struct FunctionReference {uintptr_t value{};void *operator&(){return reinterpret_cast<void *>(value);}} assert_wait_timeout,thread_block;
 struct KernelPatcher {
  enum class Error{NoError,Failed};Error error=Error::NoError;unsigned routes=0,mode=0,wrong=0;
  Error getError(){return error;}void clearError(){error=Error::NoError;}
@@ -225,17 +229,34 @@ int main(int argc,char**argv){
   if(!ready&&!mode)assert(!p.routes&&x.orgTGLSchedulerPush==0x456);
   ++cases;
  };
+ auto relocate=[&](uintptr_t first,uintptr_t second){
+  assert_wait_timeout.value=first;thread_block.value=second;
+  for(auto entry:std::vector<std::pair<size_t,uintptr_t>>{{0x38CC5,first},{0x38CCC,second}}){
+   const intptr_t delta=intptr_t(entry.second)-intptr_t((uintptr_t)bytes.data()+entry.first+4);
+   assert(delta>=INT32_MIN&&delta<=INT32_MAX);int32_t value=int32_t(delta);memcpy(bytes.data()+entry.first,&value,4);
+  }
+ };
+ // The original producer assumption (unrelocated zero operands) must fail.
+ assert_wait_timeout.value=(uintptr_t)bytes.data()+0x400000;
+ thread_block.value=(uintptr_t)bytes.data()+0x500000;
+ check(false,0,0,size);
+ relocate((uintptr_t)bytes.data()+0x400000,(uintptr_t)bytes.data()+0x500000);
  check(true,0,0,size);check(false,1,0,size);check(false,2,0,size);
  check(false,0,1,size);check(false,0,2,size);check(false,0,0,0x3CA33);
  // Independently selected consumer ranges for the layout/retry contract.
  for(auto span:std::vector<std::pair<size_t,size_t>>{{0x38C52,0x38C75},{0x38C75,0x38CA2},{0x38CB5,0x38CD7},{0x38D3B,0x38D4F},{0x3B5F1,0x3B5FD},{0x3B66A,0x3B67A},{0x3B749,0x3B778},{0x2ABDB,0x2ABEE},{0x8248,0x8259},{0x38D8A,0x38D95},{0x3C920,0x3C92E},{0x3C9E9,0x3C9F5}}){
   for(size_t i=span.first;i<span.second;++i){bytes[i]^=1;check(false,0,0,size);bytes[i]^=1;}
  }
+ // Retain admission when both image placement and valid KPI bindings change.
+ relocate((uintptr_t)bytes.data()-0x400000,(uintptr_t)bytes.data()+0x600000);check(true,0,0,size);
+ std::vector<uint8_t> moved=bytes;bytes.swap(moved);
+ relocate((uintptr_t)bytes.data()+0x300000,(uintptr_t)bytes.data()-0x200000);check(true,0,0,size);
  printf("PASS %u pinned-donor installer cases: queue/stamp/wait ABI guards, exact symbols and both route-failure stages; native execution/kernel write protection/GPU are boundaries\n",cases);
 }
 '''
  with tempfile.TemporaryDirectory(prefix='tgl-push-native-') as directory:
   d=Path(directory);cpp=d/'test.cpp';exe=d/'test'
+  (d/'kern_tgl_push_wait.hpp').write_text(header)
   text=native_fixture.replace('// INSTALLER',installer).replace('// MODELED_PREREQUISITES',modeled).replace('// PRODUCTION_CALL',production_call).replace('// PRODUCTION_GATE',production_gate)
   cpp.write_text(text)
   subprocess.run(['clang++','-std=c++14','-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer',str(cpp),'-o',str(exe)],check=True)
@@ -247,3 +268,12 @@ int main(int argc,char**argv){
    r=subprocess.run([str(exe),str(donor)],capture_output=True,text=True)
    assert r.returncode and 'Assertion failed' in r.stderr,(label,r.stdout,r.stderr)
    print('DETECTED',label)
+
+  # A correct instruction shape is insufficient when the bound KPI is wrong.
+  assert header.count('target==expected')==1
+  (d/'kern_tgl_push_wait.hpp').write_text(header.replace('target==expected','target!=0'))
+  cpp.write_text(text)
+  subprocess.run(['clang++','-std=c++14','-O1','-g','-fsanitize=address,undefined',str(cpp),'-o',str(exe)],check=True)
+  r=subprocess.run([str(exe),str(donor)],capture_output=True,text=True)
+  assert r.returncode and 'Assertion failed' in r.stderr,('wrong_callee',r.stdout,r.stderr)
+  print('DETECTED wrong_callee')

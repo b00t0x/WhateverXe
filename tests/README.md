@@ -61,7 +61,11 @@ semantic counterexamples. Native getStamps, sleeping and enqueue bodies are
 recording leaves. `tgl_push_wait_native` requires `--accelerator`, runs the
 production registration against a pinned image, and checks all guarded queue,
 retry, stamp-stride and dependency-consumer bytes, symbol failures and both
-partial-route outcomes. Kernel locking, hardware retirement and physical display
+partial-route outcomes. The two external call operands are BRANCH relocations:
+replay KXLD's signed displacements before registration, vary both image and KPI
+placement, and reject the original unresolved words. Qualify every literal byte
+and the resolved Mach KPI callee; corrupting either operand remains a failure.
+Kernel locking, hardware retirement and physical display
 behavior require live validation. The reproduction ordering and progress-based
 backpressure were reported by gupaixao in
 [issue #139](https://github.com/b00t0x/WhateverXe/issues/139).

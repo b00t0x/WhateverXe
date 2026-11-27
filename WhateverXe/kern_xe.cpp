@@ -16858,7 +16858,11 @@ bool XE::installTGLSchedulerPush(KernelPatcher &patcher,size_t index,mach_vm_add
         patcher.solveSymbol<mach_vm_address_t>(index,getStamps,address,size)==address+0x8248 &&
         !memcmp(reinterpret_cast<void *>(address+0x38C52),pushHead,sizeof(pushHead)) &&
         !memcmp(reinterpret_cast<void *>(address+0x38C75),queueLayout,sizeof(queueLayout)) &&
-        !memcmp(reinterpret_cast<void *>(address+0x38CB5),nativeSleep,sizeof(nativeSleep)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x38CB5),nativeSleep,16) &&
+        !memcmp(reinterpret_cast<void *>(address+0x38CC9),nativeSleep+20,3) &&
+        !memcmp(reinterpret_cast<void *>(address+0x38CD0),nativeSleep+27,7) &&
+        TGLPushWait::branchTarget(reinterpret_cast<const uint8_t *>(address+0x38CC5),reinterpret_cast<uintptr_t>(&assert_wait_timeout)) &&
+        TGLPushWait::branchTarget(reinterpret_cast<const uint8_t *>(address+0x38CCC),reinterpret_cast<uintptr_t>(&thread_block)) &&
         !memcmp(reinterpret_cast<void *>(address+0x38D3B),nativeNotify,sizeof(nativeNotify)) &&
         !memcmp(reinterpret_cast<void *>(address+0x3B5F1),waitLayout,sizeof(waitLayout)) &&
         !memcmp(reinterpret_cast<void *>(address+0x3B66A),dependencyFlag,sizeof(dependencyFlag)) &&

@@ -5,6 +5,13 @@
 #include <stdint.h>
 namespace TGLPushWait {
 constexpr uint32_t Slots=512, NativeSleeps=25000;
+// KXLD rewrites each external x86_64 BRANCH relocation. Qualify its opcode
+// and resolved KPI callee, never the on-disk zero displacement placeholder.
+inline bool branchTarget(const uint8_t *operand,uintptr_t expected) {
+ const uint32_t bits=uint32_t(operand[0])|uint32_t(operand[1])<<8|uint32_t(operand[2])<<16|uint32_t(operand[3])<<24;
+ const uintptr_t target=reinterpret_cast<uintptr_t>(operand)+4+intptr_t(int32_t(bits));
+ return operand[-1]==0xE8 && target==expected;
+}
 struct Snapshot {
  uintptr_t queue{},stamps{},streamer{},owner{},task{},state{};
  uint64_t retired{},pushed{},head{};
