@@ -62,9 +62,11 @@ recording leaves. `tgl_push_wait_native` requires `--accelerator`, runs the
 production registration against a pinned image, and checks all guarded queue,
 retry, stamp-stride and dependency-consumer bytes, symbol failures and both
 partial-route outcomes. The two external call operands are BRANCH relocations:
-replay KXLD's signed displacements before registration, vary both image and KPI
-placement, and reject the original unresolved words. Qualify every literal byte
-and the resolved Mach KPI callee; corrupting either operand remains a failure.
+replay KXLD's signed displacements before registration and vary image and KPI
+placement. A kernel collection can bind through a single RIP-relative import
+stub and slot outside the kext. Confirm the opcode, the complete bounded reads,
+and the final Mach KPI callee. Unresolved operands, changed instructions,
+wrong destinations, cycles and inaccessible stub or slot memory fail.
 Kernel locking, hardware retirement and physical display
 behavior require live validation. The reproduction ordering and progress-based
 backpressure were reported by gupaixao in

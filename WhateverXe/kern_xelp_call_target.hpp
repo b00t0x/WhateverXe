@@ -31,5 +31,10 @@ template<class Read> uintptr_t importedTarget(uintptr_t entry,uintptr_t expected
  if(!slot || slot>UINTPTR_MAX-sizeof(target) || !read(slot,&target,sizeof(target)))return 0;
  return target==expected ? target : 0;
 }
+// Qualify an imported call after either direct or KC-stub BRANCH binding.
+template<class Read> bool importedCall(const uint8_t *bytes,size_t length,uintptr_t site,uintptr_t expected,Read read) {
+ if(!bytes||length<5||!site||!expected||bytes[0]!=0xE8||site>UINTPTR_MAX-5)return false;
+ return importedTarget(relativeTarget(bytes+1,site+5),expected,read)==expected;
+}
 }
 #endif

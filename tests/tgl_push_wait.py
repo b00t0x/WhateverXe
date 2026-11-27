@@ -12,6 +12,7 @@ root=Path(__file__).resolve().parents[1]
 source=(root/'WhateverXe/kern_xe.cpp').read_text()
 wrapper=re.search(r'bool XE::wrapTGLSchedulerPush\(.*?\n}',source,re.S)[0]
 header=(root/'WhateverXe/kern_tgl_push_wait.hpp').read_text()
+call_header=(root/'WhateverXe/kern_xelp_call_target.hpp').read_text()
 fixture=r'''
 #include "kern_tgl_push_wait.hpp"
 #include <cassert>
@@ -43,6 +44,15 @@ struct Memory {
  }
  template<class T>T get(uintptr_t address){T x{};assert(read(address,x));return x;}
 } memory;
+unsigned copyCalls;
+uint64_t nofaultCopy(uint64_t address,uint64_t output,uint64_t size){
+ ++copyCalls;
+ for(auto &b:memory.blocks)if(address>=b.address&&address-b.address<=b.bytes.size()&&size<=b.bytes.size()-(address-b.address)){
+  memcpy((void*)output,b.bytes.data()+address-b.address,size);return size;
+ }
+ return 0;
+}
+uint64_t partialCopy(uint64_t,uint64_t,uint64_t n){return n-1;}
 unsigned step,nativeCalls,nativeEnqueues,expectedSleeps,expectedCalls;bool nativeResult;
 std::function<void(unsigned)> hardware;
 TGLPushWait::Result observed;
@@ -98,6 +108,19 @@ void check(bool result,unsigned sleeps,unsigned calls,bool native=true){
  }
 }
 int main(){unsigned cases=0;
+ reset(false);memory.put<uint64_t>(stamps+8,0x1122334455667788ULL);uint64_t output=0;
+ copyCalls=0;assert(TGLPushWait::kernelRead(nofaultCopy,stamps+8,&output,8)&&output==0x1122334455667788ULL&&copyCalls==1);
+ output=0;assert(TGLPushWait::kernelRead(nofaultCopy,stamps+8,&output,6)&&output==0x334455667788ULL&&copyCalls==2);
+ copyCalls=0;
+ assert(!TGLPushWait::kernelRead(nofaultCopy,0x600000,&output,8));
+ assert(!TGLPushWait::kernelRead(nofaultCopy,UINT64_MAX-2,&output,8));
+ assert(!TGLPushWait::kernelRead(nofaultCopy,stamps+8,&output,0));
+ assert(!TGLPushWait::kernelRead(nofaultCopy,stamps+8,&output,9));
+ assert(!TGLPushWait::kernelRead(nullptr,stamps+8,&output,8));assert(!copyCalls);
+ assert(!TGLPushWait::kernelRead(partialCopy,stamps+8,&output,8));
+ assert(!TGLPushWait::kernelRead(nofaultCopy,base+0xF0000,&output,8));
+ puts("PASS production nofault policy: canonical bounded reads, overflow, missing/partial/unmapped copy rejection");
+
  for(bool n:{false,true}){reset(false);check(n,0,1,n);++cases;}
  reset();check(false,25000,0);++cases;
  reset();hardware=[](unsigned t){if(t==20000||t==40000)memory.put<uint32_t>(stamps+16*64,1+t/20000);if(t==60000)pop();};check(true,60000,1);++cases;
@@ -137,6 +160,8 @@ mutations=[
  ('reject_blit','header','engine>=5','engine>=2'),
  ('fake_success','wrapper','Decision::NoProgress)return false;','Decision::NoProgress)return true;'),
  ('arguments','wrapper','scheduler,context,start,end,first,last);','scheduler,context,end,start,first,last);'),
+ ('user_pointer','header','(address>>47)!=0x1FFFF||',''),
+ ('partial_copy','header','output),size)==size;','output),size)>0;'),
 ]
 with tempfile.TemporaryDirectory(prefix='tgl-push-wait-') as directory:
  d=Path(directory)
@@ -172,6 +197,7 @@ if len(sys.argv)>1:
  modeled='bool resourcesReady=true; bool '+','.join(n+'=true' for n in prerequisites if n!='pushWaitReady')+';'
  native_fixture=r'''
 #include "kern_tgl_push_wait.hpp"
+#include "kern_xelp_call_target.hpp"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -181,10 +207,26 @@ using mach_vm_address_t=uintptr_t;
 // Platform symbol addresses model the two Mach KPI providers. Their bodies
 // are not executed; KXLD's signed BRANCH relocation is replayed below.
 struct FunctionReference {uintptr_t value{};void *operator&(){return reinterpret_cast<void *>(value);}} assert_wait_timeout,thread_block;
+uintptr_t nativeImage;size_t nativeSpan;bool nofaultMissing=false;
+uint64_t nativeCopy(uint64_t address,uint64_t output,uint64_t size){
+ if(address<nativeImage||address-nativeImage>nativeSpan||size>nativeSpan-(address-nativeImage))return 0;
+ memcpy((void*)output,(const void*)address,size);return size;
+}
+// RAM-image address-space adapter. The production canonical/nofault policy
+// is executed above against a modeled high kernel address space.
+struct TGLPushImportRead {
+ TGLPushWait::NoFaultCopy copy;
+ bool operator()(uintptr_t address,void *out,size_t size)const{return copy&&size&&size<=8&&copy(address,(uintptr_t)out,size)==size;}
+};
 struct KernelPatcher {
+ static constexpr size_t KernelID=SIZE_MAX;
  enum class Error{NoError,Failed};Error error=Error::NoError;unsigned routes=0,mode=0,wrong=0;
  Error getError(){return error;}void clearError(){error=Error::NoError;}
- template<class T>T solveSymbol(size_t,const char*n,uintptr_t address,size_t){
+ uintptr_t solveSymbol(size_t index,const char*n){
+  assert(index==KernelID&&!strcmp(n,"_ml_nofault_copy"));return nofaultMissing?0:(uintptr_t)nativeCopy;
+ }
+ template<class T>T solveSymbol(size_t index,const char*n,uintptr_t address,size_t){
+  assert(index==0);
   if(strstr(n,"IGScheduler54push"))return address+0x38C52+(wrong==1);
   if(strstr(n,"IGAccelTask9getStamps"))return address+0x8248+(wrong==2);
   return 0;
@@ -220,8 +262,9 @@ bool KernelPatcher::routeMultiple(size_t index,RouteRequest*r,size_t n,uintptr_t
 }
 int main(int argc,char**argv){
  assert(argc==2);FILE*f=fopen(argv[1],"rb");assert(f);fseek(f,0,SEEK_END);size_t size=ftell(f);rewind(f);
- std::vector<uint8_t> bytes(size);assert(fread(bytes.data(),1,size,f)==size);fclose(f);unsigned cases=0;
+ std::vector<uint8_t> bytes(size+8192);assert(fread(bytes.data(),1,size,f)==size);fclose(f);unsigned cases=0;
  auto check=[&](bool ready,unsigned wrong,unsigned mode,size_t length){
+  nativeImage=(uintptr_t)bytes.data();nativeSpan=bytes.size();
   XE x;KernelPatcher p;p.wrong=wrong;p.mode=mode;publications=0;published=!ready;
   const bool returned=x.start(p,(uintptr_t)bytes.data(),length);assert(returned==ready&&published==ready&&publications==1&&p.error==KernelPatcher::Error::NoError);
   if(ready)assert(p.routes==1&&x.orgTGLSchedulerPush==0xfeed&&x.tglPushGetStamps==(uintptr_t)bytes.data()+0x8248);
@@ -247,6 +290,21 @@ int main(int argc,char**argv){
  for(auto span:std::vector<std::pair<size_t,size_t>>{{0x38C52,0x38C75},{0x38C75,0x38CA2},{0x38CB5,0x38CD7},{0x38D3B,0x38D4F},{0x3B5F1,0x3B5FD},{0x3B66A,0x3B67A},{0x3B749,0x3B778},{0x2ABDB,0x2ABEE},{0x8248,0x8259},{0x38D8A,0x38D95},{0x3C920,0x3C92E},{0x3C9E9,0x3C9F5}}){
   for(size_t i=span.first;i<span.second;++i){bytes[i]^=1;check(false,0,0,size);bytes[i]^=1;}
  }
+ // KC shared stubs/GOT are outside the calling kext's declared extent.
+ auto branch=[&](size_t operand,uintptr_t entry){int64_t delta=int64_t(entry)-int64_t((uintptr_t)bytes.data()+operand+4);assert(delta>=INT32_MIN&&delta<=INT32_MAX);int32_t d=int32_t(delta);memcpy(bytes.data()+operand,&d,4);};
+ auto stub=[&](size_t operand,size_t off,uintptr_t expected){
+  uint8_t *code=bytes.data()+size+off;code[0]=0xFF;code[1]=0x25;int32_t d=10;memcpy(code+2,&d,4);memcpy(code+16,&expected,8);
+  branch(operand,(uintptr_t)code);
+ };
+ stub(0x38CC5,0x100,assert_wait_timeout.value);stub(0x38CCC,0x200,thread_block.value);check(true,0,0,size);
+ nofaultMissing=true;check(false,0,0,size);nofaultMissing=false;
+ bytes[size+0x100]=0x90;check(false,0,0,size);bytes[size+0x100]=0xFF;
+ uintptr_t wrong=thread_block.value;memcpy(bytes.data()+size+0x110,&wrong,8);check(false,0,0,size);
+ memcpy(bytes.data()+size+0x110,&assert_wait_timeout.value,8);
+ int32_t unmapped=0x100000;memcpy(bytes.data()+size+0x102,&unmapped,4);check(false,0,0,size);
+ int32_t mapped=10;memcpy(bytes.data()+size+0x102,&mapped,4);
+ uintptr_t cycle=(uintptr_t)bytes.data()+size+0x100;memcpy(bytes.data()+size+0x110,&cycle,8);check(false,0,0,size);
+ memcpy(bytes.data()+size+0x110,&assert_wait_timeout.value,8);check(true,0,0,size);
  // Retain admission when both image placement and valid KPI bindings change.
  relocate((uintptr_t)bytes.data()-0x400000,(uintptr_t)bytes.data()+0x600000);check(true,0,0,size);
  std::vector<uint8_t> moved=bytes;bytes.swap(moved);
@@ -257,6 +315,7 @@ int main(int argc,char**argv){
  with tempfile.TemporaryDirectory(prefix='tgl-push-native-') as directory:
   d=Path(directory);cpp=d/'test.cpp';exe=d/'test'
   (d/'kern_tgl_push_wait.hpp').write_text(header)
+  (d/'kern_xelp_call_target.hpp').write_text(call_header)
   text=native_fixture.replace('// INSTALLER',installer).replace('// MODELED_PREREQUISITES',modeled).replace('// PRODUCTION_CALL',production_call).replace('// PRODUCTION_GATE',production_gate)
   cpp.write_text(text)
   subprocess.run(['clang++','-std=c++14','-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer',str(cpp),'-o',str(exe)],check=True)
@@ -270,8 +329,8 @@ int main(int argc,char**argv){
    print('DETECTED',label)
 
   # A correct instruction shape is insufficient when the bound KPI is wrong.
-  assert header.count('target==expected')==1
-  (d/'kern_tgl_push_wait.hpp').write_text(header.replace('target==expected','target!=0'))
+  assert call_header.count('return target==expected ? target : 0;')==1
+  (d/'kern_xelp_call_target.hpp').write_text(call_header.replace('return target==expected ? target : 0;','return expected;'))
   cpp.write_text(text)
   subprocess.run(['clang++','-std=c++14','-O1','-g','-fsanitize=address,undefined',str(cpp),'-o',str(exe)],check=True)
   r=subprocess.run([str(exe),str(donor)],capture_output=True,text=True)

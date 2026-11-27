@@ -3,14 +3,15 @@
 #ifndef kern_tgl_push_wait_hpp
 #define kern_tgl_push_wait_hpp
 #include <stdint.h>
+#include <stddef.h>
 namespace TGLPushWait {
 constexpr uint32_t Slots=512, NativeSleeps=25000;
-// KXLD rewrites each external x86_64 BRANCH relocation. Qualify its opcode
-// and resolved KPI callee, never the on-disk zero displacement placeholder.
-inline bool branchTarget(const uint8_t *operand,uintptr_t expected) {
- const uint32_t bits=uint32_t(operand[0])|uint32_t(operand[1])<<8|uint32_t(operand[2])<<16|uint32_t(operand[3])<<24;
- const uintptr_t target=reinterpret_cast<uintptr_t>(operand)+4+intptr_t(int32_t(bits));
- return operand[-1]==0xE8 && target==expected;
+using NoFaultCopy=uint64_t (*)(uint64_t,uint64_t,uint64_t);
+// Import stubs and GOT slots may live in a KC region outside this kext.
+// Keep their reads bounded, canonical and nofault; no MMIO or driver calls.
+inline bool kernelRead(NoFaultCopy copy,uintptr_t address,void *output,size_t size) {
+ if(!copy||!size||size>8||(address>>47)!=0x1FFFF||address>UINTPTR_MAX-(size-1))return false;
+ return copy(address,reinterpret_cast<uintptr_t>(output),size)==size;
 }
 struct Snapshot {
  uintptr_t queue{},stamps{},streamer{},owner{},task{},state{};

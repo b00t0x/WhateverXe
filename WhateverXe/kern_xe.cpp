@@ -338,6 +338,12 @@ void XE::tglRecordStartOrder(unsigned stage,void *object,unsigned ddi,
 
 
 // Exact donor parameter, initialized by its C++ constructor before start().
+struct TGLPushImportRead {
+    TGLPushWait::NoFaultCopy copy;
+    bool operator()(uintptr_t address,void *output,size_t size) const {
+        return TGLPushWait::kernelRead(copy,address,output,size);
+    }
+};
 struct TGLPushMemory {
     uintptr_t getter;
     template<class T> bool read(uintptr_t address,T &value) {
@@ -16853,6 +16859,9 @@ bool XE::installTGLSchedulerPush(KernelPatcher &patcher,size_t index,mach_vm_add
     const uint8_t schedulerOwner[] {0x4C,0x8B,0x7F,0x10,0x49,0x8B,0x87,0x00,0x13,0x00,0x00};
     const uint8_t streamerOwner[] {0x48,0x8B,0x43,0x10,0xF7,0x80,0x90,0x11,0x00,0x00,0x00,0x80,0x01,0x00};
     const uint8_t streamerScheduler[] {0x48,0x8B,0x7B,0x20,0x44,0x89,0xEE,0xE8,0x0B,0xBE,0xFF,0xFF};
+    TGLPushImportRead importRead {reinterpret_cast<TGLPushWait::NoFaultCopy>(
+        patcher.solveSymbol(KernelPatcher::KernelID,"_ml_nofault_copy"))};
+    patcher.clearError();
     bool pushWaitReady=size>0x3CA33 &&
         patcher.solveSymbol<mach_vm_address_t>(index,schedulerPush,address,size)==address+0x38C52 &&
         patcher.solveSymbol<mach_vm_address_t>(index,getStamps,address,size)==address+0x8248 &&
@@ -16861,8 +16870,8 @@ bool XE::installTGLSchedulerPush(KernelPatcher &patcher,size_t index,mach_vm_add
         !memcmp(reinterpret_cast<void *>(address+0x38CB5),nativeSleep,16) &&
         !memcmp(reinterpret_cast<void *>(address+0x38CC9),nativeSleep+20,3) &&
         !memcmp(reinterpret_cast<void *>(address+0x38CD0),nativeSleep+27,7) &&
-        TGLPushWait::branchTarget(reinterpret_cast<const uint8_t *>(address+0x38CC5),reinterpret_cast<uintptr_t>(&assert_wait_timeout)) &&
-        TGLPushWait::branchTarget(reinterpret_cast<const uint8_t *>(address+0x38CCC),reinterpret_cast<uintptr_t>(&thread_block)) &&
+        XELPCall::importedCall(reinterpret_cast<const uint8_t *>(address+0x38CC4),5,address+0x38CC4,reinterpret_cast<uintptr_t>(&assert_wait_timeout),importRead) &&
+        XELPCall::importedCall(reinterpret_cast<const uint8_t *>(address+0x38CCB),5,address+0x38CCB,reinterpret_cast<uintptr_t>(&thread_block),importRead) &&
         !memcmp(reinterpret_cast<void *>(address+0x38D3B),nativeNotify,sizeof(nativeNotify)) &&
         !memcmp(reinterpret_cast<void *>(address+0x3B5F1),waitLayout,sizeof(waitLayout)) &&
         !memcmp(reinterpret_cast<void *>(address+0x3B66A),dependencyFlag,sizeof(dependencyFlag)) &&
