@@ -56,8 +56,12 @@ arguments and the native result, including invalid-resource errors, and leaves
 other tokens and malformed headers to native validation. With no pending render,
 the native replay is a no-op. Tests protect these boundaries and detect omitted
 replay, wrong tokens, invalid-header admission and changed context arguments.
-Native replay/decoder bodies are recording leaves; kernel installation, GPU
-visibility and physical display behavior require hardware validation. Replaying
+The optional `tgl_blit_copy_native` mode requires `--accelerator` and executes
+the production installer on a pinned donor in RAM. Every guarded byte, symbol
+and size failure, plus failures before/after route installation, must preserve
+unprepared readiness; the registered callback must be the production wrapper.
+Native replay/decoder bodies remain recording leaves. Kernel write protection,
+GPU visibility and physical displays require hardware validation. Replaying
 before native resource validation can submit preceding valid rendering earlier
 for an invalid resource reference; it must not change the copy's rejection.
 
