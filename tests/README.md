@@ -32,6 +32,18 @@ Checks cover source changes, receiver lane loss, native forced modesets,
 HDR, DSC, VSC, refresh changes and retirement at the next mode or stop.
 The physical takeover and subsequent scanout require a separate hardware run.
 
+The `tgl_no_edp` CPU job exercises the actual low-level AUX wrapper for the
+explicit `-wex-no-edp` wiring choice proposed in [issue #218](https://github.com/b00t0x/WhateverXe/issues/218).
+The donor's embedded-panel role (type 2) and existing DP/HDMI role conversion
+are the independent routing basis: physical DDI0 alone does not prove absence.
+The job retains ordinary panel requests, external DP/HDMI on DDI0, every other
+DDI, alternate backends, null inputs, native arguments/results and pre/post
+observer payloads. Only the explicitly absent panel fails before transport or
+packet reads. Five semantic mutations check the DDI, opt-in, role, native path
+and failure result. Upper native power ownership is unchanged; the original
+`tgl_aux_native_native` and TC-lifetime jobs protect that separate boundary.
+This CPU job does not measure boot delay or physical display behavior.
+
 ## Maintaining test contracts
 
 `tgl_heap_depth_native` requires `--accelerator` and covers the production

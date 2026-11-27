@@ -13,7 +13,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_TESTS = """
-tgl_aux_observer tgl_aux_parent tgl_ccs
+tgl_aux_observer tgl_no_edp tgl_aux_parent tgl_ccs
 tgl_gt2_urb framebuffer_training_registration framebuffer_common display13_shared_registration
 profile_admission firmware_readout display13_offline adlp_fb_candidate display13_tc_native
 display13_ddc adlp_load_only small_gt_urb display_backend_dispatch tgl_agdc_port_status

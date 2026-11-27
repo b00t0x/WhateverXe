@@ -18176,6 +18176,18 @@ void XE::wrapTGLDisableAUXPower(void *power, uint32_t ddi) {
 }
 
 uint32_t XE::wrapTGLRunAUX(void *port, uint32_t command, uint32_t *packet, uint32_t length, bool flag) {
+	// No-eDP is explicit wiring intent. DDI0 alone is not evidence of absence:
+	// the same physical connector can be configured for external DP or HDMI.
+	if (callbackXE->tglActive && !callbackXE->display13FramebufferRequested &&
+		checkKernelArgument("-wex-no-edp") && port) {
+		auto config = *reinterpret_cast<const uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
+		if (config && config[0] == 0 && config[4] == 2) {
+			static uint32_t count {};
+			IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeNoEDPAUXCount",
+				__sync_add_and_fetch(&count, 1), 32);
+			return kIOReturnNoDevice;
+		}
+	}
 	const auto header = packet && length >= 4 ? packet[0] : 0;
 	const uint32_t args = length | (static_cast<uint32_t>(flag) << 16);
 	tglAUXRecord(port, 0, false, 0, command, args, header, header);
