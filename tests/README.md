@@ -47,7 +47,9 @@ This CPU job does not measure boot delay or physical display behavior.
 ## Maintaining test contracts
 
 `tgl_push_wait` executes the production scheduler wrapper and native-layout
-reader through a modeled address space and an independent queue consumer. The
+reader through a modeled address space and an independent queue consumer. A
+test-only recorder wraps the real policy call and preserves its arguments and
+result; the production wrapper publishes readiness and carries no live wait trace. The
 fixed TGL donor uses a 512-entry per-stamp queue, 25,000 sleeps of 100 microseconds,
 and native enqueue/reference/notify ownership. Under saturation, forward
 retirement or the same wait head's unfinished dependency may keep making

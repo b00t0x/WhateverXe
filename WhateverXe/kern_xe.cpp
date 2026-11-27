@@ -355,29 +355,6 @@ struct TGLPushMemory {
         return reinterpret_cast<uintptr_t (*)(void *)>(getter)(reinterpret_cast<void *>(task));
     }
 };
-static uint64_t tglPushWaitCounters[12] {};
-static bool tglPushWaitSerialize(void *,void *,OSSerialize *serializer) {
-    uint64_t values[13] {1};
-    for(unsigned i=0;i<12;++i)values[i+1]=__atomic_load_n(tglPushWaitCounters+i,__ATOMIC_RELAXED);
-    auto data=OSData::withBytes(values,sizeof(values));if(!data)return false;
-    const bool ok=data->serialize(serializer);data->release();return ok;
-}
-static void recordTGLPushWait(const TGLPushWait::Result &r) {
-    if(!r.waited)return;
-    __atomic_fetch_add(tglPushWaitCounters,1ULL,__ATOMIC_RELAXED);
-    __atomic_fetch_add(tglPushWaitCounters+1,uint64_t(r.decision==TGLPushWait::Decision::NoProgress),__ATOMIC_RELAXED);
-    __atomic_fetch_add(tglPushWaitCounters+2,uint64_t(r.delegated),__ATOMIC_RELAXED);
-    __atomic_fetch_add(tglPushWaitCounters+3,uint64_t(r.sleeps),__ATOMIC_RELAXED);
-    __atomic_fetch_add(tglPushWaitCounters+4,uint64_t(r.retiredProgress),__ATOMIC_RELAXED);
-    __atomic_fetch_add(tglPushWaitCounters+5,uint64_t(r.ownProgress),__ATOMIC_RELAXED);
-    __atomic_fetch_add(tglPushWaitCounters+6,uint64_t(r.dependencyProgress),__ATOMIC_RELAXED);
-    __atomic_store_n(tglPushWaitCounters+7,uint64_t(r.first.index),__ATOMIC_RELAXED);
-    __atomic_store_n(tglPushWaitCounters+8,uint64_t(r.first.dependency),__ATOMIC_RELAXED);
-    __atomic_store_n(tglPushWaitCounters+9,uint64_t(r.first.target),__ATOMIC_RELAXED);
-    __atomic_store_n(tglPushWaitCounters+10,uint64_t(r.first.observed),__ATOMIC_RELAXED);
-    __atomic_store_n(tglPushWaitCounters+11,uint64_t(r.last.observed),__ATOMIC_RELAXED);
-}
-
 static uint64_t *tglBlitScratchSize;
 static uint64_t tglPPGTTClass;
 static uintptr_t tglExtendedBufferReturn;
@@ -16890,9 +16867,6 @@ bool XE::installTGLSchedulerPush(KernelPatcher &patcher,size_t index,mach_vm_add
     if(!pushWaitReady)tglPushGetStamps=0;
     patcher.clearError();
     IORegistryEntry::getRegistryRoot()->setProperty("TGLSchedulerPushWaitReady",pushWaitReady);
-    if(pushWaitReady)if(auto stats=OSSerializer::forTarget(nullptr,tglPushWaitSerialize)) {
-        IORegistryEntry::getRegistryRoot()->setProperty("TGLSchedulerPushWait",stats);stats->release();
-    }
     return pushWaitReady;
 }
 
@@ -16907,7 +16881,6 @@ bool XE::wrapTGLSchedulerPush(void *scheduler,void *context,uint32_t start,uint3
         }
     } ops {{callbackXE->tglPushGetStamps},reinterpret_cast<uintptr_t>(scheduler),reinterpret_cast<uintptr_t>(context)};
     const auto result=TGLPushWait::wait(ops);
-    recordTGLPushWait(result);
     if(result.decision==TGLPushWait::Decision::NoProgress)return false;
     return FunctionCast(wrapTGLSchedulerPush,callbackXE->orgTGLSchedulerPush)(scheduler,context,start,end,first,last);
 }

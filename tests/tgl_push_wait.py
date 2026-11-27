@@ -14,7 +14,9 @@ wrapper=re.search(r'bool XE::wrapTGLSchedulerPush\(.*?\n}',source,re.S)[0]
 header=(root/'WhateverXe/kern_tgl_push_wait.hpp').read_text()
 call_header=(root/'WhateverXe/kern_xelp_call_target.hpp').read_text()
 fixture=r'''
+#define wait productionWait
 #include "kern_tgl_push_wait.hpp"
+#undef wait
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -56,13 +58,19 @@ uint64_t partialCopy(uint64_t,uint64_t,uint64_t n){return n-1;}
 unsigned step,nativeCalls,nativeEnqueues,expectedSleeps,expectedCalls;bool nativeResult;
 std::function<void(unsigned)> hardware;
 TGLPushWait::Result observed;
+// Test-only recording surrounds the actual policy, preserving its input/result.
+namespace TGLPushWait {
+ template<class Ops> Result wait(Ops &ops) {
+  observed=productionWait(ops);return observed;
+ }
+}
+
 uintptr_t nativeGetStamps(void *p){assert((uintptr_t)p==task);return stamps;}
 struct TGLPushMemory {
  uintptr_t getter;
  template<class T>bool read(uintptr_t address,T &value){return memory.read(address,value);}
  uintptr_t getStamps(uintptr_t p){return getter?reinterpret_cast<uintptr_t(*)(void*)>(getter)((void*)p):0;}
 };
-void recordTGLPushWait(const TGLPushWait::Result &r){observed=r;}
 int assert_wait_timeout(event_t e,int mode,uint32_t interval,uint32_t scale){assert(e&&mode==THREAD_UNINT&&interval==100&&scale==1000);return 0;}
 int thread_block(void *p){assert(!p);++step;assert(step<=expectedSleeps&&"wait exceeded native no-progress allowance");hardware(step);return 0;}
 bool nativePush(void *s,void *c,uint32_t start,uint32_t end,bool first,bool last){
@@ -235,8 +243,6 @@ struct KernelPatcher {
  bool routeMultiple(size_t,RouteRequest*,size_t,uintptr_t,size_t);
 };
 struct OSSerialize{};
-bool tglPushWaitSerialize(void*,void*,OSSerialize*){return false;}
-struct OSSerializer {static OSSerializer*forTarget(void*,bool(*)(void*,void*,OSSerialize*)){return nullptr;}void release(){}};
 bool published;unsigned publications;
 struct IORegistryEntry{static IORegistryEntry*getRegistryRoot(){static IORegistryEntry r;return &r;}
  void setProperty(const char*n,bool b){assert(!strcmp(n,"TGLSchedulerPushWaitReady"));published=b;++publications;}};
