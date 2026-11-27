@@ -46,6 +46,22 @@ This CPU job does not measure boot delay or physical display behavior.
 
 ## Maintaining test contracts
 
+`tgl_blit_copy` executes the production texture-copy decoder wrapper. Metal's
+tracked-resource contract requires the preceding render's events to exist before
+a later copy consumes them. The fixed donor's fill (0x30002) and buffer-copy
+(0x30003) entries already replay pending rendering; texture copy (0x30001) only
+does so conditionally. Captured native command streams and independent rectangular
+stencil pixels distinguish the missing handoff. The wrapper preserves all nine
+arguments and the native result, including invalid-resource errors, and leaves
+other tokens and malformed headers to native validation. With no pending render,
+the native replay is a no-op. Tests protect these boundaries and detect omitted
+replay, wrong tokens, invalid-header admission and changed context arguments.
+Native replay/decoder bodies are recording leaves; kernel installation, GPU
+visibility and physical display behavior require hardware validation. Replaying
+before native resource validation can submit preceding valid rendering earlier
+for an invalid resource reference; it must not change the copy's rejection.
+
+
 `tgl_heap_depth_native` requires `--accelerator` and covers the production
 heap-depth installer plus the exact donor's dirty tests, queue replay call and
 selected-entry propagation into depth resolution. ResourceInfoEntry owns the

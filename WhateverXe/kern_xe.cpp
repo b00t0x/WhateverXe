@@ -12301,6 +12301,28 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			patcher.clearError();
             const bool heapDepthReady=hizReady && installTGLHeapDepthResolve(patcher,currentGraphics,index,address,size);
             IORegistryEntry::getRegistryRoot()->setProperty("TGLHeapDepthResolveReady",heapDepthReady);
+            // A deferred render must be submitted before the copy decoder reads
+            // its resource events. Native fill and buffer-copy tokens already
+            // replay here; texture-copy otherwise does so only for CCS/dirty
+            // resolve paths. Keep native events, validation and engine selection.
+            const char *blitExecute="__ZN21IntelMTLBlitFunctions7executeEN12IntelMTLBlit7eTokensER19IGAccelCommandQueueR26IGAccelSegmentResourceListRK20IOAccelKernelCommandR24IGAccelCommandDescriptorR13IGHeapsAccessR22IOGraphicsAccelerator2R17IGHardwareContextR12IOAccelEvent";
+            const uint8_t blitExecuteHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xEC,0xD8,0x01,0,0};
+            const uint8_t replayHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x48,0x4C,0x8B,0xBF,0x48,0x07,0,0};
+            const uint8_t textureCopyHeader[] {0x41,0x83,0x7D,0x04,0x38,0x0F,0x85,0x52,0x02,0,0};
+            bool blitCopyReady=size>0x5B018 &&
+                patcher.solveSymbol<mach_vm_address_t>(index,blitExecute,address,size)==address+0x59950 &&
+                !memcmp(reinterpret_cast<void *>(address+0x59950),blitExecuteHead,sizeof(blitExecuteHead)) &&
+                !memcmp(reinterpret_cast<void *>(address+0x5ADAC),replayHead,sizeof(replayHead)) &&
+                !memcmp(reinterpret_cast<void *>(address+0x59A0A),textureCopyHeader,sizeof(textureCopyHeader));
+            patcher.clearError();
+            if (blitCopyReady) {
+                tglMTLBlitReplay=address+0x5ADAC;
+                KernelPatcher::RouteRequest routes[] {{blitExecute,wrapTGLMTLBlitExecute,orgTGLMTLBlitExecute}};
+                blitCopyReady=patcher.routeMultiple(index,routes,arrsize(routes),address,size);
+            }
+            if (!blitCopyReady) tglMTLBlitReplay=0;
+            patcher.clearError();
+            IORegistryEntry::getRegistryRoot()->setProperty("TGLBlitCopyReplayReady",blitCopyReady);
 			// The original block emits type2 with Fast Clear Enable=0, a
 			// forbidden pairing. Only this exact emitter's type2 gains bit8.
 			const uint8_t ccsPSBlock[] {0xC1,0xE0,0x06,0x83,0xC8,0x02,0x66,0x41,0x89,0x87,0xA0,0,0,0,0x66,0x41,0xC7,0x87,0xA2,0,0,0,0x80,0x1F};
@@ -13072,7 +13094,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// accelerator rejected before either native lifecycle callback.
 			const bool resourcesReady=(!tglGT2Detected || tglGT2Ready) &&
 				(!display12SmallGTDetected || display12SmallGTReady);
-			tglAcceleratorReady = resourcesReady && surfaceABIReady && adlnObserved && skuReady && urbReady && videoRoutingReady && ccsReady && hizReady && heapDepthReady && ccsPSReady && ggttOK && observed && ok && gucOK && dmaWriteOK && hostOK && scratchOK && blitInitOK && tglMMIOUCReady && copyOK && auxAlignOK && iosCCSOK && ffModeOK && cpsOK && flushOK && tlbPreparserOK && semaphoreTLBOK && hangOK && recoveryOK && completionCacheOK && contextCacheOK;
+			tglAcceleratorReady = resourcesReady && surfaceABIReady && adlnObserved && skuReady && urbReady && videoRoutingReady && ccsReady && hizReady && heapDepthReady && blitCopyReady && ccsPSReady && ggttOK && observed && ok && gucOK && dmaWriteOK && hostOK && scratchOK && blitInitOK && tglMMIOUCReady && copyOK && auxAlignOK && iosCCSOK && ffModeOK && cpsOK && flushOK && tlbPreparserOK && semaphoreTLBOK && hangOK && recoveryOK && completionCacheOK && contextCacheOK;
 			// r201: resource/copy diagnostics are absent, not admission requirements.
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLResourceDiagnosticsRemoved",true);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLAcceleratorAdmissionReady", tglAcceleratorReady);
@@ -16775,6 +16797,18 @@ void XE::wrapTGLSurfaceAux(void *resource,void *entry,uint32_t *surface,uint32_t
  __atomic_fetch_add(&tglCCSAlignmentCounts[0],1,__ATOMIC_RELAXED);
  if ((surface[6]&7U)==5) __atomic_fetch_add(&tglCCSAlignmentCounts[1],1,__ATOMIC_RELAXED);
  if (tglCorrectCCSAlignment(surface)) __atomic_fetch_add(&tglCCSAlignmentCounts[2],1,__ATOMIC_RELAXED);
+}
+
+uint32_t XE::wrapTGLMTLBlitExecute(uint32_t token, void *queue, void *resources,
+    const void *command, void *descriptor, void *heaps, void *accelerator,
+    void *context, void *event) {
+    if (callbackXE->tglMTLBlitReplay && token==0x30001 && command &&
+        *reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(command)+4)==0x38) {
+        using Replay=void (*)(void *,bool);
+        reinterpret_cast<Replay>(callbackXE->tglMTLBlitReplay)(queue,false);
+    }
+    return FunctionCast(wrapTGLMTLBlitExecute,callbackXE->orgTGLMTLBlitExecute)(
+        token,queue,resources,command,descriptor,heaps,accelerator,context,event);
 }
 
 void XE::wrapTGLBlitDeferredInit(void *context,void *params,const void *rects) {
