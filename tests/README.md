@@ -46,6 +46,39 @@ This CPU job does not measure boot delay or physical display behavior.
 
 ## Maintaining test contracts
 
+`tgl_vdenc_cpp` checks legacy AVC VDEnc conversion within a padded native-owned
+segment against Intel media-driver 20.1.1 Gen9 KBL/Gen12 packet definitions and
+the Gen12 AVC writer. Preserve bound resource addresses, preceding/following
+commands, valid flush lengths and neighboring segments. Expand mode, DS surface,
+buffer and walker packets; translate the surface-format field and supply the
+walker width from source geometry. Unmarked, Gen12, other-codec and malformed
+inputs leave the native bytes unchanged. The marker uses four valid MI_NOOP identification words before the native
+finalizer's zero alignment and two-word BB_END trailer. Verify that framing
+and consume the marker before native submission, preserving the trailer.
+The paired VA owner reserves padding and closes that whole range under its
+original lock; this CPU test does not execute that owner or produce video.
+Gen9 MFX status and general-purpose register stores use the corresponding
+Gen12 offset from the executing VCS, following Intel's `mhw_mmio_g9.h`,
+`mhw_mmio_g12.h` and `MhwMiInterfaceG12::AddMiStoreRegisterMemCmd`.
+Check both old VDBOX instances, unobserved status registers, preserved result
+addresses/GTT choice and unchanged already-relative or unrelated accesses.
+The Gen12 AVC one-on-one reference contract also requires moving active
+I/P references from the native DPB to MFX slots 0/2/4, updating the list's
+frame-store IDs, and carrying each resource's compression bits. Its basis is
+Intel `codechal_vdenc_avc_g12.cpp`, `AddMfxPipeBufAddrCmd` and
+`AddMfxAvcRefIdx` in commit `54492c0d175f298c8a2ef90955febeef30837792`.
+Check every source DPB slot, 1–3 active references, duplicate pictures, entry
+flags, multiple slices, inactive data and bytewise nonmutation on disagreement.
+B-reference adaptation is not implemented by this conversion; it is not covered
+by I/P qualification. Native binding and hardware pixel fidelity are separate
+boundaries from these synthetic packet tests.
+`tgl_vdenc` executes the production end wrapper with a native recording leaf,
+checking conversion before the once-only native call, raw return and native
+cleanup. `tgl_vdenc_native` requires `--accelerator`; it checks the production
+installer against the fixed donor, every guarded consumer byte, symbol/size
+failure and both route-failure stages. Kernel routing, resource relocation,
+submission and independently decoded low-latency outputs need hardware tests.
+
 `tgl_push_wait` executes the production scheduler wrapper and native-layout
 reader through a modeled address space and an independent queue consumer. A
 test-only recorder wraps the real policy call and preserves its arguments and
