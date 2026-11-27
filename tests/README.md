@@ -46,6 +46,27 @@ This CPU job does not measure boot delay or physical display behavior.
 
 ## Maintaining test contracts
 
+`tgl_push_wait` executes the production scheduler wrapper and native-layout
+reader through a modeled address space and an independent queue consumer. The
+fixed TGL donor uses a 512-entry per-stamp queue, 25,000 sleeps of 100 microseconds,
+and native enqueue/reference/notify ownership. Under saturation, forward
+retirement or the same wait head's unfinished dependency may keep making
+progress while that fixed allowance expires. Refresh only for relevant progress;
+retain the full native retry allowance when it stops. Unrelated stamps, a changed
+head/dependency, backward stamps and progress after a dependency target has been
+reached cannot extend the wait. Empty capacity and malformed bindings delegate
+to native; never claim enqueue success without native returning success. The
+fixture covers wrap, ownership changes, native arguments/results, timeout and
+semantic counterexamples. Native getStamps, sleeping and enqueue bodies are
+recording leaves. `tgl_push_wait_native` requires `--accelerator`, runs the
+production registration against a pinned image, and checks all guarded queue,
+retry, stamp-stride and dependency-consumer bytes, symbol failures and both
+partial-route outcomes. Kernel locking, hardware retirement and physical display
+behavior require live validation. The reproduction ordering and progress-based
+backpressure were reported by gupaixao in
+[issue #139](https://github.com/b00t0x/WhateverXe/issues/139).
+
+
 `tgl_blit_copy` executes the production texture-copy decoder wrapper. Metal's
 tracked-resource contract requires the preceding render's events to exist before
 a later copy consumes them. The fixed donor's fill (0x30002) and buffer-copy
