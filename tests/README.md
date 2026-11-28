@@ -72,11 +72,14 @@ flags, multiple slices, inactive data and bytewise nonmutation on disagreement.
 B-reference adaptation is not implemented by this conversion; it is not covered
 by I/P qualification. Native binding and hardware pixel fidelity are separate
 boundaries from these synthetic packet tests.
-`tgl_vdenc` executes the production end wrapper with a native recording leaf,
+`tgl_vdenc` executes the production VCS Media end wrapper with a native recording leaf,
 checking conversion before the once-only native call, raw return and native
 cleanup. `tgl_vdenc_native` requires `--accelerator`; it checks the production
-installer against the fixed donor, every guarded consumer byte, symbol/size
-failure and both route-failure stages. Kernel routing, resource relocation,
+installer against the fixed donor's Media tail and delegated base finalizer,
+every guarded byte, symbol/size failure and route-failure delegation. The Media
+tail contains RIP-relative code, so the replacement calls its guarded base
+delegate directly without constructing a copied-prologue trampoline. RCS
+compute/statistics retain their native finalizer. Kernel routing, resource relocation,
 submission and independently decoded low-latency outputs need hardware tests.
 
 `tgl_push_wait` executes the production scheduler wrapper and native-layout

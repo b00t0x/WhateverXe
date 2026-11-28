@@ -797,7 +797,7 @@ bool tglVMRead(uint64_t address,uint64_t &value) {
   tglVM.nofault(address,reinterpret_cast<uint64_t>(&value),sizeof(value))==sizeof(value);
 }
 
-static uintptr_t tglVDEncEndOriginal;
+static uintptr_t tglVDEncBaseEnd;
 static uintptr_t tglVDEncEnd(void *context,void *stream) {
     auto info=static_cast<uint8_t *>(stream);
     if (info[0x3c]) {
@@ -810,22 +810,33 @@ static uintptr_t tglVDEncEnd(void *context,void *stream) {
             count<=(capacity-offset)/4 && base+capacity>=base)
             TGLVDEnc::convert(reinterpret_cast<uint32_t *>(base+offset),count);
     }
-    return FunctionCast(tglVDEncEnd,tglVDEncEndOriginal)(context,stream);
+    return FunctionCast(tglVDEncEnd,tglVDEncBaseEnd)(context,stream);
 }
 static void installTGLVDEnc(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
-    const char *symbol="__ZN19IGAccelVideoContext16endCommandStreamER24IOAccelCommandStreamInfo";
+    // VDEnc is a VCS Media token. Keep RCS compute/statistics finalization on
+    // its original base implementation, including streams without a marker.
+    const char *symbol="__ZN24IGAccelVideoContextMedia16endCommandStreamER24IOAccelCommandStreamInfo";
     const auto target=patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size);
+    const uint8_t mediaEnd[]={0x55,0x48,0x89,0xe5,0x48,0x8d,0x05,0xc3,0x96,0x09,0x00,0x5d,0xff,0xa0,0x48,0x0a,0x00,0x00};
     const uint8_t head[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x49,0x89,0xf6,0x49,0x89,0xfd};
     const uint8_t segment[]={0x41,0x8b,0x5e,0x30,0x89,0xd8,0x83,0xe0,0xfc,0x49,0x03,0x46,0x08};
     const uint8_t count[]={0x41,0x8b,0x46,0x34,0x83,0xc0,0xfe,0x89,0x41,0x30};
-    bool ready=target==address+0x775f2 && size>0x7795e &&
-        !memcmp(reinterpret_cast<void *>(target),head,sizeof head) &&
+    // The Media tail delegates to this exact base finalizer. Its segment and
+    // descriptor contract still owns the bound span and the native trailer.
+    const uintptr_t baseEnd=address+0x775f2;
+    bool ready=target==address+0x40d62 && size>=0xdae80 &&
+        !memcmp(reinterpret_cast<void *>(target),mediaEnd,sizeof mediaEnd) &&
+        !memcmp(reinterpret_cast<void *>(address+0x775f2),head,sizeof head) &&
         !memcmp(reinterpret_cast<void *>(address+0x7771d),segment,sizeof segment) &&
-        !memcmp(reinterpret_cast<void *>(address+0x77751),count,sizeof count);
+        !memcmp(reinterpret_cast<void *>(address+0x77751),count,sizeof count) &&
+        !memcmp(reinterpret_cast<void *>(address+0xdae78),&baseEnd,sizeof baseEnd);
     patcher.clearError();
     if (ready) {
-        KernelPatcher::RouteRequest route(symbol,tglVDEncEnd,tglVDEncEndOriginal);
-        ready=patcher.routeMultiple(index,&route,1,address,size) && tglVDEncEndOriginal;
+        // This thin tail contains RIP-relative LEA. Lilu copies prologues
+        // without relocating it, so delegate to the guarded base directly.
+        tglVDEncBaseEnd=baseEnd;
+        KernelPatcher::RouteRequest route(symbol,tglVDEncEnd);
+        ready=patcher.routeMultiple(index,&route,1,address,size);
     }
     IORegistryEntry::getRegistryRoot()->setProperty("TGLVDEncReady",ready);
     patcher.clearError();
