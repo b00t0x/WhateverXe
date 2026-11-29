@@ -108,6 +108,8 @@ System sleep/wake support is **experimental**. Tested configurations are MiniBoo
 
 - DisplayPort reconnection can cause black screens or freezes. Tiger Lake USB-C reconnection is also unreliable; Alder Lake-S DP output/reconnection can be slow.
 - Some image-conversion operations can crash applications.
+- Some compute and simultaneous video workloads can still hang the GPU.
+- Low-latency hardware H.264 encoding can drop frames on Big Sur.
 - Safari video may occasionally drop frames. FairPlay-protected playback is unsupported.
 - Up to three displays are supported. Resolutions beyond the tested configurations remain unverified.
 - Some connector layouts and backlight methods, MST and Thunderbolt-managed outputs are unsupported.
