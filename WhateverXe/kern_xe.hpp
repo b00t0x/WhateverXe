@@ -918,6 +918,7 @@ private:
 	static void wrapTGLFastCopy(void *context, void *params, const void *rects, void *workarounds);
 	mach_vm_address_t orgTGLHostSubmit {}, orgTGLHostWait {}, orgTGLHostCSB {}, orgTGLHostCSBPanic {}, orgTGLHostCSBIDPanic {};
 	mach_vm_address_t orgTGLHostIRQEnable {}, orgTGLHostIRQClassEnable {}, orgTGLHostIRQClassDisable {};
+	bool installTGLHostObservation(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	static void wrapTGLHostIRQClassEnable(void *bridge);
 	static void wrapTGLHostIRQClassDisable(void *bridge);
 	static void wrapTGLHostIRQEnable(void *bridge);
