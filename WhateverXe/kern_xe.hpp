@@ -898,6 +898,13 @@ private:
 	static bool wrapAlderLakeNNativeIRQ(IOService *that);
 	mach_vm_address_t orgTGLFastCopy {}, tglSourceCopy {};
 	mach_vm_address_t orgTGLBlitDeferredInit {};
+	mach_vm_address_t orgTGLSchedulerPush {}, tglPushGetStamps {};
+	__attribute__((noinline)) bool installTGLSchedulerPush(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
+	static bool wrapTGLSchedulerPush(void *scheduler,void *context,uint32_t start,uint32_t end,bool first,bool last);
+	mach_vm_address_t orgTGLMTLBlitExecute {}, tglMTLBlitReplay {};
+	static uint32_t wrapTGLMTLBlitExecute(uint32_t token, void *queue, void *resources,
+	    const void *command, void *descriptor, void *heaps, void *accelerator,
+	    void *context, void *event);
 	static void wrapTGLBlitDeferredInit(void *context,void *params,const void *rects);
 	mach_vm_address_t orgTGLSurfaceAux {};
 	static void wrapTGLSurfaceAux(void *resource, void *entry, uint32_t *surface, uint32_t intent);

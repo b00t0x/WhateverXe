@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.7
+
+Use with WhateverXe Graphics 0.4.6.
+
+### Added
+
+- Add `-wex-no-edp` for Tiger Lake systems without an internal eDP panel, avoiding AUX requests to the absent panel.
+
+### Fixed
+
+- Correct depth readback from heap-backed textures.
+- Fix missing texture-copy results when rendering and copying within the same command buffer.
+- Prevent a work-queue kernel panic while dependent GPU work is still making progress.
+- Fix native low-latency hardware H.264 encoding on the tested Tiger Lake system on Monterey through Tahoe.
+
+Low-latency H.264 session creation on the tested Alder Lake-H system still fails on Big Sur through Tahoe. Big Sur frame drops and GPU hangs during some video workloads remain unresolved.
+
 ## 0.8.6
 
 Use with WhateverXe Graphics 0.4.5.

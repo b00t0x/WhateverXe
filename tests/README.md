@@ -32,7 +32,122 @@ Checks cover source changes, receiver lane loss, native forced modesets,
 HDR, DSC, VSC, refresh changes and retirement at the next mode or stop.
 The physical takeover and subsequent scanout require a separate hardware run.
 
+The `tgl_no_edp` CPU job exercises the actual low-level AUX wrapper for the
+explicit `-wex-no-edp` wiring choice proposed in [issue #218](https://github.com/b00t0x/WhateverXe/issues/218).
+The donor's embedded-panel role (type 2) and existing DP/HDMI role conversion
+are the independent routing basis: physical DDI0 alone does not prove absence.
+The job retains ordinary panel requests, external DP/HDMI on DDI0, every other
+DDI, alternate backends, null inputs, native arguments/results and pre/post
+observer payloads. Only the explicitly absent panel fails before transport or
+packet reads. Five semantic mutations check the DDI, opt-in, role, native path
+and failure result. Upper native power ownership is unchanged; the original
+`tgl_aux_native_native` and TC-lifetime jobs protect that separate boundary.
+This CPU job does not measure boot delay or physical display behavior.
+
 ## Maintaining test contracts
+
+`tgl_vdenc_cpp` checks legacy AVC VDEnc conversion within a padded native-owned
+segment against Intel media-driver 20.1.1 Gen9 KBL/Gen12 packet definitions and
+the Gen12 AVC writer. Preserve bound resource addresses, preceding/following
+commands, valid flush lengths and neighboring segments. Expand mode, DS surface,
+buffer and walker packets; translate the surface-format field and supply the
+walker width from source geometry. Unmarked, Gen12, other-codec and malformed
+inputs leave the native bytes unchanged. The marker uses four valid MI_NOOP identification words before the native
+finalizer's zero alignment and two-word BB_END trailer. Verify that framing
+and consume the marker before native submission, preserving the trailer.
+The paired VA owner reserves padding and closes that whole range under its
+original lock; this CPU test does not execute that owner or produce video.
+Gen9 MFX status and general-purpose register stores use the corresponding
+Gen12 offset from the executing VCS, following Intel's `mhw_mmio_g9.h`,
+`mhw_mmio_g12.h` and `MhwMiInterfaceG12::AddMiStoreRegisterMemCmd`.
+Check both old VDBOX instances, unobserved status registers, preserved result
+addresses/GTT choice and unchanged already-relative or unrelated accesses.
+The Gen12 AVC one-on-one reference contract also requires moving active
+I/P references from the native DPB to MFX slots 0/2/4, updating the list's
+frame-store IDs, and carrying each resource's compression bits. Its basis is
+Intel `codechal_vdenc_avc_g12.cpp`, `AddMfxPipeBufAddrCmd` and
+`AddMfxAvcRefIdx` in commit `54492c0d175f298c8a2ef90955febeef30837792`.
+Check every source DPB slot, 1–3 active references, duplicate pictures, entry
+flags, multiple slices, inactive data and bytewise nonmutation on disagreement.
+B-reference adaptation is not implemented by this conversion; it is not covered
+by I/P qualification. Native binding and hardware pixel fidelity are separate
+boundaries from these synthetic packet tests.
+`tgl_vdenc` executes the production VCS Media end wrapper with a native recording leaf,
+checking conversion before the once-only native call, raw return and native
+cleanup. `tgl_vdenc_native` requires `--accelerator`; it checks the production
+installer against the fixed donor's Media tail and delegated base finalizer,
+every guarded byte, symbol/size failure and route-failure delegation. The Media
+tail contains RIP-relative code, so the replacement calls its guarded base
+delegate directly without constructing a copied-prologue trampoline. RCS
+compute/statistics retain their native finalizer. Kernel routing, resource relocation,
+submission and independently decoded low-latency outputs need hardware tests.
+
+`tgl_push_wait` executes the production scheduler wrapper and native-layout
+reader through a modeled address space and an independent queue consumer. A
+test-only recorder wraps the real policy call and preserves its arguments and
+result; the production wrapper publishes readiness and carries no live wait trace. The
+fixed TGL donor uses a 512-entry per-stamp queue, 25,000 sleeps of 100 microseconds,
+and native enqueue/reference/notify ownership. Under saturation, forward
+retirement or the same wait head's unfinished dependency may keep making
+progress while that fixed allowance expires. Refresh only for relevant progress;
+retain the full native retry allowance when it stops. Unrelated stamps, a changed
+head/dependency, backward stamps and progress after a dependency target has been
+reached cannot extend the wait. Empty capacity and malformed bindings delegate
+to native; never claim enqueue success without native returning success. The
+fixture covers wrap, ownership changes, native arguments/results, timeout and
+semantic counterexamples. Native getStamps, sleeping and enqueue bodies are
+recording leaves. `tgl_push_wait_native` requires `--accelerator`, runs the
+production registration against a pinned image, and checks all guarded queue,
+retry, stamp-stride and dependency-consumer bytes, symbol failures and both
+partial-route outcomes. The two external call operands are BRANCH relocations:
+replay KXLD's signed displacements before registration and vary image and KPI
+placement. A kernel collection can bind through a single RIP-relative import
+stub and slot outside the kext. Confirm the opcode, the complete bounded reads,
+and the final Mach KPI callee. Unresolved operands, changed instructions,
+wrong destinations, cycles and inaccessible stub or slot memory fail.
+Kernel locking, hardware retirement and physical display
+behavior require live validation. The reproduction ordering and progress-based
+backpressure were reported by gupaixao in
+[issue #139](https://github.com/b00t0x/WhateverXe/issues/139).
+
+
+`tgl_blit_copy` executes the production texture-copy decoder wrapper. Metal's
+tracked-resource contract requires the preceding render's events to exist before
+a later copy consumes them. The fixed donor's fill (0x30002) and buffer-copy
+(0x30003) entries already replay pending rendering; texture copy (0x30001) only
+does so conditionally. Captured native command streams and independent rectangular
+stencil pixels distinguish the missing handoff. The wrapper preserves all nine
+arguments and the native result, including invalid-resource errors, and leaves
+other tokens and malformed headers to native validation. With no pending render,
+the native replay is a no-op. Tests protect these boundaries and detect omitted
+replay, wrong tokens, invalid-header admission and changed context arguments.
+The optional `tgl_blit_copy_native` mode requires `--accelerator` and executes
+the production installer on a pinned donor in RAM. Every guarded byte, symbol
+and size failure, plus failures before/after route installation, must preserve
+unprepared readiness; the registered callback must be the production wrapper.
+Native replay/decoder bodies remain recording leaves. Kernel write protection,
+GPU visibility and physical displays require hardware validation. Replaying
+before native resource validation can submit preceding valid rendering earlier
+for an invalid resource reference; it must not change the copy's rejection.
+
+
+`tgl_heap_depth_native` requires `--accelerator` and covers the production
+heap-depth installer plus the exact donor's dirty tests, queue replay call and
+selected-entry propagation into depth resolution. ResourceInfoEntry owns the
+selected texture's Hi-Z offset at +0x1c. The donor's resolver consumes that entry,
+so its parent resource's embedded offset cannot decide a heap suballocation's
+resolve requirement. The native and heap Metal pixel reproducers from issue
+[#204](https://github.com/b00t0x/WhateverXe/issues/204) independently demonstrate
+the consequence. CPU cases vary parent offset, selected offset and dirty state
+independently. They retain ordinary allocations, clean entries and entries
+without Hi-Z. Every guarded byte, symbol failure and either patch-write failure
+must preserve the image. Mutations `render_parent`, `compute_parent`,
+`wrong_entry_field` and `omit_rollback` must fail. Entry selection is supplied,
+queue replay and final submission are recording leaves, and kernel write
+protection and GPU execution remain outside this CPU check. Run the unchanged
+Metal pixel reproducers on hardware to qualify the correction.
+The correction and independent GPU reproducers were contributed by Rulez777
+in the [Surface Laptop 4 project](https://github.com/Rulez777/Surface-Laptop-4-Tahoe-Hackintosh/tree/be9491b67ea0c9c021cff3dc6b0b985f4fa33b34/research/graphics-v017-tests).
 
 `tgl_recovery` runs the production wrapper and helper against ABI-matched
 reset, scheduler, event-machine, submit and wait callees. The exact TGL donor's
