@@ -110,6 +110,9 @@ private:
 	__attribute__((noinline)) bool processAlderLakeNTaskBoundary(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	__attribute__((noinline)) bool processDisplay13Framebuffer(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	__attribute__((noinline)) bool processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+    struct TGLAcceleratorPreparation;
+    __attribute__((noinline)) void prepareTGLAccelerator(KernelPatcher &, size_t, mach_vm_address_t, size_t, TGLAcceleratorPreparation &);
+    __attribute__((noinline)) bool finishTGLAccelerator(KernelPatcher &, size_t, mach_vm_address_t, size_t, const TGLAcceleratorPreparation &);
 	__attribute__((noinline)) bool processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 	// Separate from generation-selected SKL/ICL patch modules.
 	bool tglRequested {false};

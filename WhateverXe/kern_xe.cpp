@@ -11947,6 +11947,18 @@ static bool installTGLHeapDepthResolve(KernelPatcher &patcher, KernelPatcher::Ke
     return ready;
 }
 
+struct XE::TGLAcceleratorPreparation {
+    bool surfaceABIReady;
+    bool skuReady;
+    bool urbReady;
+    bool videoRoutingReady;
+    bool ccsReady;
+    bool hizReady;
+    bool heapDepthReady;
+    bool pushWaitReady;
+    bool ffModeOK;
+};
+
 // XELP video IRQ ownership: shared bank1 latch, retry and lifecycle.
 namespace {
 struct XELPVideoIRQIO {
@@ -12121,6 +12133,17 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
   IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeNoAccelGuardReady",ready);
   patcher.clearError();return ready;
  }
+
+ TGLAcceleratorPreparation prepared;
+ prepareTGLAccelerator(patcher, index, address, size, prepared);
+ // Optional Media route. Keep it after scheduler setup and independent of
+ // scheduler readiness; the rest of accelerator admission still runs on failure.
+ installTGLVDEnc(patcher, index, address, size);
+ return finishTGLAccelerator(patcher, index, address, size, prepared);
+}
+
+void XE::prepareTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size,
+                               TGLAcceleratorPreparation &prepared) {
  if(display13FramebufferRequested && !adlnOutputWiring.dsi) {
     const char *symbol="__ZN18IGAccelDisplayPipe23initFramebufferResourceEjP16IOAccelResource2";
     const auto target=patcher.solveSymbol(index,symbol,address,size);
@@ -12367,7 +12390,29 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
             const bool heapDepthReady=hizReady && installTGLHeapDepthResolve(patcher,currentGraphics,index,address,size);
             IORegistryEntry::getRegistryRoot()->setProperty("TGLHeapDepthResolveReady",heapDepthReady);
             const bool pushWaitReady=installTGLSchedulerPush(patcher,index,address,size);
-            installTGLVDEnc(patcher,index,address,size);
+
+    prepared.surfaceABIReady = surfaceABIReady;
+    prepared.skuReady = skuReady;
+    prepared.urbReady = urbReady;
+    prepared.videoRoutingReady = videoRoutingReady;
+    prepared.ccsReady = ccsReady;
+    prepared.hizReady = hizReady;
+    prepared.heapDepthReady = heapDepthReady;
+    prepared.pushWaitReady = pushWaitReady;
+    prepared.ffModeOK = ffModeOK;
+}
+
+bool XE::finishTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size,
+                              const TGLAcceleratorPreparation &prepared) {
+    const bool surfaceABIReady = prepared.surfaceABIReady;
+    const bool skuReady = prepared.skuReady;
+    const bool urbReady = prepared.urbReady;
+    const bool videoRoutingReady = prepared.videoRoutingReady;
+    const bool ccsReady = prepared.ccsReady;
+    const bool hizReady = prepared.hizReady;
+    const bool heapDepthReady = prepared.heapDepthReady;
+    const bool pushWaitReady = prepared.pushWaitReady;
+    const bool ffModeOK = prepared.ffModeOK;
             // A deferred render must be submitted before the copy decoder reads
             // its resource events. Native fill and buffer-copy tokens already
             // replay here; texture-copy otherwise does so only for CCS/dirty

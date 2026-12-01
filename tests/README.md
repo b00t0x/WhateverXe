@@ -72,15 +72,26 @@ flags, multiple slices, inactive data and bytewise nonmutation on disagreement.
 B-reference adaptation is not implemented by this conversion; it is not covered
 by I/P qualification. Native binding and hardware pixel fidelity are separate
 boundaries from these synthetic packet tests.
-`tgl_vdenc` executes the production VCS Media end wrapper with a native recording leaf,
-checking conversion before the once-only native call, raw return and native
-cleanup. `tgl_vdenc_native` requires `--accelerator`; it checks the production
-installer against the fixed donor's Media tail and delegated base finalizer,
-every guarded byte, symbol/size failure and route-failure delegation. The Media
-tail contains RIP-relative code, so the replacement calls its guarded base
-delegate directly without constructing a copied-prologue trampoline. RCS
-compute/statistics retain their native finalizer. Kernel routing, resource relocation,
-submission and independently decoded low-latency outputs need hardware tests.
+`tgl_vdenc` starts at the production `XE::processTGLAccelerator` kext-load
+handler, including its no-acceleration guard. It compiles the complete entry,
+Media installer and wrapper from the kernel source. The DSI hook, adjacent
+accelerator phases, Lilu, IOKit and native submission are modeled. The 0.8.7
+path attempts the optional Media route after scheduler setup and before the
+rest of accelerator admission, irrespective of scheduler readiness. Check
+that order, the Media-only route with no copied-prologue trampoline, and
+readiness publication before admission continues. Invoke the registered
+replacement to check conversion before one native call, preserved arguments,
+raw return and native cleanup. Lookup, size and route failures leave VDEnc
+unready while accelerator initialization continues. Framebuffer-only mode
+keeps the native-probe guard and never attempts the Media route.
+
+`tgl_vdenc_native` requires `--accelerator` and runs the same entry and route
+checks on the pinned donor. It checks the Media and Main vtable slots, every
+guarded byte and both original thin tails' calls to a recording base
+finalizer. The Media tail contains RIP-relative code, so the replacement
+uses the guarded base delegate directly. The job uses a recorded Lilu route
+and executes the native tails in RAM. Kernel write protection, resource
+relocation, accelerator admission and decoded outputs require separate tests.
 
 `tgl_push_wait` executes the production scheduler wrapper and native-layout
 reader through a modeled address space and an independent queue consumer. A
