@@ -110,6 +110,7 @@ System sleep/wake support is **experimental**. Tested configurations are MiniBoo
 - Some image-conversion operations can crash applications.
 - Some compute and simultaneous video workloads can still hang the GPU.
 - Low-latency hardware H.264 encoding can drop frames on Big Sur.
+- On the tested Alder Lake-H system, low-latency hardware H.264 session creation fails on Big Sur through Tahoe.
 - Safari video may occasionally drop frames. FairPlay-protected playback is unsupported.
 - Up to three displays are supported. Resolutions beyond the tested configurations remain unverified.
 - Some connector layouts and backlight methods, MST and Thunderbolt-managed outputs are unsupported.
