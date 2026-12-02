@@ -247,13 +247,15 @@ effect at the consumer.
 When a kernel or build dependency requires an adaptation, document what it
 replaces and the assumptions it introduces.
 
-Decide what the user of the changed behavior should observe and what may vary
-without affecting that result. Follow how the proposed check obtains its
-answer. Where its assumptions could change the verdict, choose comparisons
-from the actual implementation and test setup. Predict their outcomes from
-the contract, then run them. If the evidence disagrees with the prediction,
-establish why before accepting the change. Keep the commands and observations
-that support the decision. Reuse existing evidence when it covers that claim.
+A changed test has a user too. The next maintainer needs it to accept another
+valid implementation and to reject a defect for the right reason. Before
+using it to qualify the product, follow how it obtains the implementation it
+exercises and how it decides the verdict. Choose and run controls for both
+ways this process could misclassify a change. Derive each expectation from
+the contract and each variation from a real assumption of the test. Varying
+product inputs covers an assumption of the test only if that comparison
+actually exercises it. Record the prediction, observation and command.
+Reuse existing evidence for the same assumption.
 An explicit `true` prerequisite is still a model assumption: identify how the
 real producer establishes it and test the connection where required. Do not
 auto-enable fields or dependencies discovered in production source. Check the
