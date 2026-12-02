@@ -56,6 +56,17 @@ when their work informed a change.
 
 Before implementation or test changes, read and apply the
 [contract maintenance rules](tests/README.md#maintaining-test-contracts).
+The task owner traces the required consumer result back to the production
+decision before designing tests. On that path, clarify ambiguous units,
+numbering or ownership in the code. Check whether another caller or report
+shares the same failing decision before making a configuration-specific fix.
+For agent-led changes whose claim crosses a
+modeled registration, delegation or state transfer, or that change ownership or
+admission in a shared path, run a subagent review with no conversation history
+before the first handoff. Give the reviewer the goal, base, candidate and
+replay inputs so they can choose their own counterexample. The working session
+resolves findings and records which ones the author and reviewer discovered.
+Reuse an independent review of the same candidate and scope if available.
 Before adding a dependency or failure condition at a shared entry, identify
 which operation needs it. If another caller or use of the same entry worked
 without that operation, use it to check the old path, including side effects

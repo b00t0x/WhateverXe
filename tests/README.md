@@ -246,9 +246,16 @@ source directly. Exercise the caller that makes the decision and observe its
 effect at the consumer.
 If a kernel or build dependency requires extracting source text, document the
 constraint, omitted context, substitute declarations and any dependence on file
-layout or spelling. Keep those dependencies minimal. When adding or changing
-such a test, check that a formatting-only edit passes and that breaking the
-production connection fails at the expected consumer assertion.
+layout or spelling. Minimize those dependencies.
+
+Trace each observed result back through the fixture to
+the value or destination supplied by the production caller. With valid inputs
+unchanged, disconnect or misdirect that production handoff and observe the
+failure at the consumer. For a source extractor, also change the spelling or
+spacing it depends on without changing semantics and run the same behavior
+test to completion. Keep the command, the change made in each control and
+the observed consumer results with the first handoff. A suitable existing
+control can be reused.
 An explicit `true` prerequisite is still a model assumption: identify how the
 real producer establishes it and test the connection where required. Do not
 auto-enable fields or dependencies discovered in production source. Check the
