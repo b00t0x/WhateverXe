@@ -22,7 +22,13 @@ struct IOFilterInterruptEventSource:OSObject {
 };
 #define OSDynamicCast(T,p) reinterpret_cast<T*>(p)
 constexpr unsigned kIOReturnSuccess=0;
+uint32_t bootLinkDecision[11]{};
 struct IORegistryEntry {static IORegistryEntry*getRegistryRoot(){static IORegistryEntry r;return &r;}
+ void setProperty(const char *name,uint32_t *record,size_t size){
+  if(!strcmp(name,"WEXBootLinkDecision")) {
+   assert(size==sizeof(bootLinkDecision));memcpy(bootLinkDecision,record,size);
+  }
+ }
  template<class... T>void setProperty(T...){} };
 ''')
 base=r'''
@@ -71,6 +77,7 @@ base=base.replace('struct XE {','''struct XE {
  static void *wrapBootResourceInit(void*,uint32_t,void*);
  static bool display13AUXReady(void*,bool){return true;}
  static uint32_t wrapDisplay13ReadAUX(void*,uint32_t,void*,uint32_t);
+ static uint32_t readDisplay13AUX(void*,uint32_t,void*,uint32_t);
  static uint32_t wrapDisplay13WriteAUX(void*,uint32_t,void*,uint32_t);
  static bool display13BootPanelDSCOff(void*,unsigned);
  static uint32_t wrapDisplay13PortTraining(void*,void*);
@@ -135,7 +142,9 @@ void nativeSetup(IOService *controller,IOWorkLoop*loop){assert(!locked);put(cont
 // proposal while independently losing alignment, lock, config/readout,
 // source proof, capability/revision, ownership, or the port before comparison.
 unsigned fault=0,comparisons=0,sinkReads=0;
-bool unreadDSC(){return fault>=11;}
+constexpr unsigned matchingTableRate=22,mismatchedTableRate=23;
+bool unreadDSC(){return fault>=11 && fault<=21;}
+bool tableRate(){return fault==matchingTableRate || fault==mismatchedTableRate;}
 enum Sink { Supported, Unsupported, Legacy, AlreadyOff };
 Sink stoppedSink=Supported;
 unsigned identityFailure=0,optionalReads=0;
@@ -150,11 +159,11 @@ void *reconstructionPort=nullptr;
 #include "display13_reconstruction_fixture.hpp"
 bool producerReplay=false,display12Producer=false;
 uint8_t *donor=nullptr,*accelerator=nullptr;
-uint32_t XE::wrapDisplay13ReadAUX(void*,uint32_t reg,void *out,uint32_t n) {
+uint32_t XE::readDisplay13AUX(void*,uint32_t reg,void *out,uint32_t n) {
  assert(!locked);auto bytes=static_cast<uint8_t*>(out);memset(out,0,n);
  AUXCommand command(replayCleanup);
  switch(reg){
- case 0x100:assert(n==3);++sinkReads;bytes[0]=10;bytes[1]=0x84;
+ case 0x100:assert(n==3);++sinkReads;bytes[0]=tableRate()?1:10;bytes[1]=0x84;
   if(fault==1 || fault==14 || (fault==7 && sinkReads>1))bytes[1]=0x82;
   if(fault==15)return kIOReturnNotReady;
   if(fault==8)bytes[0]=0;
@@ -182,11 +191,16 @@ uint32_t XE::wrapDisplay13ReadAUX(void*,uint32_t reg,void *out,uint32_t n) {
   bytes[0]=fault==3;break;
  case 0x005:assert(restarting && n==1);bytes[0]=downstream;break;
  case 0x10a:bytes[0]=fault==10;break;
- case 0x115:bytes[0]=1;break;
+ case 0x700:assert(tableRate() && n==1);bytes[0]=3;break;
+ case 0x115:bytes[0]=tableRate()?2:1;break;
  case 0x12:assert(n==2);bytes[0]=0xbc;bytes[1]=0x34;break; // 13500 * 20 kHz
+ case 0x14:assert(tableRate() && n==2);bytes[0]=0x78;bytes[1]=0x69;break; // #236: 540000 kHz
  default:assert(false);
  }
  return 0;
+}
+uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t reg,void *out,uint32_t n) {
+ return readDisplay13AUX(port,reg,out,n);
 }
 uint32_t XE::wrapDisplay13WriteAUX(void*,uint32_t reg,void *data,uint32_t n) {
  assert(!locked && restarting && reg==0x160 && n==1);
@@ -296,9 +310,14 @@ void firstMode(Fixture &f,Map &m) {
  if(fault==20)put(f.path,0x3644,1U); // inherited ownership no longer matches
  if(fault==21)assert(!XE::wrapDisplay13DisablePort(f.port)); // retire before comparison
  const auto liveMSA=m.regs.at(0x60410);
+ memset(bootLinkDecision,0,sizeof(bootLinkDecision));
  bool full=XE::selectBootMode(f.ctl,f.fb,f.path,params,timing,nullptr);
- bool keep=fault==0 || fault==8;
+ bool keep=fault==0 || fault==8 || fault==matchingTableRate;
  assert(full==!keep);
+ if(tableRate()) {
+  assert(bootLinkDecision[2]==1 && bootLinkDecision[3]==keep && bootLinkDecision[6]==keep);
+  assert(bootLinkDecision[7]==(keep?540000U:270000U) && bootLinkDecision[8]==(keep?540000U:0U));
+ }
  assert(bool(display13FBPower.firmwareLink)==keep);
  assert(display13FBPower.bootPanelDSCCheckPending); // independent of keeping the link
  if(fault==17)m.regs[0x46010]=0xcc000000;
@@ -307,7 +326,7 @@ void firstMode(Fixture &f,Map &m) {
   assert(params[3]==0x21 && m.regs.at(0x60410)==((liveMSA&~0xe0U)|0x20));
   uint32_t expected[0xf0/4];memcpy(expected,f.path+0x128,sizeof(expected));expected[3]=0x21;
   assert(!memcmp(params,expected,sizeof(params)));
-  assert(Display13FBMemory::field<uint64_t>(f.fb,0x4358)==270000000);
+  assert(Display13FBMemory::field<uint64_t>(f.fb,0x4358)==(fault==matchingTableRate?540000000:270000000));
   // After the firmware owner retires, hwSetMode can still copy a partial
   // plan. VSC owns its own signaling. A dropped MMIO write needs full mode.
   auto port=display13FBPower.firmwareLink;display13FBPower.firmwareLink=nullptr;
@@ -569,7 +588,7 @@ int main(int argc,char **argv){
   assert(accelerator!=MAP_FAILED && bytes.size()<0x400000);memcpy(accelerator,bytes.data(),bytes.size());
   redirect(accelerator,0x7ef0f,0x300000,reinterpret_cast<uintptr_t>(strncmp));
  }
- for(fault=0;fault<=21;++fault)for(unsigned ddi:{0U,1U})for(unsigned mode:{0U,1U,3U,4U})for(bool foreign:{false,true})
+ for(fault=0;fault<=mismatchedTableRate;++fault)for(unsigned ddi:{0U,1U})for(unsigned mode:{0U,1U,3U,4U})for(bool foreign:{false,true})
  for(auto sink:{Supported,Unsupported,Legacy,AlreadyOff}) {
   if(sink!=Supported && fault!=12 && fault!=0)continue;
   stoppedSink=sink;
@@ -592,6 +611,11 @@ int main(int argc,char **argv){
   map.regs[0x60034]=map.regs[0x60044]=0x800000;map.regs[0x60040]=0x400000;
   map.regs[0x46010]=0xcc000000;map.regs[0x164284]=(0x4000U<<10)|0x151;
   map.regs[0x164288]=(2U<<2)|(2U<<6);map.regs[0x6001c]=0x077f0437;
+  if(fault==matchingTableRate) {
+   // Halve the DCO divider and both M/N ratios to retain the same mode.
+   map.regs[0x164288]=(2U<<2)|(1U<<6);
+   map.regs[0x60030]=0x7e180000;map.regs[0x60040]=0x200000;
+  }
   uint32_t timings[]={0x0897077f,0x0897077f,0x080307d7,0x04640437,0x04640437,0x0440043b};
   for(unsigned i=0;i<6;++i)map.regs[0x60000+4*i]=timings[i];
   Display13FBBootIO io{&map};assert(c.bridge.begin(io,ddi,3).status==Display13Power::Status::Complete);
@@ -632,7 +656,7 @@ int main(int argc,char **argv){
    assert(c.firmwarePlane.status==Display13FBMemory::Status::Unavailable);
    // Native first mode change stops the inherited buffer, then can reacquire
    // the same AUX owner for normal training/enable. Mode0 is not rewritten.
-   if(fault!=0 && fault!=8)restartPanel(f,map,ddi);
+   if(fault!=0 && fault!=8 && fault!=matchingTableRate)restartPanel(f,map,ddi);
    else assert(!XE::wrapDisplay13DisablePort(f.port));
    assert(!c.mainLink[ddi].owner);
    assert(!objectRefs.count(f.port));assert(!XE::wrapDisplay13EnablePort(f.port));
@@ -644,6 +668,7 @@ int main(int argc,char **argv){
  assert(!producerReplay); // The dedicated producer case must execute and exit above.
  if(donor)puts("PASS native eDP modeset error unwind through port and Combo clocks, peer preserved, retry succeeds");
  puts("PASS link-loss inputs, non-DSC and unknown sinks, native DSC ownership, fastset and stopped DSC retry; same-address tiling and AUX leases");
+ puts("PASS table-selected HBR2 in the boot handoff, with native fallback when the PLL disagrees");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='display13-handoff-') as d:

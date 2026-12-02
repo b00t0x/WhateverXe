@@ -7430,15 +7430,15 @@ bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *t
     port->retain();
     IOLockUnlock(c.lock);
     Receiver sink{},confirmed{};
-    const auto read=[&](uint32_t reg,void *data,uint32_t n){return wrapDisplay13ReadAUX(port,reg,data,n)==0;};
+    const auto read=[&](uint32_t reg,void *data,uint32_t n){return readDisplay13AUX(port,reg,data,n)==0;};
     uint32_t proposed[0xf0/4];
     memcpy(proposed,params,sizeof(proposed));
     const auto wanted=proposed[1];
-    const bool trained=source && receiver(read,before.lanes(),panel,sink);
+    const bool trained=source && receiver(read,before.lanes(),panel,sink,before.symbolKHz);
     const bool compatible=trained && normalize(before,sink,timing,proposed);
     // Preserve native forced-update, color/SDP and scaler decisions.
     const bool partial=compatible && !native(ctl,fb,path,proposed,timing,scaler);
-    const bool stable=partial && receiver(read,before.lanes(),panel,confirmed) &&
+    const bool stable=partial && receiver(read,before.lanes(),panel,confirmed,before.symbolKHz) &&
         sink.symbolKHz==confirmed.symbolKHz && sink.enhanced==confirmed.enhanced && sink.alternateReset==confirmed.alternateReset;
     IOLockLock(c.lock);
     const bool same=stable && owned() && stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,after) &&
@@ -7684,6 +7684,11 @@ bool XE::processDisplay13FramebufferAUX(KernelPatcher &patcher,size_t index,mach
  };
  display13FBAUXHooksReady=patcher.routeMultiple(index,routes,arrsize(routes),address,size);patcher.clearError();
  display13AUXControllerSlot=display13FBAUXHooksReady ? global : 0;
+ // Only the verified timing and policy callers consume the compatibility
+ // code. A missing call site leaves the ordinary AUX route available.
+ for(unsigned i=0;i<arrsize(Display13Handoff::currentRateCalls);++i)
+  display13CurrentRateCallers[i]=display13FBAUXHooksReady ?
+      Display13Handoff::currentRateCalls[i].returnAddress(address,address+offsets[0]) : 0;
  return display13FBAUXHooksReady;
 }
 
@@ -7723,13 +7728,55 @@ bool XE::display13AUXReady(void *port,bool command,bool retained) {
  Display13FBPowerIO io {c.map};return c.bridge.beginAUXCommand(io,config[0]);
 }
 
-uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_t length) {
+uint32_t XE::readDisplay13AUX(void *port,uint32_t address,void *data,uint32_t length) {
  auto &c=display13FBPower;if(!c.lock)return kIOReturnNotReady;
  IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);IOLockUnlock(c.lock);
  if(!ready)return kIOReturnNotReady;
  const auto r=FunctionCast(wrapDisplay13ReadAUX,callbackXE->orgDisplay13ReadAUX)(port,address,data,length);
  IOLockLock(c.lock);const bool complete=display13AUXReady(port,false);IOLockUnlock(c.lock);
  return r ? r : complete ? 0 : kIOReturnNotReady;
+}
+uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_t length) {
+ using namespace Display13Handoff;
+ auto s=callbackXE;
+ const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+ const auto result=readDisplay13AUX(port,address,data,length);
+ constexpr uint32_t linkBWSet=0x100;
+ if(result || !data || address>linkBWSet || linkBWSet-address>=length ||
+    (caller!=s->display13CurrentRateCallers[0] && caller!=s->display13CurrentRateCallers[1]))return result;
+ auto &code=static_cast<uint8_t *>(data)[linkBWSet-address];
+ if(code!=1)return result;
+
+ auto &c=display13FBPower;
+ const auto clock=[&]() -> ComboClock {
+  // The native read may run before the boot path object has been adopted.
+  // The protected output and live SST registers identify its source.
+  const auto ddi=c.bridge.bootPort;
+  Display13FBBootIO io{c.map};
+  if(ddi>=2 || !c.bootPanel || !(s->adlnOutputWiring.panel&(1U<<ddi)) ||
+     !display13AUXReady(port,false) || !display13SSTPort(port) ||
+     field<uint32_t>(port,0x120)!=ddi || !c.bridge.outputHeld(io,ddi,0))return {};
+  const auto func=io.read(0x60400),buf=io.read(0x64000+0x100*ddi),tp=io.read(0x60540),conf=io.read(0x70008);
+  if((func&0xff000000U)!=(0x82000000U|((ddi+1)<<27)) || (buf&0x80000080U)!=0x80000000U ||
+     (tp&0x80000700U)!=0x80000300U || conf==UINT32_MAX || (conf&0xc0000000U)!=0xc0000000U ||
+     (io.read(0x46140)>>28)!=ddi+1)return {};
+  return comboClock(io,ddi,c.clock.refKHz,io.read(0x164280));
+ };
+ auto object=static_cast<OSObject *>(port);
+ IOLockLock(c.lock);
+ const auto before=clock();
+ if(before.symbolKHz)object->retain();
+ IOLockUnlock(c.lock);
+ if(!before.symbolKHz)return result;
+ const auto read=[&](uint32_t reg,void *out,uint32_t size){return !readDisplay13AUX(port,reg,out,size);};
+ const auto translated=legacyRateCode(currentRate(read,code,true,before.symbolKHz));
+ if(translated) {
+  IOLockLock(c.lock);
+  if(clock()==before)code=translated;
+  IOLockUnlock(c.lock);
+ }
+ object->release();
+ return result;
 }
 uint32_t XE::wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32_t length) {
  auto &c=display13FBPower;if(!c.lock)return kIOReturnNotReady;

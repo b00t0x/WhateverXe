@@ -41,8 +41,8 @@ unsigned unsafeTransport(void*,unsigned,uint32_t *packet,unsigned,bool){++auxCal
 void waitAUX(unsigned){assert(!locked);}
 void copyAUX(const void *src,void *dst,size_t bytes){memcpy(dst,src,bytes);}
 void stackFail(){assert(false);}
-void auxSetup(Fixture &f,Map &map,unsigned ddi,bool hdmi,unsigned mode){
- setup(f,map,ddi,0,2,20);auto &c=display13FBPower;state.display13FBAUXHooksReady=true;
+void auxSetup(Fixture &f,Map &map,unsigned ddi,bool hdmi,unsigned mode,bool panel=false){
+ setup(f,map,ddi,0,2,20,panel);auto &c=display13FBPower;state.display13FBAUXHooksReady=true;
  if(hdmi){state.adlnOutputWiring.dp=0;state.adlnOutputWiring.hdmi=3;state.adlnOutputWiring.ddc[0]=1;state.adlnOutputWiring.ddc[1]=2;
   assert(Display13FBTopology::apply(f.platform,sizeof(f.platform),f.donor,state.adlnOutputWiring));}
  state.display13AUXControllerSlot=reinterpret_cast<uintptr_t>(&c.controller);put(f.ctl,0xC30,c.lock);
@@ -56,6 +56,149 @@ void auxSetup(Fixture &f,Map &map,unsigned ddi,bool hdmi,unsigned mode){
  Display13FBPowerIO io{&map};assert(c.bridge.putDDI(io,ddi).status==Display13Power::Status::Complete);
  assert(c.bridge.putPG(io,1).status==Display13Power::Status::Complete);
  assert(!c.bridge.state.refs[0]);
+}
+
+uint8_t dpcd[0x701];
+alignas(8) uint8_t listedMode[0xa0];
+uintptr_t listedModeVtable[64];
+uintptr_t *listedModeObject=listedModeVtable;
+uintptr_t listedModeClass;
+std::vector<unsigned> rateReads;
+unsigned failRateRead=0;
+bool moveRateSelection=false,unlockPLL=false;
+unsigned readRateDPCD(void *port,unsigned address,void *out,unsigned length) {
+ assert(!locked && address+length<=sizeof(dpcd));
+ assert(address==0xff || address==0x100 || address==0x107 || address==0x700 ||
+        address==0x115 || address==0x14 || address==0x1a);
+ rateReads.push_back(address);
+ if(address==failRateRead)return kIOReturnNotReady;
+ memcpy(out,dpcd+address,length);
+ if(address==0x14 || address==0x1a) {
+  assert(objectRefs.count(port)==1);
+  if(moveRateSelection)dpcd[0x115]=1;
+  if(unlockPLL)display13FBPower.map->regs[0x46010]=0;
+ }
+ return 0;
+}
+void rateNativeLock(void *){assert(!locked);}
+void *rateModeAt(void *,unsigned index){return index==0 ? &listedModeObject : nullptr;}
+void *rateModeTiming(void *){return listedMode;}
+void *rateModeCast(void *object,void *){return object;}
+void *ratePort(unsigned ddi) {
+ auto port=Display13FBMemory::field<void *>(currentPath,0x3648);
+ assert(Display13FBMemory::field<unsigned>(port,0x120)==ddi);
+ return port;
+}
+void checkCurrentRateCalls(uint8_t *image) {
+ const auto base=reinterpret_cast<uintptr_t>(image);
+ KernelPatcher patcher{base};
+ Fixture f(0,0,0);Map map;auxSetup(f,map,0,false,0,true);
+ // The wrapper must use the deployed call site, even with an E8 opcode intact.
+ image[0x49fb3]^=1;
+ assert(state.processDisplay13FramebufferAUX(patcher,0,base,0x400000));
+ assert(!state.display13CurrentRateCallers[0] && state.display13CurrentRateCallers[1]==base+0x6aab8);
+ image[0x49fb3]^=1;
+ assert(state.processDisplay13FramebufferAUX(patcher,0,base,0x400000));
+ assert(state.display13CurrentRateCallers[0]==base+0x49fb7);
+ jump(image+0x1cc72,reinterpret_cast<uintptr_t>(XE::wrapDisplay13ReadAUX));
+ jump(image+0x5e344,reinterpret_cast<uintptr_t>(nativeRead));
+ jump(image+0x1b19c,reinterpret_cast<uintptr_t>(ratePort));
+ put(image,0xc8050,&listedModeClass);
+ for(unsigned at:{0x49dacU,0x4a1e2U})redirect(image,at,0x300100,reinterpret_cast<uintptr_t>(rateNativeLock));
+ for(unsigned at:{0x32b7cU,0x32c64U})redirect(image,at,0x300120,reinterpret_cast<uintptr_t>(rateModeCast));
+ redirect(image,0x49fff,0x300140,reinterpret_cast<uintptr_t>(nativeLog));
+}
+void currentRatePaths(uint8_t *image) {
+ checkCurrentRateCalls(image);
+ const auto currentModeCaller=state.display13CurrentRateCallers[0];
+ const auto agdpCaller=state.display13CurrentRateCallers[1];
+ const auto controllerSlot=state.display13AUXControllerSlot;
+ const auto getMode=reinterpret_cast<unsigned (*)(void *,int *,int *)>(image+0x32a88);
+ const auto getTiming=reinterpret_cast<void (*)(void *,void *,void *)>(image+0x49d46);
+ const auto agdpRead=reinterpret_cast<unsigned (*)(void *,void *,void *)>(image+0x6aa3c);
+ enum RateCase { MatchingHBR2, DifferentPLL, ChangedSelection, LostLock, External,
+                 OlderEDP, DirectHBR, MissingEntry, Unrepresentable };
+ for(unsigned ddi:{0U,1U})for(auto test:{MatchingHBR2,DifferentPLL,ChangedSelection,LostLock,External,
+                                        OlderEDP,DirectHBR,MissingEntry,Unrepresentable}) {
+  const bool panel=test!=External;
+  Fixture f(0,0,ddi);Map map;auxSetup(f,map,ddi,false,ddi,panel);
+  auto &c=display13FBPower;
+  c.bridge.~NativeBridge();new(&c.bridge)Display13Power::NativeBridge;
+  Display13FBBootIO io{&map};
+  assert(c.bridge.begin(io,ddi,f.wiring.selected()).status==Display13Power::Status::Complete);
+  c.bootPanel=panel;
+  // Use the installed caller identities after the modeled state is reset.
+  state.display13AUXControllerSlot=controllerSlot;
+  state.display13CurrentRateCallers[0]=currentModeCaller;
+  state.display13CurrentRateCallers[1]=agdpCaller;
+  state.orgDisplay13ReadAUX=reinterpret_cast<uintptr_t>(readRateDPCD);
+  put(image,0x138ba8,c.controller);
+  put(f.ctl,0xc40,c.access);put(f.port,0x554,2U);
+  put(f.fb,0x1d0,f.ctl+0);put(f.fb,0x1e0,uint8_t(1));put(f.fb,0x44de,uint8_t(1));
+  put(f.fb,0x3fd8,0U);put(f.fb,0x4a08,f.path+0);
+  put(f.path,0x154,0x80000000U);put(f.path,0x32c0,f.plane+0);
+  put(f.path,0x138,2199U<<16|1919U);put(f.path,0x144,1124U<<16|1079U);
+  put(f.path,0x3648,f.port+0);
+  map.regs[0x6f040]=1;map.regs[0x6f044]=4; // donor's eDP transcoder selector
+  map.regs[0x60040]=1;map.regs[0x60044]=4;
+  map.regs[0x60400]=0x82000006U|((ddi+1)<<27);
+  map.regs[0x64000+0x100*ddi]=0x80000006;map.regs[0x60540]=0x80040300;
+  map.regs[0x70008]=0xc0000000;map.regs[0x46140]=(ddi+1)<<28;
+  map.regs[0x164280]=0;map.regs[0x46010]=0xcc000000;
+  map.regs[0x164284]=337U|(16384U<<10); // 8100000 kHz DCO
+  map.regs[0x164288]=(2U<<2)|((test==DifferentPLL || test==DirectHBR ? 2U : 1U)<<6);
+  memset(dpcd,0,sizeof(dpcd));dpcd[0xff]=0x5a;
+  dpcd[0x100]=test==DirectHBR ? 0x0a : 1;dpcd[0x101]=0x84;dpcd[0x103]=0x35;
+  dpcd[0x700]=test==OlderEDP ? 2 : 3;
+  const unsigned index=test==MatchingHBR2 && ddi==1 ? 5 : 2;
+  dpcd[0x115]=index;
+  dpcd[0x14]=0xbc;dpcd[0x15]=0x34; // HBR decoy when a different entry is selected
+  dpcd[0x10+2*index]=0x78;dpcd[0x11+2*index]=0x69;
+  moveRateSelection=test==ChangedSelection;unlockPLL=test==LostLock;failRateRead=test==MissingEntry ? 0x14 : 0;
+  if(test==Unrepresentable) {
+   // 216000 kHz is real but has no code in the donor's decoder.
+   map.regs[0x164284]=270;map.regs[0x164288]=(2U<<2)|(2U<<6);
+   dpcd[0x14]=0x30;dpcd[0x15]=0x2a;
+  }
+  const auto clockHz=test==MatchingHBR2 ? 135000000ULL : test==DirectHBR ? 67500000ULL : 0ULL;
+  const unsigned expectedCode=test==MatchingHBR2 ? 0x14 : dpcd[0x100];
+  rateReads.clear();
+  uint8_t untouched[3]{};
+  assert(!XE::wrapDisplay13ReadAUX(f.port,0x100,untouched,3) &&
+         untouched[0]==dpcd[0x100] && untouched[1]==0x84 && untouched[2]==0);
+  assert(rateReads==std::vector<unsigned>{0x100});
+  rateReads.clear();
+  alignas(8) uint8_t timing[0xa0]{};
+  getTiming(f.ctl,f.fb,timing);
+  assert(Display13FBMemory::field<uint64_t>(timing,0x28)==clockHz);
+  if(test==DirectHBR)assert((rateReads==std::vector<unsigned>{0x107,0x100}));
+
+  dpcd[0x115]=index;map.regs[0x46010]=0xcc000000;
+  uintptr_t modeTableVtable[64]{},*modeTable=modeTableVtable;
+  modeTableVtable[0x1e8/8]=reinterpret_cast<uintptr_t>(rateModeAt);
+  listedModeVtable[0x178/8]=reinterpret_cast<uintptr_t>(rateModeTiming);
+  // The mode object shares the timing pointer in the fixture's native vtable leaf.
+  put(listedMode,0,77U);put(listedMode,0x28,test==DirectHBR ? 67500000ULL : 135000000ULL);
+  for(unsigned field:{0x14U,0x18U,0x1cU,0x20U,0x40U,0x50U})
+   put(listedMode,field,Display13FBMemory::field<unsigned>(timing,field));
+  put(f.fb,0x4260,&modeTable);put(f.fb,0x4250,-5);
+  int mode=0,depth=0;
+  assert(!getMode(f.fb,&mode,&depth) && mode==(clockHz ? 77 : -5));
+
+  dpcd[0x115]=index;map.regs[0x46010]=0xcc000000;
+  alignas(4) uint8_t request[0x15]{},reply[0x15]{};
+  put(request,0,ddi+1);put(request,8,0x100U);put(request,0xc,uint8_t(2));
+  const auto writes=map.writes.size();
+  assert(!agdpRead(f.ctl,request,reply));
+  assert(reply[0x10]==expectedCode && reply[0x11]==0x84);
+  if(test==MatchingHBR2) {
+   put(request,8,0xffU);put(request,0xc,uint8_t(5));
+   assert(!agdpRead(f.ctl,request,reply));
+   assert(reply[0x10]==0x5a && reply[0x11]==0x14 && reply[0x12]==0x84 && reply[0x13]==0 && reply[0x14]==0x35);
+  }
+  assert(map.writes.size()==writes && dpcd[0x100]==untouched[0] && objectRefs.empty());
+ }
+ puts("PASS exact donor getCurrentDisplayMode and AGDP AUX: selected HBR2, HBR passthrough, and unproven-rate controls");
 }
 int main(int argc,char **argv){
  uint8_t *image=nullptr;uint64_t canary=0x123456789ABCDEF0ULL;uintptr_t portVT[64]{};
@@ -157,7 +300,7 @@ int main(int argc,char **argv){
    const auto result=op==0?read(f.port,0x100,data,4):op==1?write(f.port,0x100,data,4):i2c(f.port,0,data,4,0);
    assert(!result&&auxCalls==1&&c.bridge.state.faulted);++counterexamples;nativePortObject=nullptr;
   }
-  assert(counterexamples==12);munmap(image,0x400000);
+  assert(counterexamples==12);currentRatePaths(image);munmap(image,0x400000);
   printf("PASS %u old native false-success counterexamples (failed AUX get/put)\n",counterexamples);
  }
  printf("PASS Display13 AUX: %u %s transactions; get/put/HAL fault propagation, native errors, no-DDI probe, active-command suspend/put guards, 21 rejected bindings\n",cases,image?"exact-donor":"synthetic");

@@ -3,6 +3,7 @@
 #define KERN_DISPLAY13_HANDOFF_HPP
 #include "kern_display13_fb_memory.hpp"
 #include "kern_display13_tc_clock.hpp"
+#include "kern_xelp_call_target.hpp"
 
 namespace Display13Handoff {
 using Display13FBMemory::field;
@@ -44,18 +45,35 @@ inline unsigned comboRate(unsigned ref,uint32_t cfg0,uint32_t cfg1) {
     const auto crystal=ref==38400?19200:ref;
     return ((cfg0&1023)*crystal+fraction*crystal/32768)/(pdiv[p]*q*kdiv[k]*5);
 }
+
+struct ComboClock {
+    uint32_t select {},control {},cfg0 {},cfg1 {},symbolKHz {};
+    bool operator==(const ComboClock &other) const {
+        return select==other.select && control==other.control && cfg0==other.cfg0 && cfg1==other.cfg1 &&
+            symbolKHz==other.symbolKHz;
+    }
+};
+
+template<class IO> ComboClock comboClock(IO &io,unsigned ddi,unsigned ref,uint32_t mux) {
+    if(ddi>=2 || mux==UINT32_MAX || (mux&(1U<<(10+ddi))))return {};
+    const auto select=(mux>>(2*ddi))&3;
+    if(select>1)return {};
+    const auto control=io.read(0x46010+4*select);
+    if(control==UINT32_MAX || (control&0xcc000000)!=0xcc000000)return {};
+    const auto cfg0=io.read(0x164284+8*select),cfg1=io.read(0x164288+8*select);
+    return {select,control,cfg0,cfg1,comboRate(ref,cfg0,cfg1)};
+}
+
 template<class IO> bool stream(IO &io,AlderLakeN::DisplayReadout &scratch,unsigned ddi,bool panel,unsigned ref,Stream &s) {
     AlderLakeN::readDisplay(io,true,scratch);
     const auto tc=Display13TC::Boot::capture(io,ddi>=3,ddi,0);
     if(!AlderLakeN::dpSource(scratch,0,ddi,ddi>=3?&tc:nullptr,panel))return false;
     if(!AlderLakeN::value(scratch,0x164280,s.mux))return false;
     if(ddi<2) {
-        const auto select=(s.mux>>(2*ddi))&3;
-        if(select>1 || (s.mux&(1U<<(10+ddi))))return false;
-        s.mux=select;
-        s.pll=io.read(0x46010+4*select);
-        if(s.pll==UINT32_MAX || (s.pll&0xcc000000)!=0xcc000000)return false;
-        s.symbolKHz=comboRate(ref,io.read(0x164284+8*select),io.read(0x164288+8*select));
+        const auto clock=comboClock(io,ddi,ref,s.mux);
+        s.mux=clock.select;
+        s.pll=clock.control;
+        s.symbolKHz=clock.symbolKHz;
     } else {
         if(s.mux&Display13TC::Clock::gateBit(ddi-3))return false;
         s.mux=tc.clock;
@@ -76,12 +94,64 @@ template<class IO> bool stream(IO &io,AlderLakeN::DisplayReadout &scratch,unsign
         AlderLakeN::value(scratch,0x60034,s.dataN);
 }
 
+// Legacy 8b/10b codes understood by the donor's current-mode decoder.
+constexpr uint8_t legacyRateCodes[]={0x06,0x0a,0x0c,0x14,0x1e};
+inline uint8_t legacyRateCode(uint32_t symbolKHz) {
+    for(auto code:legacyRateCodes)
+        if(symbolKHz==code*27000U)return code;
+    return 0;
+}
+
+struct CurrentRateCall {
+    uint32_t offset;
+    uint8_t arguments[14];
+    uintptr_t returnAddress(uintptr_t image,uintptr_t readAUX) const {
+        const auto bytes=reinterpret_cast<const uint8_t *>(image+offset);
+        if(memcmp(bytes,arguments,sizeof(arguments)))return 0;
+        const auto call=bytes+sizeof(arguments);
+        return XELPCall::targets(call,5,reinterpret_cast<uintptr_t>(call),readAUX) ?
+            reinterpret_cast<uintptr_t>(call+5) : 0;
+    }
+};
+constexpr CurrentRateCall currentRateCalls[]={
+    // hwCRTCToIODetailedTimingInformation: address 0x100, length 1.
+    {0x49fa4,{0x48,0x8d,0x55,0xd7,0xbe,0,1,0,0,0xb9,1,0,0,0}},
+    // GetStreamAccessAUX: address, reply and length from the AGDP request.
+    {0x6aaa5,{0x8b,0x73,8,0x49,0x8d,0x56,0x10,0x0f,0xb6,0x4b,0x0c,0x48,0x89,0xc7}}
+};
+
+inline bool sameSymbolRate(uint32_t sourceKHz,uint32_t sinkKHz) {
+    // The hardware PLL readout is truncated to integer kHz.
+    return sourceKHz && sinkKHz && sourceKHz+1>=sinkKHz && sinkKHz+1>=sourceKHz;
+}
+
+template<class Read> uint32_t currentRate(Read read,uint8_t code,bool panel,uint32_t sourceKHz) {
+    const uint32_t direct=code*27000U;
+    if(legacyRateCode(direct))return direct;
+    if(!panel || (code!=0 && code!=1))return 0;
+    // Some firmware leaves 01 in LINK_BW_SET while using the eDP rate table.
+    // The byte alone is ambiguous. Require eDP 1.4 and a live clock witness.
+    if(code==1) {
+        uint8_t revision=0;
+        if(!sourceKHz || !read(0x700,&revision,1) || revision<3 || revision==0xff)return 0;
+    }
+    uint8_t index=0,entry[2] {};
+    if(!read(0x115,&index,1) || index>7 || !read(0x10+2*index,entry,2))return 0;
+    // DPCD table units are 200 kbit/s, or 20 kHz at 10 bits/symbol.
+    const auto rate=(uint32_t(entry[1])<<8|entry[0])*20;
+    if(code==1) {
+        uint8_t selected=0;
+        if(!sameSymbolRate(sourceKHz,rate) || !read(0x115,&selected,1) || selected!=index)return 0;
+    }
+    return rate<=810000 ? rate : 0;
+}
+
 struct Receiver {
     uint32_t symbolKHz {};
     unsigned lanes {};
     bool enhanced {}, alternateReset {};
 };
-template<class Read> bool receiver(Read read,unsigned lanes,bool panel,Receiver &sink) {
+template<class Read> bool receiver(Read read,unsigned lanes,bool panel,Receiver &sink,uint32_t sourceKHz=0) {
     uint8_t config[3] {},status[3] {},compression=0;
     if(!read(0x100,config,sizeof(config)) || !read(0x202,status,sizeof(status)) ||
        (config[1]&31)!=lanes || (config[2]&0x2f) || !(status[2]&1))return false;
@@ -96,14 +166,8 @@ template<class Read> bool receiver(Read read,unsigned lanes,bool panel,Receiver 
     }
     uint8_t panelConfig=0;
     if(panel && !read(0x10a,&panelConfig,1))return false;
-    uint32_t rate=config[0]*27000U;
-    if(!rate && panel) {
-        uint8_t index=0,entry[2] {};
-        if(!read(0x115,&index,1) || index>7 || !read(0x10+2*index,entry,2))return false;
-        // DPCD table units are 200 kbit/s, or 20 kHz at 10 bits/symbol.
-        rate=(uint32_t(entry[1])<<8|entry[0])*20;
-    } else if(config[0]!=6 && config[0]!=10 && config[0]!=12 && config[0]!=20 && config[0]!=30)return false;
-    if(!rate || rate>810000)return false;
+    const auto rate=currentRate(read,config[0],panel,sourceKHz);
+    if(!rate)return false;
     sink={rate,lanes,bool(config[1]&0x80),bool(panelConfig&1)};
     return true;
 }
@@ -112,8 +176,8 @@ template<class Read> bool receiver(Read read,unsigned lanes,bool panel,Receiver 
 // hwRegsNeedUpdate still checks forced modeset, timings, pipe parameters,
 // scaler and SDP/color policy. Publish normalized values only on partial mode.
 inline bool normalize(const Stream &s,const Receiver &sink,const void *timing,uint32_t *params) {
-    if(!timing || !params || !sink.symbolKHz || sink.symbolKHz>810000 || sink.lanes!=s.lanes() ||
-       s.symbolKHz+1<sink.symbolKHz || sink.symbolKHz+1<s.symbolKHz ||
+    if(!timing || !params || sink.symbolKHz>810000 || sink.lanes!=s.lanes() ||
+       !sameSymbolRate(s.symbolKHz,sink.symbolKHz) ||
        (s.lanes()!=1 && s.lanes()!=2 && s.lanes()!=4) || sink.enhanced!=bool(s.transport&(1U<<18)) ||
        (sink.alternateReset!=bool(s.transport&(1U<<6))) || ((s.func^params[1])&~0x10eU) || memcmp(s.timings,params+4,sizeof(s.timings)) || s.source!=params[10])return false;
     const auto hz=field<uint64_t>(timing,0x28), low=field<uint64_t>(timing,0x30),high=field<uint64_t>(timing,0x38);
