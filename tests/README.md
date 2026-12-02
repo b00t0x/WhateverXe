@@ -244,18 +244,16 @@ support for that capability.
 For new CPU behavior tests of this repository's C/C++ code, compile the production
 source directly. Exercise the caller that makes the decision and observe its
 effect at the consumer.
-If a kernel or build dependency requires extracting source text, document the
-constraint, omitted context, substitute declarations and any dependence on file
-layout or spelling. Minimize those dependencies.
+When a kernel or build dependency requires an adaptation, document what it
+replaces and the assumptions it introduces.
 
-Trace each observed result back through the fixture to
-the value or destination supplied by the production caller. With valid inputs
-unchanged, disconnect or misdirect that production handoff and observe the
-failure at the consumer. For a source extractor, also change the spelling or
-spacing it depends on without changing semantics and run the same behavior
-test to completion. Keep the command, the change made in each control and
-the observed consumer results with the first handoff. A suitable existing
-control can be reused.
+Decide what the user of the changed behavior should observe and what may vary
+without affecting that result. Follow how the proposed check obtains its
+answer. Where its assumptions could change the verdict, choose comparisons
+from the actual implementation and test setup. Predict their outcomes from
+the contract, then run them. If the evidence disagrees with the prediction,
+establish why before accepting the change. Keep the commands and observations
+that support the decision. Reuse existing evidence when it covers that claim.
 An explicit `true` prerequisite is still a model assumption: identify how the
 real producer establishes it and test the connection where required. Do not
 auto-enable fields or dependencies discovered in production source. Check the

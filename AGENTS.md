@@ -63,9 +63,9 @@ and callers before assigning the fault to a particular configuration.
 Trace the affected consumer result to the production decision. Clarify units,
 numbering or ownership on the changed path wherever ambiguity could lead a
 later change to alter the wrong behavior.
-For agent-led changes whose claim crosses a
-modeled registration, delegation or state transfer, or that change ownership or
-admission in a shared path, run a subagent review with no conversation history
+For agent-led changes whose conclusion depends on how a test represents part
+of the production behavior, or that change ownership or admission in a shared
+path, run a subagent review with no conversation history
 before the first handoff. Give the reviewer the goal, base, candidate and
 replay inputs so they can choose their own counterexample. The working session
 resolves findings and records which ones the author and reviewer discovered.
