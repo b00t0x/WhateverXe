@@ -240,8 +240,14 @@ If a required operation or ABI cannot be established, keep the corresponding
 consumer unready and record the missing capability. Refusal is not completed
 support for that capability.
 
-Use real production code for the dependency decisions and state propagation
-being tested. A direct helper check does not prove its caller reaches it.
+For new CPU behavior tests of this repository's C/C++ code, compile the production
+source directly. Exercise the caller that makes the decision and observe its
+effect at the consumer.
+If a kernel or build dependency requires extracting source text, document the
+constraint, omitted context, substitute declarations and any dependence on file
+layout or spelling. Keep those dependencies minimal. When adding or changing
+such a test, check that a formatting-only edit passes and that breaking the
+production connection fails at the expected consumer assertion.
 An explicit `true` prerequisite is still a model assumption: identify how the
 real producer establishes it and test the connection where required. Do not
 auto-enable fields or dependencies discovered in production source. Check the

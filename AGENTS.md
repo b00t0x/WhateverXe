@@ -1,8 +1,12 @@
 # WhateverXe
 
 This repository owns WhateverXe, AppleIntelTGLCompat, their shared contracts and
-standalone CPU tests. Preserve exact driver and physical identity guards. Keep
-refactoring separate from adding support for new hardware.
+standalone CPU tests. When adding or changing a guard, identify what must match. Check
+the exact file identity for a pinned donor and the actual resource and owner
+for a hardware access. At a loaded instruction site, verify the instructions
+and ABI the operation requires. If it depends on a specific callee, admit
+relocations that resolve to that callee and reject a different or unverifiable
+target. Keep refactoring separate from adding support for new hardware.
 
 ## Next-release development
 
@@ -52,6 +56,10 @@ when their work informed a change.
 
 Before implementation or test changes, read and apply the
 [contract maintenance rules](tests/README.md#maintaining-test-contracts).
+Before adding a dependency or failure condition at a shared entry, identify
+which operation needs it. If another caller or use of the same entry worked
+without that operation, use it to check the old path, including side effects
+from loading the dependency.
 Use independent expectations, preserve valid admission and test production
 entry-to-consumer behavior. A target excluded from one handler must reach
 another correct WEX handler or native behavior with an explicit compatibility
