@@ -56,10 +56,13 @@ when their work informed a change.
 
 Before implementation or test changes, read and apply the
 [contract maintenance rules](tests/README.md#maintaining-test-contracts).
-The task owner traces the required consumer result back to the production
-decision before designing tests. On that path, clarify ambiguous units,
-numbering or ownership in the code. Check whether another caller or report
-shares the same failing decision before making a configuration-specific fix.
+Before choosing a fix, distinguish the reported observation from the proposed
+cause. When two explanations imply different changes, use a comparison that
+can distinguish them. Reuse earlier measurements and check relevant reports
+and callers before assigning the fault to a particular configuration.
+Trace the affected consumer result to the production decision. Clarify units,
+numbering or ownership on the changed path wherever ambiguity could lead a
+later change to alter the wrong behavior.
 For agent-led changes whose claim crosses a
 modeled registration, delegation or state transfer, or that change ownership or
 admission in a shared path, run a subagent review with no conversation history
