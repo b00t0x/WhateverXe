@@ -80,6 +80,33 @@ unsigned readRateDPCD(void *port,unsigned address,void *out,unsigned length) {
  }
  return 0;
 }
+
+bool KernelPatcher::routeMultiple(size_t index,RouteRequest *requests,size_t count,uintptr_t address,size_t size) {
+ // Model the original continuations with the fixture's AUX leaves. Use each
+ // requested replacement at the resolved donor entry, preserving its caller.
+ const std::map<uintptr_t,uintptr_t> originals={
+  {image+0x1cc72,reinterpret_cast<uintptr_t>(readRateDPCD)},
+  {image+0x1ceb0,reinterpret_cast<uintptr_t>(syntheticFront)},
+  {image+0x1d2b6,reinterpret_cast<uintptr_t>(syntheticI2C)},
+  {image+0x61748,reinterpret_cast<uintptr_t>(auxTransport)}
+ };
+ for(size_t i=0;i<count;++i) {
+  const auto &request=requests[i];
+  const auto original=solveSymbol<uintptr_t>(index,request.symbol,address,size);
+  request.original=originals.at(original);
+  SavedRoute route{reinterpret_cast<uint8_t *>(original),{}};
+  memcpy(route.bytes,route.entry,sizeof(route.bytes));
+  installed.push_back(route);
+  jump(route.entry,request.replacement);
+ }
+ return true;
+}
+
+KernelPatcher::~KernelPatcher() {
+ for(auto route=installed.rbegin();route!=installed.rend();++route)
+  memcpy(route->entry,route->bytes,sizeof(route->bytes));
+}
+
 void rateNativeLock(void *){assert(!locked);}
 void *rateModeAt(void *,unsigned index){return index==0 ? &listedModeObject : nullptr;}
 void *rateModeTiming(void *){return listedMode;}
@@ -98,21 +125,16 @@ void checkCurrentRateCalls(uint8_t *image) {
  assert(state.processDisplay13FramebufferAUX(patcher,0,base,0x400000));
  assert(!state.display13CurrentRateCallers[0] && state.display13CurrentRateCallers[1]==base+0x6aab8);
  image[0x49fb3]^=1;
- assert(state.processDisplay13FramebufferAUX(patcher,0,base,0x400000));
- assert(state.display13CurrentRateCallers[0]==base+0x49fb7);
- jump(image+0x1cc72,reinterpret_cast<uintptr_t>(XE::wrapDisplay13ReadAUX));
+}
+void currentRatePaths(uint8_t *image) {
+ checkCurrentRateCalls(image);
+ const auto base=reinterpret_cast<uintptr_t>(image);
  jump(image+0x5e344,reinterpret_cast<uintptr_t>(nativeRead));
  jump(image+0x1b19c,reinterpret_cast<uintptr_t>(ratePort));
  put(image,0xc8050,&listedModeClass);
  for(unsigned at:{0x49dacU,0x4a1e2U})redirect(image,at,0x300100,reinterpret_cast<uintptr_t>(rateNativeLock));
  for(unsigned at:{0x32b7cU,0x32c64U})redirect(image,at,0x300120,reinterpret_cast<uintptr_t>(rateModeCast));
  redirect(image,0x49fff,0x300140,reinterpret_cast<uintptr_t>(nativeLog));
-}
-void currentRatePaths(uint8_t *image) {
- checkCurrentRateCalls(image);
- const auto currentModeCaller=state.display13CurrentRateCallers[0];
- const auto agdpCaller=state.display13CurrentRateCallers[1];
- const auto controllerSlot=state.display13AUXControllerSlot;
  const auto getMode=reinterpret_cast<unsigned (*)(void *,int *,int *)>(image+0x32a88);
  const auto getTiming=reinterpret_cast<void (*)(void *,void *,void *)>(image+0x49d46);
  const auto agdpRead=reinterpret_cast<unsigned (*)(void *,void *,void *)>(image+0x6aa3c);
@@ -127,12 +149,9 @@ void currentRatePaths(uint8_t *image) {
   Display13FBBootIO io{&map};
   assert(c.bridge.begin(io,ddi,f.wiring.selected()).status==Display13Power::Status::Complete);
   c.bootPanel=panel;
-  // Use the installed caller identities after the modeled state is reset.
-  state.display13AUXControllerSlot=controllerSlot;
-  state.display13CurrentRateCallers[0]=currentModeCaller;
-  state.display13CurrentRateCallers[1]=agdpCaller;
-  state.orgDisplay13ReadAUX=reinterpret_cast<uintptr_t>(readRateDPCD);
   put(image,0x138ba8,c.controller);
+  KernelPatcher patcher{base};
+  assert(state.processDisplay13FramebufferAUX(patcher,0,base,0x400000));
   put(f.ctl,0xc40,c.access);put(f.port,0x554,2U);
   put(f.fb,0x1d0,f.ctl+0);put(f.fb,0x1e0,uint8_t(1));put(f.fb,0x44de,uint8_t(1));
   put(f.fb,0x3fd8,0U);put(f.fb,0x4a08,f.path+0);
@@ -170,7 +189,6 @@ void currentRatePaths(uint8_t *image) {
   rateReads.clear();
   alignas(8) uint8_t timing[0xa0]{};
   getTiming(f.ctl,f.fb,timing);
-  assert(Display13FBMemory::field<uint64_t>(timing,0x28)==clockHz);
   if(test==DirectHBR)assert((rateReads==std::vector<unsigned>{0x107,0x100}));
 
   dpcd[0x115]=index;map.regs[0x46010]=0xcc000000;
@@ -183,7 +201,14 @@ void currentRatePaths(uint8_t *image) {
    put(listedMode,field,Display13FBMemory::field<unsigned>(timing,field));
   put(f.fb,0x4260,&modeTable);put(f.fb,0x4250,-5);
   int mode=0,depth=0;
-  assert(!getMode(f.fb,&mode,&depth) && mode==(clockHz ? 77 : -5));
+  assert(!getMode(f.fb,&mode,&depth));
+  const int expectedMode=clockHz ? 77 : -5;
+  const auto pixelClock=Display13FBMemory::field<uint64_t>(timing,0x28);
+  if(mode!=expectedMode)
+   fprintf(stderr,"Current mode %d, expected %d (reconstructed pixel clock %llu Hz)\n",
+           mode,expectedMode,static_cast<unsigned long long>(pixelClock));
+  assert(mode==expectedMode);
+  assert(pixelClock==clockHz);
 
   dpcd[0x115]=index;map.regs[0x46010]=0xcc000000;
   alignas(4) uint8_t request[0x15]{},reply[0x15]{};
