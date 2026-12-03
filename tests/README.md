@@ -73,26 +73,34 @@ flags, multiple slices, inactive data and bytewise nonmutation on disagreement.
 B-reference adaptation is not implemented by this conversion; it is not covered
 by I/P qualification. Native binding and hardware pixel fidelity are separate
 boundaries from these synthetic packet tests.
-`tgl_vdenc` starts at the production `XE::processTGLAccelerator` kext-load
-handler, including its no-acceleration guard. It compiles the complete entry,
-Media installer and wrapper from the kernel source. The DSI hook, adjacent
-accelerator phases, Lilu, IOKit and native submission are modeled. The 0.8.7
-path attempts the optional Media route after scheduler setup and before the
-rest of accelerator admission, irrespective of scheduler readiness. Check
-that order, the Media-only route with no copied-prologue trampoline, and
-readiness publication before admission continues. Invoke the registered
-replacement to check conversion before one native call, preserved arguments,
-raw return and native cleanup. Lookup, size and route failures leave VDEnc
-unready while accelerator initialization continues. Framebuffer-only mode
-keeps the native-probe guard and never attempts the Media route.
+`tgl_vdenc` compiles the full production `kern_xe.cpp` with the RELEASE build
+command and runs `XE::processTGLAccelerator`, including its preparation,
+admission and framebuffer-only paths, in a RAM image. The replay requires
+an x86-64 macOS process and the build's MacKernelSDK and Lilu headers. The
+fixture supplies Lilu symbol lookup and routing, IOKit property publication
+and the native base-finalizer leaf. Unrelated hardware and kernel services
+are unavailable in the fixture, so accelerator admission is unready.
 
-`tgl_vdenc_native` requires `--accelerator` and runs the same entry and route
-checks on the pinned donor. It checks the Media and Main vtable slots, every
-guarded byte and both original thin tails' calls to a recording base
-finalizer. The Media tail contains RIP-relative code, so the replacement
-uses the guarded base delegate directly. The job uses a recorded Lilu route
-and executes the native tails in RAM. Kernel write protection, resource
-relocation, accelerator admission and decoded outputs require separate tests.
+The pinned Tahoe accelerator assigns distinct end-command-stream entries to
+Media and Main. The optional Media route must be in place after scheduler
+setup and before admission, without a copied-prologue trampoline from the
+RIP-relative Media tail. Dispatch through the Media entry and check the
+Gen12 AVC mode and relocated store presented to the base finalizer. A missing
+route follows native dispatch and presents the legacy batch. Check one native
+call, unchanged arguments and return value, and descriptor cleanup. Main
+and Media batches outside the conversion contract keep their native bytes.
+Lookup, size and route failures leave VDEnc unready and preserve accelerator
+initialization. Framebuffer-only mode installs its probe guard without
+attempting the Media route.
+
+`tgl_vdenc_native` requires `--accelerator` and repeats the checks with the
+pinned Tahoe donor. It uses the relocated Media and Main vtable slots,
+executes both original thin tails against the recording base finalizer and
+checks rejection of changes to all 69 guarded bytes. The replay restores
+the original bytes before executing either tail. The pinned image also
+exercises VDEnc registration with scheduler readiness both present and
+absent. Kernel patch writes, physical accelerator admission, GPU work and
+video output require separate tests.
 
 `tgl_push_wait` executes the production scheduler wrapper and native-layout
 reader through a modeled address space and an independent queue consumer. A
