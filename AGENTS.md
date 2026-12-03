@@ -69,7 +69,13 @@ path, run a subagent review with no conversation history
 before the first handoff. Give the reviewer the goal, base, candidate and
 replay inputs so they can choose their own counterexample. The working session
 resolves findings and records which ones the author and reviewer discovered.
-Reuse an independent review of the same candidate and scope if available.
+For re-review, provide the original goal and acceptance criteria with the
+revised candidate. Both author and reviewer reassess the criteria whose
+evidence the finding or fix changed. If an incomplete fix could give the
+same observed result, use evidence that distinguishes those outcomes before
+accepting the candidate. Reuse evidence for unaffected criteria and state
+which conclusions remain open. An existing independent review of the same
+candidate and scope can be reused.
 Before adding a dependency or failure condition at a shared entry, identify
 which operation needs it. If another caller or use of the same entry worked
 without that operation, use it to check the old path, including side effects
