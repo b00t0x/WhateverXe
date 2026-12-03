@@ -54,7 +54,10 @@ def release_call(unit, source, directory):
         for compiled_source, _, command in commands:
             if compiled_source == unit:
                 # A fault control may supply a different file for this build input.
-                return CompilerCall([str(source if arg == unit else arg) for arg in command], ROOT)
+                argv = [str(source if arg == unit else arg) for arg in command]
+                # The test can change the process environment before invoking
+                # Clang. Keep the environment from before the test for RELEASE.
+                return CompilerCall(argv, ROOT, env=os.environ.copy())
     raise EvidenceError(f'{unit} is not a translation unit in the release build')
 
 
@@ -120,7 +123,10 @@ class Observation:
             return
         self.busy = True
         try:
-            self.inspect(CompilerCall(argv, Path.cwd() if cwd is None else Path(os.fsdecode(cwd)), executable, env))
+            working_directory = Path.cwd()
+            if cwd is not None:
+                working_directory /= os.fsdecode(cwd)
+            self.inspect(CompilerCall(argv, working_directory, executable, env))
         except (EvidenceError, OSError) as failure:
             self.error = str(failure)
             raise

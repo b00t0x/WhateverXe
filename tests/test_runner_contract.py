@@ -87,14 +87,22 @@ class RunnerContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             unit = ROOT/'AppleIntelTGLCompat/AppleIntelTGLCompat.cpp'
+            headers = directory/'test-headers'
+            headers.mkdir()
+            (headers/'wex_production_selection_probe.hpp').write_text('#define TEST_ROUTE 29\n')
             source = directory/'control.cpp'
             source.write_text('''
+#if __has_include(<wex_production_selection_probe.hpp>)
+#include <wex_production_selection_probe.hpp>
+#endif
 namespace Probe {
 int entry() {
 #ifdef DISABLE_ROUTE
     return 0;
+#elif defined(TEST_ROUTE)
+    return TEST_ROUTE;
 #else
-    return 1;
+    return 17;
 #endif
 }
 int consumer() { return entry(); }
@@ -104,15 +112,19 @@ int consumer() { return entry(); }
             fixture.write_text('int main() { return 0; }\n')
             wrong_source = directory/'unobserved.cpp'
             wrong_source.write_text(source.read_text())
-            for name, selected_source, flags, expected in [
-                ('match', source, [], 'matched'),
-                ('difference', source, ['-DDISABLE_ROUTE'], 'different'),
-                ('insufficient', wrong_source, [], 'insufficient'),
+            for name, selected_source, flags, environment, expected in [
+                ('match', source, [], '', 'matched'),
+                ('difference', source, ['-DDISABLE_ROUTE'], '', 'different'),
+                ('inherited-cpath', source, [], f'os.environ["CPATH"] = {str(headers)!r}', 'different'),
+                ('explicit-cpath', source, [], f'env = dict(os.environ, CPATH={str(headers)!r})', 'different'),
+                ('insufficient', wrong_source, [], '', 'insufficient'),
             ]:
                 with self.subTest(name=name):
                     command = ['xcrun', 'clang++', *flags, source.name, fixture.name, '-o', name+'-exe']
                     script = directory/(name+'.py')
-                    script.write_text(f'import subprocess\nsubprocess.run({command!r}, cwd={tmp!r}, check=True)\n')
+                    script.write_text(f'import os\nimport subprocess\nenv = None\n{environment}\n'
+                                      f'os.chdir({str(directory.parent)!r})\n'
+                                      f'subprocess.run({command!r}, cwd={directory.name!r}, env=env, check=True)\n')
                     job = runner.Job(name, 'cpu', [('script', [sys.executable, str(script)])])
                     production = (unit, selected_source.resolve(), ['Probe::entry', 'Probe::consumer'])
                     _, result = runner.run_job(job, directory, production)
@@ -123,6 +135,10 @@ int consumer() { return entry(); }
                         self.assertFalse((directory/(name+'-exe')).exists())
                         self.assertEqual(report['comparisons'][0]['functions'],
                                          {'Probe::entry': 'different', 'Probe::consumer': 'matched'})
+                    if environment:
+                        log = (directory/name/'test.log').read_text()
+                        self.assertRegex(log, r'(?m)^-\s+return 17;$')
+                        self.assertRegex(log, r'(?m)^\+\s+return 29;$')
 
     def test_existing_output_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as tmp:

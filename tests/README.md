@@ -356,7 +356,10 @@ python3 tools/test.py --only 'check-name*' \
 
 Repeat `--production-function` for other definitions in that translation unit.
 This diagnostic uses the default RELEASE build settings and the usual
-`MacKernelSDK` and `Lilu.kext` paths. Supply any original-input arguments and
+`MacKernelSDK` and `Lilu.kext` paths. The RELEASE compiler uses the environment
+from before the test starts and the repository root as its working directory.
+The observed test compiler uses its own working directory and environment.
+Supply any original-input arguments and
 `--require` needed for the selected modes. For a fault-control copy, add
 `--production-source /path/to/control.cpp` and arrange for the test to compile
 that exact file. The selected product build command uses that file too.
