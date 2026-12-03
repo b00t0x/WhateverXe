@@ -5,6 +5,8 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -77,6 +79,50 @@ class RunnerContract(unittest.TestCase):
                 ('compile',[sys.executable,'-c','pass']),
                 ('execute',[sys.executable,'-c','raise SystemExit(9)'])]),Path(tmp))
             self.assertEqual(result['failed_stage'],'execute')
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'requires Apple Clang')
+    def test_production_comparison_observes_the_compiled_input(self):
+        if subprocess.run(['xcrun', '--find', 'clang++'], capture_output=True).returncode:
+            self.skipTest('Apple Clang toolchain unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            unit = ROOT/'AppleIntelTGLCompat/AppleIntelTGLCompat.cpp'
+            source = directory/'control.cpp'
+            source.write_text('''
+namespace Probe {
+int entry() {
+#ifdef DISABLE_ROUTE
+    return 0;
+#else
+    return 1;
+#endif
+}
+int consumer() { return entry(); }
+}
+''')
+            fixture = directory/'fixture.cpp'
+            fixture.write_text('int main() { return 0; }\n')
+            wrong_source = directory/'unobserved.cpp'
+            wrong_source.write_text(source.read_text())
+            for name, selected_source, flags, expected in [
+                ('match', source, [], 'matched'),
+                ('difference', source, ['-DDISABLE_ROUTE'], 'different'),
+                ('insufficient', wrong_source, [], 'insufficient'),
+            ]:
+                with self.subTest(name=name):
+                    command = ['xcrun', 'clang++', *flags, source.name, fixture.name, '-o', name+'-exe']
+                    script = directory/(name+'.py')
+                    script.write_text(f'import subprocess\nsubprocess.run({command!r}, cwd={tmp!r}, check=True)\n')
+                    job = runner.Job(name, 'cpu', [('script', [sys.executable, str(script)])])
+                    production = (unit, selected_source.resolve(), ['Probe::entry', 'Probe::consumer'])
+                    _, result = runner.run_job(job, directory, production)
+                    report = result['production_selection']
+                    self.assertEqual(report['status'], expected)
+                    self.assertEqual(result['status'], 'passed' if expected == 'matched' else 'failed')
+                    if expected == 'different':
+                        self.assertFalse((directory/(name+'-exe')).exists())
+                        self.assertEqual(report['comparisons'][0]['functions'],
+                                         {'Probe::entry': 'different', 'Probe::consumer': 'matched'})
 
     def test_existing_output_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as tmp:

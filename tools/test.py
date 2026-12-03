@@ -134,7 +134,7 @@ def missing_inputs(job, args):
     return [key for key in job.requires if not (args.kernels.get(key) if key in FAMILIES else getattr(args,key))]
 
 
-def run_job(job, output):
+def run_job(job, output, production=None):
     directory = output/job.name
     directory.mkdir()
     result = {'kind':job.kind,'requires':list(job.requires),'status':'passed','stages':[]}
@@ -142,10 +142,23 @@ def run_job(job, output):
     with (directory/'test.log').open('w') as log:
         for stage, command in job.steps:
             log.write('STAGE '+stage+'\n');log.flush()
+            verify = production and stage in {'compile', 'script'}
+            if verify:
+                unit, source, functions = production
+                options = [part for function in functions for part in ('--function', function)]
+                command = [sys.executable, str(ROOT/'tools/production_selection.py'), *options,
+                           str(directory), str(unit), str(source), stage, '--', *command]
             try:
                 rc = subprocess.run(command,stdout=log,stderr=log).returncode
             except OSError as error:
                 log.write(str(error)+'\n');rc = 127
+            if verify:
+                report = directory/'production-selection.json'
+                if report.is_file():
+                    result['production_selection'] = json.loads(report.read_text())
+                else:
+                    result['production_selection'] = {'status':'insufficient','detail':'No compiler comparison report'}
+                    rc = rc or 1
             result['stages'].append({'stage':stage,'returncode':rc})
             if rc:
                 result.update(status='failed',failed_stage=stage)
@@ -167,11 +180,27 @@ def main(argv=None):
     parser.add_argument('--list',action='store_true',help='list every job and missing input, without running')
     parser.add_argument('--only',action='append',default=[],metavar='GLOB',help='select jobs; repeatable')
     parser.add_argument('--require',action='append',default=[],metavar='GLOB',help='also select these jobs and fail if inputs are absent')
+    parser.add_argument('--verify-production',type=Path,metavar='TU',help='compare the selected tests with the RELEASE compile of this repository-relative translation unit')
+    parser.add_argument('--production-function',action='append',default=[],metavar='FUNCTION',help='fully qualified function to compare; repeatable')
+    parser.add_argument('--production-source',type=Path,metavar='PATH',help='alternate translation unit file observed in the test and supplied to both compilers')
     parser.add_argument('--output',type=Path,help='new output directory; existing directories are never reused')
     parser.add_argument('--jobs',type=int,default=4)
     args = parser.parse_args(argv)
     if args.jobs < 1:
         parser.error('--jobs must be positive')
+    production = None
+    if args.verify_production:
+        unit = args.verify_production
+        if not args.only or not args.production_function:
+            parser.error('--verify-production requires --only and at least one --production-function')
+        if unit.is_absolute() or '..' in unit.parts or not (ROOT/unit).is_file():
+            parser.error('--verify-production requires a repository-relative translation unit')
+        source = args.production_source or ROOT/unit
+        if not source.is_file():
+            parser.error('--production-source requires a file')
+        production = (ROOT/unit, source.resolve(), list(dict.fromkeys(args.production_function)))
+    elif args.production_function or args.production_source:
+        parser.error('--production-function and --production-source require --verify-production')
     args.kernels = {}
     for value in args.kernel:
         family, separator, path = value.partition('=')
@@ -213,7 +242,7 @@ def main(argv=None):
         else:
             runnable.append(job)
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        results.update(pool.map(lambda job:run_job(job,output),runnable))
+        results.update(pool.map(lambda job:run_job(job,output,production),runnable))
     failed = [name for name,result in results.items() if result['status']=='failed']
     skipped = {name:result['missing'] for name,result in results.items() if result['status']=='skipped'}
     summary = {'passed':sum(r['status']=='passed' for r in results.values()),'failed':failed,

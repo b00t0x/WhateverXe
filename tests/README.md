@@ -250,7 +250,14 @@ replaces and the assumptions it introduces.
 A changed test has a user too. The next maintainer needs it to accept another
 valid implementation and to reject a defect for the right reason. Before
 using it to qualify the product, follow how it obtains the implementation it
-exercises and how it decides the verdict. Choose and run controls for both
+exercises and how it decides the verdict. Identify what must be the same from
+the selected implementation through to the consumer for the test observation
+to apply to the product. Observe that assumption on the product side from its
+own inputs and settings. Compare the two observations for the same input or
+state, and repeat the product observation for a changed control. When the
+assumption concerns compiler selection, use the available
+[definition comparison](#comparing-compiler-selected-definitions) as needed.
+Choose and run controls for both
 ways this process could misclassify a change. Derive each expectation from
 the contract and each variation from a real assumption of the test. Varying
 product inputs covers an assumption of the test only if that comparison
@@ -335,6 +342,40 @@ explicitly supplied. These input identities do not restrict runtime OS updates.
 Every standalone Python script has an enumerated mode. `production_source.py`,
 `pmap_kernel_contract.py` and `compat_test_support.py` are shared helpers exercised by registered callers.
 The registry contract checks that newly added scripts are not silently omitted.
+
+### Comparing compiler-selected definitions
+
+When a test conclusion depends on the compiler selecting the same definition as
+the RELEASE build, select the production translation unit and the functions that
+make the decision.
+
+```sh
+python3 tools/test.py --only 'check-name*' \
+    --verify-production WhateverXe/source.cpp --production-function 'Class::entry'
+```
+
+Repeat `--production-function` for other definitions in that translation unit.
+This diagnostic uses the default RELEASE build settings and the usual
+`MacKernelSDK` and `Lilu.kext` paths. Supply any original-input arguments and
+`--require` needed for the selected modes. For a fault-control copy, add
+`--production-source /path/to/control.cpp` and arrange for the test to compile
+that exact file. The selected product build command uses that file too.
+
+Each executed job records `production_selection` in `results.json`. Its
+`test.log` shows the observed compiler invocation, the RELEASE invocation and
+definition differences. Differences or insufficient evidence fail the selected
+job. The diagnostic observes direct Clang object compilation by the runner or
+by the Python test's subprocess calls. Extracted implementation text, an already
+built object, a shell build that hides Clang, or an ambiguous definition leaves
+insufficient evidence. When an observed compile differs, comparison stops that
+invocation. A test without an observed compile can run before the diagnostic
+reports missing evidence.
+
+The comparison covers Clang's printed definition of each named function. A
+harmless difference in the printed definition can require inspection. A match
+covers those definitions under the two observed compiler settings. Consumers,
+linkage, generated machine code, fixture assumptions, and hardware behavior
+require their own evidence.
 
 ## Independent expectations and boundaries
 
