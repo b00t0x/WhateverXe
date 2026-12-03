@@ -5,7 +5,9 @@ from contextlib import ExitStack, contextmanager
 import ctypes as C
 import hashlib
 import mmap
+import os
 from pathlib import Path
+import platform
 import struct
 import subprocess
 import sys
@@ -31,6 +33,11 @@ FINALIZER_SLOTS = {
 SCHEDULER_READY = 'TGLSchedulerPushWaitReady'
 MEDIA_READY = 'TGLVDEncReady'
 ADMISSION = 'TGLAcceleratorAdmissionReady'
+FIRST_ADMISSION_LOOKUP = (
+    '__ZN21IntelMTLBlitFunctions7executeEN12IntelMTLBlit7eTokensER19IGAccelCommandQueue'
+    'R26IGAccelSegmentResourceListRK20IOAccelKernelCommandR24IGAccelCommandDescriptor'
+    'R13IGHeapsAccessR22IOGraphicsAccelerator2R17IGHardwareContextR12IOAccelEvent'
+)
 GUARD_READY = 'WhateverXeNoAccelGuardReady'
 NATIVE_RESULT = 0xfedcba9876543210
 END = C.CFUNCTYPE(C.c_uint64, C.c_void_p, C.c_void_p)
@@ -40,6 +47,23 @@ GUARDED = {
     0x7771d: '418b5e3089d883e0fc49034608',
     0x77751: '418b463483c0fe894130',
     0xdae78: '0000000000000000',
+}
+# Scheduler input sampled at the sites exercised by tgl_push_wait_native.
+# Supply its native layout so prepare can report either readiness state.
+SCHEDULER_GUARDED = {
+    0x38c52: '554889e54157415641554154534883ec2844894dc8448945cc894dd08955d4488975c0',
+    0x38c75: '488b86b80000004863402048897db84c8bbcc7a00a00004d8bb74840000041ffc64181e6ff010000bba8610000',
+    0x38cb5: '4c89e731f6ba64000000b9e8030000e80000000031ffe80000000048ffcb75d4eb7b',
+    0x38d3b: '4d89b7484000000fb6736c488b7db8e88df1ffff',
+    0x3b5f1: '49c1e6054e8da43300140000',
+    0x3b66a: '4a8dbc33081400008b070fbae010726a',
+    0x3b749: ('48897c24104c89542428488b4310488bb05001000089ca488d7c2440e8f0cafcff'
+              '8b442440423b84330c1400007824'),
+    0x2abdb: '4889d948c1e106448b2c084539ac9c78140000',
+    0x8248: '554889e5488bbf880200005de907890000',
+    0x38d8a: '4c8b7f10498b8700130000',
+    0x3c920: '488b4310f7809011000000800100',
+    0x3c9e9: '488b7b204489eee80bbeffff',
 }
 
 
@@ -60,7 +84,7 @@ def compile_object(command):
         raise CheckFailed('compilation failed')
 
 
-def build_product(directory, source):
+def build_product(directory, source, instrumented=False):
     sys.path.insert(0, str(ROOT/'tools'))
     from build import compile_targets
 
@@ -72,7 +96,13 @@ def build_product(directory, source):
     _, _, commands = next(compile_targets(sdk, lilu, directory, release=True))
     unit = ROOT/'WhateverXe/kern_xe.cpp'
     _, obj, command = next(record for record in commands if record[0] == unit)
-    compile_object([source if arg == unit else arg for arg in command])
+    instrumentation = []
+    if instrumented:
+        # The RAM loader runs no image initializers. ASan's host runtime
+        # tracks stack and heap accesses without guest global registration.
+        instrumentation = ['-fsanitize=address,undefined', '-fno-sanitize=vptr',
+                           '-fno-sanitize-recover=undefined', '-mllvm', '-asan-globals=0']
+    compile_object([source if arg == unit else arg for arg in command] + instrumentation)
 
     shim = ROOT/'tests/tgl_vdenc_fixture.cpp'
     shim_obj = directory/'fixture.o'
@@ -83,6 +113,30 @@ def build_product(directory, source):
                     '-no_fixup_chains', '-macos_version_min', '10.6', '-o', binary, obj, shim_obj],
                    check=True, cwd=ROOT)
     return binary
+
+
+def run_instrumented(directory, source):
+    class DlInfo(C.Structure):
+        _fields_ = [('filename', C.c_char_p), ('base', C.c_void_p),
+                    ('symbol', C.c_char_p), ('address', C.c_void_p)]
+
+    info = DlInfo()
+    dladdr = C.CDLL(None).dladdr
+    dladdr.argtypes = [C.c_void_p, C.POINTER(DlInfo)]
+    dladdr.restype = C.c_int
+    require(dladdr(C.pythonapi.Py_BytesMain, C.byref(info)) and info.filename,
+            'cannot locate the current Python library for the sanitizer host')
+    launcher = directory/'sanitizer-host'
+    compile_object(['xcrun', 'clang++', '-arch', 'x86_64', '-fsanitize=address,undefined',
+                    '-Wl,-export_dynamic', ROOT/'tests/tgl_vdenc_sanitizer_fixture.cpp', '-o', launcher])
+    env = os.environ | {
+        'ASAN_OPTIONS': 'abort_on_error=0:detect_leaks=0:exitcode=1',
+        'UBSAN_OPTIONS': 'halt_on_error=1:exitcode=1',
+    }
+    result = subprocess.run([launcher, os.fsdecode(info.filename), sys.executable,
+                             Path(__file__).resolve(), '--source', source, '--instrumented'], env=env)
+    require(result.returncode >= 0, f'instrumented replay terminated by signal {-result.returncode}')
+    require(result.returncode == 0, 'instrumented replay failed')
 
 
 def jump_bytes(target):
@@ -104,8 +158,9 @@ class SyntheticDriver:
     def __init__(self):
         self.mem = mmap.mmap(-1, 0xdb000, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
         self.base = address(self.mem)
-        self.symbols = {BASE: 0x775f2, MAIN: 0x36a6c, MEDIA: 0x40d62, PROBE: 0x238e2}
-        for offset, value in GUARDED.items():
+        self.symbols = {BASE: 0x775f2, MAIN: 0x36a6c, MEDIA: 0x40d62, PROBE: 0x238e2,
+                        SCHEDULER: 0x38c52, GET_STAMPS: 0x8248}
+        for offset, value in (GUARDED | SCHEDULER_GUARDED).items():
             body = bytes.fromhex(value)
             self.mem[offset:offset + len(body)] = body
         probe = bytes.fromhex('554889e54157415641554154534883ec28')
@@ -128,11 +183,12 @@ def fixed_driver(path):
 
 
 class Replay:
-    def __init__(self, product, driver):
+    def __init__(self, product, driver, instrumented=False):
         self.product = product
         self.driver = driver
         self.callback_error = None
         self.native = isinstance(driver, Image)
+        self.instrumented = instrumented
         self.libc = C.CDLL(None)
         bindings = {name: C.cast(getattr(self.libc, name[1:]), C.c_void_p).value
                     for name in ('_memcmp', '_memset', '_memcpy', '_bzero', '_bcmp', '_memmove')}
@@ -157,6 +213,18 @@ class Replay:
             name: driver.base + 0x100 + index * 16 for index, name in enumerate(SCHEDULER_IMPORTS)
         }
         bindings.update(self.scheduler_imports)
+        if self.instrumented:
+            for name in ('memcpy', 'memmove', 'memset'):
+                bindings['_' + name] = C.cast(getattr(self.libc, '__asan_' + name), C.c_void_p).value
+            for _, _, name in product.external:
+                if name.startswith(('___asan_', '___ubsan_')) and name not in bindings:
+                    bindings[name] = C.cast(getattr(self.libc, name[1:]), C.c_void_p).value
+            self.allocate = self.libc.fixtureSanitizedAlloc
+            self.allocate.argtypes = [C.c_size_t]
+            self.allocate.restype = C.c_void_p
+            self.release = self.libc.fixtureSanitizedFree
+            self.release.argtypes = [C.c_void_p]
+            self.release.restype = None
         bindings['_fixtureLookup'] = self.callback(C.c_uint64, (C.c_size_t, C.c_char_p), self.lookup)
         bindings['_fixtureRoute'] = self.callback(
             C.c_bool, (C.c_size_t, C.c_char_p, C.c_uint64, C.POINTER(C.c_uint64),
@@ -190,12 +258,26 @@ class Replay:
                 return None if result is None else 0
         return self.product.callback(result, args, record)
 
+    @contextmanager
+    def buffer(self, kind):
+        if self.instrumented:
+            address = self.allocate(C.sizeof(kind))
+            require(address, 'instrumented stream allocation failed')
+            try:
+                yield kind.from_address(address)
+            finally:
+                self.release(address)
+        else:
+            yield kind()
+
     def unexpected_registry_call(self):
         raise CheckFailed('unexpected IOKit registry method')
 
     def lookup(self, index, symbol):
         name = symbol.decode()
         require(index in (0, INDEX), f'unexpected Lilu lookup index {index}')
+        if name == FIRST_ADMISSION_LOOKUP and self.media_ready_at_admission is None:
+            self.media_ready_at_admission = MEDIA_READY in self.properties
         if name == MEDIA:
             self.lookups += 1
             if self.failure == 'lookup':
@@ -235,13 +317,14 @@ class Replay:
         self.size = len(self.driver.mem) if size is None else size
         self.failure = failure
         self.lookups = 0
+        self.media_ready_at_admission = None
         self.scheduler_ready = scheduler_ready
         self.requests = []
         self.routes = {}
         self.properties = {}
         with ExitStack() as stack:
             if scheduler_ready:
-                # Model KXLD's direct BRANCH bindings on the pinned image.
+                # Model KXLD's direct BRANCH bindings on the driver image.
                 # The production installer compares these targets without
                 # executing them. Restore the original operands before dispatch.
                 for name, site in SCHEDULER_IMPORTS.items():
@@ -270,11 +353,15 @@ class Stream:
     reserved_words = legacy_words * 7 + 4
     words = reserved_words + 3
     offset = 32
+    storage_type = C.c_uint32 * (words + 32)
+    info_type = C.c_char * 64
 
-    def __init__(self, variant):
-        self.storage = (C.c_uint32 * (self.words + 32))()
-        self.info = C.create_string_buffer(64)
+    def __init__(self, variant, storage, info):
+        self.storage = storage
+        self.info = info
         self.start = self.offset // 4
+        self.storage[self.start - 1] = 0x11223344
+        self.storage[self.start + self.words] = 0xaabbccdd
         for index, value in {
             0: 0x70800000, 1: 2, 2: 0x70810004, 4: 1279 << 4, 5: 0x48000003,
             8: 0x70840023, 45: 0x70870002, 47: 45, 49: 0x12000002,
@@ -297,13 +384,18 @@ class Stream:
 
 
 def check_stream(replay, owner, variant, converted):
-    stream = Stream(variant)
+    with replay.buffer(Stream.storage_type) as storage, replay.buffer(Stream.info_type) as info:
+        check_submission(replay, owner, Stream(variant, storage, info), variant, converted)
+
+
+def check_submission(replay, owner, stream, variant, converted):
     before = stream.snapshot()
+    original_info = stream.info.raw
     context = 0x1234
     calls = []
 
     def native_end(received_context, info):
-        calls.append((received_context, info, stream.snapshot()))
+        calls.append((received_context, info, stream.snapshot(), stream.info.raw))
         put(stream.info, 0x30, stream.offset + stream.count * 4, 'I')
         put(stream.info, 0x34, 0)
         return NATIVE_RESULT
@@ -319,13 +411,16 @@ def check_stream(replay, owner, variant, converted):
             and result == NATIVE_RESULT
             and get(stream.info, 0x30) == stream.offset + stream.count * 4
             and get(stream.info, 0x34) == 0, f'{label} consumer: native delegation or cleanup changed')
-    submitted = calls[0][2]
+    submitted, submitted_info = calls[0][2:]
+    end = stream.start + stream.count
+    require(submitted_info == original_info and submitted[:stream.start] == before[:stream.start]
+            and submitted[end:] == before[end:], f'{label} consumer: descriptor or neighboring segments changed')
     mode = submitted[stream.start]
     if converted:
         require(mode == 0x70800004, f'{label} consumer: submitted mode {mode:#010x}, expected 0x70800004 (Gen12)')
         store = (0x12080002, 0x8a0, 0xabcde018, 0x12345678)
         require(any(submitted[at:at + 4] == store
-                    for at in range(stream.start, stream.start + stream.count - 3)),
+                    for at in range(stream.start, end - 3)),
                 f'{label} consumer: adapted MMIO store missing')
     else:
         require(submitted == before, f'{label} consumer: {variant} stream changed before native finalization')
@@ -339,6 +434,8 @@ def check_media(replay, expected=True, adln=False):
     require(replay.properties.get(MEDIA_READY) == expected, 'wrong Media readiness')
     require(replay.properties.get(SCHEDULER_READY) == replay.scheduler_ready,
             'scheduler readiness did not match the supplied input')
+    require(replay.media_ready_at_admission is True,
+            'Media readiness was not published before accelerator admission began')
     require(GUARD_READY not in replay.properties, 'framebuffer-only guard ran during acceleration')
     keys = tuple(replay.properties)
     require(ADMISSION in replay.properties
@@ -359,16 +456,12 @@ def check_media(replay, expected=True, adln=False):
             check_stream(replay, MEDIA, variant, False)
 
 
-def run_replay(product, donor):
+def run_replay(product, donor, instrumented=False):
     driver = fixed_driver(donor) if donor else SyntheticDriver()
-    replay = Replay(Image(product), driver)
-    replay.initialize()
-    check_media(replay)
-    replay.initialize(adln=True)
-    check_media(replay, adln=True)
-    if donor:
+    replay = Replay(Image(product), driver, instrumented)
+    for scheduler_ready in (False, True):
         for adln in (False, True):
-            replay.initialize(adln=adln, scheduler_ready=True)
+            replay.initialize(adln=adln, scheduler_ready=scheduler_ready)
             check_media(replay, adln=adln)
     for failure in ('lookup', 'route'):
         replay.initialize(failure)
@@ -380,24 +473,34 @@ def run_replay(product, donor):
         replay.initialize(failure, requested=False)
         require(replay.properties == {GUARD_READY: failure is None} and not replay.lookups
                 and replay.requests == [(PROBE, True, ())], 'framebuffer-only probe guard changed')
-    print('PASS production accelerator entry: Media and Main consumer, optional failures, framebuffer-only guard')
+    print('PASS production accelerator entry: Media and Main consumer, scheduler ready/unready, '
+          'optional failures, framebuffer-only guard')
     if donor:
         for start, contents in GUARDED.items():
             for offset in range(start, start + len(bytes.fromhex(contents))):
                 with replace_bytes(driver, offset, bytes([driver.mem[offset] ^ 1])):
                     replay.initialize()
                 check_media(replay, False)
-        print('PASS fixed Tahoe donor: Media/Main vtable dispatch, scheduler ready/unready and all 69 guarded bytes')
+        print('PASS fixed Tahoe donor: Media/Main vtable dispatch and all 69 guarded bytes')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('accelerator', type=Path, nargs='?')
     parser.add_argument('--source', type=Path, default=ROOT/'WhateverXe/kern_xe.cpp')
+    parser.add_argument('--instrumented', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    require(sys.platform == 'darwin' and platform.machine() == 'x86_64',
+            'VDEnc registration replay requires an x86-64 macOS process')
     with tempfile.TemporaryDirectory(prefix='tgl-vdenc-') as temp:
-        binary = build_product(Path(temp), args.source.resolve())
-        run_replay(binary, args.accelerator)
+        directory = Path(temp)
+        source = args.source.resolve()
+        binary = build_product(directory, source, args.instrumented)
+        run_replay(binary, args.accelerator, args.instrumented)
+        if args.instrumented:
+            print('PASS ASan/UBSan: accelerator registration and routed descriptor/stream accesses')
+        elif not args.accelerator:
+            run_instrumented(directory, source)
 
 
 if __name__ == '__main__':

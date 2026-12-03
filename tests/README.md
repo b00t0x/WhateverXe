@@ -89,6 +89,8 @@ Gen12 AVC mode and relocated store presented to the base finalizer. A missing
 route follows native dispatch and presents the legacy batch. Check one native
 call, unchanged arguments and return value, and descriptor cleanup. Main
 and Media batches outside the conversion contract keep their native bytes.
+Both modes cover scheduler ready and unready, and check that the wrapper
+preserves the descriptor and neighboring segments before native finalization.
 Lookup, size and route failures leave VDEnc unready and preserve accelerator
 initialization. Framebuffer-only mode installs its probe guard without
 attempting the Media route.
@@ -97,10 +99,14 @@ attempting the Media route.
 pinned Tahoe donor. It uses the relocated Media and Main vtable slots,
 executes both original thin tails against the recording base finalizer and
 checks rejection of changes to all 69 guarded bytes. The replay restores
-the original bytes before executing either tail. The pinned image also
-exercises VDEnc registration with scheduler readiness both present and
-absent. Kernel patch writes, physical accelerator admission, GPU work and
-video output require separate tests.
+the original bytes before executing either tail. Kernel patch writes,
+physical accelerator admission, GPU work and video output require separate
+tests. The registration replay uses the kernel object built with RELEASE
+options. The CPU job also repeats the routed descriptor and stream accesses
+with an ASan/UBSan-instrumented build and sanitizer-managed buffers. That
+pass loads the current shared CPython library in the sanitizer host. The
+packet-only `tgl_vdenc_cpp` job separately exercises converter inputs under
+ASan and UBSan.
 
 `tgl_push_wait` executes the production scheduler wrapper and native-layout
 reader through a modeled address space and an independent queue consumer. A
