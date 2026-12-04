@@ -428,7 +428,17 @@ def run_cases(product, donor):
         assert replay.run_training(port) == 0
         expected = (5,0x14) if extended else (3,0)
         assert (replay.sink[SELECT]&7,replay.sink[BANK_WIDTH]) == expected
-    print('PASS cached base fallback re-probes the extension and switches wire format/lane capability in both directions')
+
+        replay.after_write = False
+        replay.fail = ('R',0x2200)
+        replay.aux.clear()
+        assert replay.probe(port) == 0
+        assert replay.source(port) == plan and replay.baud() == plan[0]*270000, (
+            'known extended capabilities changed after another AUX failure',base,extended,replay.aux)
+        assert replay.run_training(port) == 0
+        assert (replay.sink[SELECT]&7,replay.sink[BANK_WIDTH]) == expected, (
+            'known extended capabilities changed the receiver wire format',base,extended,replay.aux)
+    print('PASS stale base fallback refreshes in both directions; verified extended caps survive a later AUX fault')
 
     for reg in (0,0x90):
         port = replay.prepare(DELL)
