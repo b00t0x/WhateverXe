@@ -84,13 +84,14 @@ are unavailable in the fixture, so accelerator admission is unready.
 The pinned Tahoe accelerator assigns distinct end-command-stream entries to
 Media and Main. The optional Media route must be in place after scheduler
 setup and before admission, without a copied-prologue trampoline from the
-RIP-relative Media tail. Dispatch through the Media entry and check the
-Gen12 AVC mode and relocated store presented to the base finalizer. A missing
-route follows native dispatch and presents the legacy batch. Check one native
-call, unchanged arguments and return value, and descriptor cleanup. Main
-and Media batches outside the conversion contract keep their native bytes.
-Both modes cover scheduler ready and unready, and check that the wrapper
-preserves the descriptor and neighboring segments before native finalization.
+RIP-relative Media tail. Dispatch through the Media entry and check the Gen12
+AVC packets and relocated store at packet boundaries in the submitted batch.
+A missing route follows native dispatch and presents the legacy batch. Check
+one native call, unchanged arguments and return value, and descriptor cleanup.
+Main and Media batches outside the conversion contract keep their native bytes.
+Both modes cover scheduler ready and unready and check that Alder Lake-N DSI
+backing setup precedes scheduling. The wrapper preserves the descriptor and
+neighboring segments before native finalization.
 Lookup, size and route failures leave VDEnc unready and preserve accelerator
 initialization. Framebuffer-only mode installs its probe guard without
 attempting the Media route.

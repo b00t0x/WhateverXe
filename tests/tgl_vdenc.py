@@ -22,6 +22,7 @@ END_SUFFIX = '16endCommandStreamER24IOAccelCommandStreamInfo'
 BASE, MAIN, MEDIA = ('__ZN' + owner + END_SUFFIX for owner in
                      ('19IGAccelVideoContext', '23IGAccelVideoContextMain', '24IGAccelVideoContextMedia'))
 PROBE = '__ZN16IntelAccelerator5probeEP9IOServicePi'
+PROBE_GUARD = '__ZN2XE23wrapTGLAcceleratorProbeEP9IOServiceS1_Pi'
 SCHEDULER = '__ZN12IGScheduler54pushEP17IGHardwareContextjjbb'
 GET_STAMPS = '__ZNK11IGAccelTask9getStampsEv'
 SCHEDULER_IMPORTS = {'_assert_wait_timeout': 0x38cc4, '_thread_block': 0x38ccb}
@@ -33,6 +34,7 @@ FINALIZER_SLOTS = {
 SCHEDULER_READY = 'TGLSchedulerPushWaitReady'
 MEDIA_READY = 'TGLVDEncReady'
 ADMISSION = 'TGLAcceleratorAdmissionReady'
+DSI_READY = 'WEXDSIBackingHooksReady'
 FIRST_ADMISSION_LOOKUP = (
     '__ZN21IntelMTLBlitFunctions7executeEN12IntelMTLBlit7eTokensER19IGAccelCommandQueue'
     'R26IGAccelSegmentResourceListRK20IOAccelKernelCommandR24IGAccelCommandDescriptor'
@@ -64,6 +66,12 @@ SCHEDULER_GUARDED = {
     0x38d8a: '4c8b7f10498b8700130000',
     0x3c920: '488b4310f7809011000000800100',
     0x3c9e9: '488b7b204489eee80bbeffff',
+}
+DSI_BACKING = {
+    '__ZN18IGAccelDisplayPipe21allocateScanoutMemoryEP19IntelScaledModeDataj':
+        (0x7e5b2, '554889e54157415641554154534883ec'),
+    '__ZN18IGAccelDisplayPipe23deallocateScanoutMemoryEP19IntelScaledModeDataj':
+        (0x7e772, '554889e54156538b463885c074624989'),
 }
 
 
@@ -163,6 +171,9 @@ class SyntheticDriver:
         for offset, value in (GUARDED | SCHEDULER_GUARDED).items():
             body = bytes.fromhex(value)
             self.mem[offset:offset + len(body)] = body
+        for name, (offset, value) in DSI_BACKING.items():
+            self.symbols[name] = offset
+            self.mem[offset:offset + 16] = bytes.fromhex(value)
         probe = bytes.fromhex('554889e54157415641554154534883ec28')
         self.mem[0x238e2:0x238e2 + len(probe)] = probe
         put(self.mem, 0xdae78, self.base + self.symbols[BASE])
@@ -282,7 +293,7 @@ class Replay:
             self.lookups += 1
             if self.failure == 'lookup':
                 return 0
-        supported = name in FINALIZER_SLOTS or name == PROBE
+        supported = name in FINALIZER_SLOTS or name == PROBE or name in DSI_BACKING
         supported = supported or (self.scheduler_ready and name in (SCHEDULER, GET_STAMPS))
         return self.driver.ptr(name) if index == INDEX and supported else 0
 
@@ -292,6 +303,10 @@ class Replay:
                 'unexpected Lilu route image')
         if name == SCHEDULER and self.scheduler_ready:
             require(count == 1 and bool(original), 'expected native scheduler delegate')
+            original[0] = self.driver.ptr(name)
+            return True
+        if name in DSI_BACKING:
+            require(count == 2 and bool(original), 'expected both native DSI backing delegates')
             original[0] = self.driver.ptr(name)
             return True
         if name not in FINALIZER_SLOTS and name != PROBE:
@@ -308,7 +323,7 @@ class Replay:
 
     def property(self, registry, key, value):
         name = key.decode()
-        if name in (SCHEDULER_READY, MEDIA_READY, ADMISSION, GUARD_READY, 'WEXDSIBackingHooksReady'):
+        if name in (SCHEDULER_READY, MEDIA_READY, ADMISSION, GUARD_READY, DSI_READY):
             require(name not in self.properties, f'duplicate {name} publication')
             self.properties[name] = value
         return True
@@ -418,10 +433,15 @@ def check_submission(replay, owner, stream, variant, converted):
     mode = submitted[stream.start]
     if converted:
         require(mode == 0x70800004, f'{label} consumer: submitted mode {mode:#010x}, expected 0x70800004 (Gen12)')
+        # The fixture expands to mode, surface, pipe, walker and MMIO store.
+        at = stream.start + 6
+        for header, length in ((0x70810004, 6), (0x70840045, 71), (0x70870019, 27)):
+            require(submitted[at] == header,
+                    f'{label} consumer: unexpected Gen12 packet at dword {at - stream.start}')
+            at += length
         store = (0x12080002, 0x8a0, 0xabcde018, 0x12345678)
-        require(any(submitted[at:at + 4] == store
-                    for at in range(stream.start, end - 3)),
-                f'{label} consumer: adapted MMIO store missing')
+        require(submitted[at:at + 4] == store, f'{label} consumer: adapted MMIO store missing at packet boundary')
+        require(not any(submitted[at + 4:end]), f'{label} consumer: unexpected padding or trailer')
     else:
         require(submitted == before, f'{label} consumer: {variant} stream changed before native finalization')
 
@@ -441,7 +461,11 @@ def check_media(replay, expected=True, adln=False):
     require(ADMISSION in replay.properties
             and keys.index(SCHEDULER_READY) < keys.index(MEDIA_READY) < keys.index(ADMISSION),
             'VDEnc readiness was not published between scheduler and admission')
-    require(('WEXDSIBackingHooksReady' in keys) == adln, 'unexpected DSI backing path')
+    if adln:
+        require(replay.properties.get(DSI_READY) is True
+                and keys.index(DSI_READY) < keys.index(SCHEDULER_READY), 'DSI backing was not ready before scheduler')
+    else:
+        require(DSI_READY not in keys, 'unexpected DSI backing path')
     requests = replay.requests
     if expected or replay.failure == 'route':
         require(len(requests) == 1, f'expected one Media route, got {requests}')
@@ -473,6 +497,9 @@ def run_replay(product, donor, instrumented=False):
         replay.initialize(failure, requested=False)
         require(replay.properties == {GUARD_READY: failure is None} and not replay.lookups
                 and replay.requests == [(PROBE, True, ())], 'framebuffer-only probe guard changed')
+        if failure is None:
+            require(replay.routes.get(replay.driver.ptr(PROBE)) == replay.product.ptr(PROBE_GUARD),
+                    'framebuffer-only probe guard replacement changed')
     print('PASS production accelerator entry: Media and Main consumer, scheduler ready/unready, '
           'optional failures, framebuffer-only guard')
     if donor:
