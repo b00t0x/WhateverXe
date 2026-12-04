@@ -149,7 +149,7 @@ with tempfile.TemporaryDirectory(prefix='firmware-readout-') as d:
  p=Path(d);(p/'test.cpp').write_text(code)
  subprocess.run(['clang++','-std=c++17','-O1','-fsanitize=address,undefined','-I'+str(r/'WhateverXe'),'-I'+str(r/'tests'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test'),*sys.argv[1:]],check=True)
- for name,before,after in [('lost-snapshot','if(owner && firmwareOwnerID==owner','if(false && firmwareOwnerID==owner'),
+ for name,before,after in [('lost-snapshot','if(sameOwner && firmwarePorts.valid())','if(false && firmwarePorts.valid())'),
                            ('foreign-owner','firmwareOwnerID==owner','true'),
                            ('lost-edid','profile.family,identity','profile.family,nullptr')]:
   assert before in code

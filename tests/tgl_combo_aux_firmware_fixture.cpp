@@ -1,3 +1,4 @@
+#define FRAMEBUFFER_REPLAY_ROUTE_BLOCK
 #include "tgl_edp_training_rate_fixture.cpp"
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
@@ -29,6 +30,14 @@ extern "C" void fixtureCaptureFirmware(IOPCIDevice *pci) {
     xe.xelpReadFirmware(pci);
 }
 
+extern "C" bool fixtureWriteBlock(mach_vm_address_t,const uint8_t *,size_t);
+
+mach_vm_address_t KernelPatcher::routeBlock(mach_vm_address_t address,const uint8_t *bytes,size_t length,bool,bool) {
+    const bool written=fixtureWriteBlock(address,bytes,length);
+    code=written ? Error::NoError : Error::Unsupported;
+    return written ? address : 0;
+}
+
 extern "C" bool fixtureInstallComboAUX(size_t index,mach_vm_address_t base,size_t size,void *controller) {
     KernelPatcher patcher {};
     xe={};
@@ -40,6 +49,6 @@ extern "C" bool fixtureInstallComboAUX(size_t index,mach_vm_address_t base,size_
     xe.tglPortByDDI=patcher.solveSymbol(index,"__ZN14AppleIntelPort12getPortByDDIEj");
     patcher.clearError();
     XE::callbackXE=&xe;
-    return xe.processKextFull(patcher,index,base,size) &&
+    return xe.processFramebufferKext(patcher,index,base,size) &&
         xe.tglComboAUXLifetimeReady && xe.tglTCNativeFunctions.complete() && xe.orgTGLRegisterRead;
 }

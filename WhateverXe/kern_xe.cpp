@@ -21866,8 +21866,11 @@ void XE::tglComboAUXReference(void *port,bool acquire) {
         const uint32_t bit=1U<<ddi;
         const bool completeWiring=firmware.valid() && (firmware.present&bit) && wiring.dp() &&
             (adls || fixed || (route.panel && wiring.internal()));
+        // Resolve the native port by physical DDI. Port+0x120 is its
+        // allocation index; the Combo AUX control register follows DDI.
         const bool isolatedPanel=!adls && !fixed && route.panel &&
-            *reinterpret_cast<uint32_t *>(p+0x120)==ddi && (firmware.isolatedTGLPanelAUX&bit);
+            (firmware.isolatedTGLPanelAUX&bit) &&
+            *reinterpret_cast<uint32_t *>(p+0x594)==buffer+0x10 && f.portByDDI(ddi)==port;
         if(!completeWiring && !isolatedPanel)return finish(7);
     }
 	const auto io=wrapTGLRegisterRead(access,0x45454);

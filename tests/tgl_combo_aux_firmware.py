@@ -12,6 +12,7 @@ import tempfile
 from native_macho import Image, address, get, put
 from tgl_edp_training_rate import ROOT, DONORS, OBSERVATIONS, Replay, PTR, U32, U64, absolute_jump
 
+START = '__ZN31AppleIntelFramebufferController5startEP9IOService'
 ENABLE = '__ZN17AppleIntelPortHAL10enablePortEv'
 DISABLE = '__ZN17AppleIntelPortHAL11disablePortEv'
 PORT_READ = '__ZN14AppleIntelPort14readRegister32Ej'
@@ -19,7 +20,7 @@ PORT_WRITE = '__ZN14AppleIntelPort15writeRegister32Ejj'
 REG_READ = '__ZN31AppleIntelRegisterAccessManager14ReadRegister32Em'
 GET_AUX = '__ZN19AppleIntelPowerWell18enablePowerWellAuxEj'
 PUT_AUX = '__ZN19AppleIntelPowerWell19disablePowerWellAuxEj'
-SOLVE = OBSERVATIONS | {ENABLE, DISABLE, REG_READ, '_gController',
+SOLVE = OBSERVATIONS | {START, ENABLE, DISABLE, REG_READ, '_gController',
     '__ZN14AppleIntelPort11setPortModeENS_8PortModeE',
     '__ZN14AppleIntelPort18enablePowerWellAuxEv', '__ZN14AppleIntelPort19disablePowerWellAuxEv',
     '__ZN19AppleIntelPowerWell21hwSetPowerWellStatePGEbj',
@@ -30,14 +31,16 @@ AUX_POWER, DDI_IO, DDI_BUFFER = 0x45444, 0x45454, 0x64000
 
 
 class FirmwareReplay(Replay):
-    def __init__(self, build, donor, firmware, opregion):
+    def __init__(self, build, donor, firmware, opregion, *, reacquire=False):
         self.product, self.shim, self.native = (Image(path) for path in (*build, donor))
         self.callbacks_error = None
         self.registers = {AUX_POWER: 0, DDI_IO: 3, DDI_BUFFER: 0x80}
         self.events = []
         self.installed = []
         self.online, self.asls_reads = True, 0
+        self.reacquire = reacquire
         self.properties = {}
+        self.boolean_properties = {}
         self.controller, self.power = bytearray(0x2000), bytearray(0x100)
         self.access, self.port, self.config = bytearray(0x100), bytearray(0x800), bytearray(0x40)
         self.port_methods = (U64 * 64)()
@@ -47,6 +50,7 @@ class FirmwareReplay(Replay):
         put(self.port, 0x550, 1, 'I')
         put(self.port, 0x124, 2, 'I')
         put(self.port, 0x590, DDI_BUFFER, 'I')
+        put(self.port, 0x594, DDI_BUFFER+0x10, 'I')
         put(self.controller, 0xc8, address(self.power))
         put(self.controller, 0xc40, address(self.access))
         put(self.power, 0x10, address(self.controller))
@@ -66,7 +70,7 @@ class FirmwareReplay(Replay):
         self.kernel_objects = []
         io_slot = self.shim.function('_fixtureFirmwareSlot', C.c_size_t, U32)
         prop_slots = {
-            io_slot(8): self.callback(C.c_bool, (), lambda: True),
+            io_slot(8): self.callback(C.c_bool, (PTR, C.c_char_p, C.c_bool), self.publish_bool),
             io_slot(9): self.callback(C.c_bool, (), lambda: True),
             io_slot(6): self.callback(C.c_bool, (PTR, C.c_char_p, PTR, U32), self.publish),
             io_slot(7): self.callback(C.c_bool, (), lambda: True),
@@ -111,10 +115,14 @@ class FirmwareReplay(Replay):
         bindings['_fixtureRoute'] = self.callback(
             C.c_bool, (C.c_size_t, C.c_char_p, U64, C.POINTER(U64), U64, C.c_size_t, C.c_size_t, C.c_bool),
             self.route_native)
+        bindings['_fixtureWriteBlock'] = self.callback(C.c_bool,(U64,PTR,C.c_size_t),self.write_block)
         self.product.link((self.shim,), bindings=bindings)
         self.shim.link((self.product,), bindings=bindings)
         self.native.link(bindings=bindings)
         put(self.native.mem, self.native.symbols['_gController'], address(self.controller))
+        self.native_ports = (U64 * 1)(address(self.port))
+        put(self.native.mem, self.native.symbols['__ZN14AppleIntelPort6fPortsE'], C.addressof(self.native_ports))
+        put(self.native.mem, self.native.symbols['__ZN14AppleIntelPort10fPortCountE'], len(self.native_ports), 'I')
         self.native.override(PORT_READ, self.callback(U32, (PTR, U32), self.read_register))
         self.native.override(PORT_WRITE, self.callback(None, (PTR, U32, U32), self.write_register))
         self.native.override(REG_READ, self.callback(U32, (PTR, U64), self.read_register))
@@ -147,13 +155,19 @@ class FirmwareReplay(Replay):
         self.properties[key.decode()] = C.string_at(data, size)
         return True
 
+    def publish_bool(self, _, key, value):
+        self.boolean_properties[key.decode()] = value
+        return True
+
     def read_asls(self, _, offset):
         assert offset == 0xfc
         self.asls_reads += 1
-        return 0x100000 if self.online else 0
+        return 0x100000 if self.online or self.reacquire else 0
 
     def map_physical(self, physical, size, _):
         assert size == len(self.physical[physical]), (physical, size)
+        if self.reacquire and physical == 0x102000 and self.asls_reads == 1:
+            return 0
         return self.maps[physical]
 
     def lookup(self, _, symbol):
@@ -162,6 +176,8 @@ class FirmwareReplay(Replay):
 
     def route_native(self, index, symbol, replacement, original, base, size, count, short_only):
         name = symbol.decode()
+        if name == START:
+            return True  # Native start does not run in this fixture.
         if name not in (ENABLE, DISABLE, REG_READ):
             return False
         assert index == 17 and base == self.native.base and size == len(self.native.mem)
@@ -175,6 +191,13 @@ class FirmwareReplay(Replay):
         original[0] = base+trampoline
         near = self.native.jump(replacement)
         self.native.mem[offset:offset+5] = b'\xe9' + struct.pack('<i', near-(base+offset+5))
+        return True
+
+    def write_block(self, address, data, length):
+        offset = address-self.native.base
+        if offset not in (0x1c369,0x1dfc9,0x1e964):
+            return False
+        self.native.mem[offset:offset+length] = C.string_at(data,length)
         return True
 
     def read_register(self, _, reg):
@@ -204,16 +227,16 @@ class FirmwareReplay(Replay):
         self.check_callbacks()
         assert (self.registers[DDI_BUFFER]&0x8000000e) == 0x80000002, 'wrong native width/enable'
         aux_response = self.registers[AUX_POWER] == 3
-        self.events.append(('sink AUX after enable', 'responds' if aux_response else 'times out'))
+        self.events.append(('AUX after enable', 'request and ACK' if aux_response else 'no hold'))
         assert self.disable(address(self.port)) == 0
         self.check_callbacks()
-        expected = [('buffer', 'on'), ('sink AUX after enable', 'responds' if expect_hold else 'times out'), ('buffer', 'off')]
+        expected = [('buffer', 'on'), ('AUX after enable', 'request and ACK' if expect_hold else 'no hold'), ('buffer', 'off')]
         if expect_hold:
             expected = [('AUX power', 'get'), *expected, ('AUX power', 'put')]
         print(f'{label}: {self.events}', flush=True)
         assert self.events == expected, 'native transmitter did not get the expected AUX lifetime'
         assert not self.registers[AUX_POWER] and not get(self.power, 0x54), 'leaked AUX reference'
-        expected_reads = 1 if expect_hold or label == 'wrong-port' else 2
+        expected_reads = 1 if label == 'normal' else 2
         assert self.asls_reads == expected_reads, 'incorrect firmware snapshot lifetime'
 
 
@@ -297,7 +320,8 @@ def main():
     parser.add_argument('--vbt', type=Path)
     parser.add_argument('--product-source-root', type=Path, default=ROOT,
                         help="use matching headers when comparing an older release build")
-    cases = ('normal', 'original', 'same-DDI', 'same-AUX', 'wrong-AUX', 'reordered', 'wrong-port')
+    cases = ('normal', 'original', 'same-DDI', 'same-AUX', 'wrong-AUX', 'reordered',
+             'other-index', 'wrong-port', 'wrong-register', 'snapshot-upgrade')
     parser.add_argument('--case', choices=cases)
     args = parser.parse_args()
     assert hashlib.sha256(args.donor.read_bytes()).hexdigest() in DONORS
@@ -307,11 +331,25 @@ def main():
     with tempfile.TemporaryDirectory(prefix='wex-tgl-edp-aux-') as tmp:
         build = (args.product, build_fixture(Path(tmp), args.product_source_root.resolve()))
         for label in ([args.case] if args.case else cases):
-            data, op = firmware_inputs(raw, region, label)
-            replay = FirmwareReplay(build, args.donor, data, op)
-            if label == 'wrong-port':
+            upgrade = label == 'snapshot-upgrade'
+            if upgrade:
+                partial_vbt, embedded_opregion = synthetic_input()
+                size = get(partial_vbt,24,'H')
+                embedded_opregion[0x400:0x400+size] = partial_vbt[:size]
+                data, op = firmware_inputs(partial_vbt,embedded_opregion,'normal')
+            else:
+                data, op = firmware_inputs(raw,region,label)
+            replay = FirmwareReplay(build,args.donor,data,op,reacquire=upgrade)
+            if upgrade:
+                summary = replay.properties['WhateverXeFirmwarePorts']
+                assert struct.unpack_from('<II',summary,4) == (1,2), 'complete RVDA was hidden by the inline snapshot'
+            if label == 'other-index':
                 put(replay.port, 0x120, 1, 'I')
-            replay.exercise(label in ('normal', 'original', 'reordered'), label)
+            if label == 'wrong-port':
+                put(replay.native.mem,replay.native.symbols['__ZN14AppleIntelPort10fPortCountE'],0,'I')
+            if label == 'wrong-register':
+                put(replay.port,0x594,DDI_BUFFER+0x110,'I')
+            replay.exercise(label in ('normal','original','reordered','other-index','snapshot-upgrade'),label)
 
 
 if __name__ == '__main__':

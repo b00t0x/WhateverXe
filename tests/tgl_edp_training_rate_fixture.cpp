@@ -48,10 +48,12 @@ void KernelPatcher::applyLookupPatch(const LookupPatch *) {
     code = Error::Unsupported;
 }
 
+#ifndef FRAMEBUFFER_REPLAY_ROUTE_BLOCK
 mach_vm_address_t KernelPatcher::routeBlock(mach_vm_address_t, const uint8_t *, size_t, bool, bool) {
     code = Error::Unsupported;
     return 0;
 }
+#endif
 
 extern "C" bool fixtureInstallTrainingRate(size_t index, mach_vm_address_t base, size_t size,
                                             void *controller, uint32_t panelMask) {
