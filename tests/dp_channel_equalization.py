@@ -8,8 +8,8 @@ import struct
 import tempfile
 
 from native_macho import address, put
-from tgl_combo_aux_firmware import FirmwareReplay, build_fixture, firmware_inputs, synthetic_input
-from tgl_edp_training_rate import ROOT, DONORS, OBSERVATIONS, TRAIN, READ, WRITE, PTR, U32, U64, absolute_jump
+from tgl_combo_aux_firmware import FRAMEBUFFER_DONORS, FirmwareReplay, build_fixture, firmware_inputs, synthetic_input
+from tgl_edp_training_rate import ROOT, OBSERVATIONS, TRAIN, READ, WRITE, PTR, U32, U64, absolute_jump
 
 EQ_READY = 'WEXDPChannelEqualizationReady'
 TRAINING_ERROR = 0xe00002bc
@@ -117,7 +117,7 @@ def main():
     parser.add_argument('--product-source-root',type=Path,default=ROOT)
     parser.add_argument('--case',choices=cases)
     args = parser.parse_args()
-    assert hashlib.sha256(args.donor.read_bytes()).hexdigest() in DONORS
+    assert hashlib.sha256(args.donor.read_bytes()).hexdigest() in FRAMEBUFFER_DONORS
     firmware, opregion = firmware_inputs(*synthetic_input(),'normal')
     with tempfile.TemporaryDirectory(prefix='wex-dp-eq-') as tmp:
         build = args.product, build_fixture(Path(tmp),args.product_source_root.resolve())

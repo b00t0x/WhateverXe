@@ -12,6 +12,15 @@ import tempfile
 from native_macho import Image, address, get, put
 from tgl_edp_training_rate import ROOT, DONORS, OBSERVATIONS, Replay, PTR, U32, U64, absolute_jump
 
+# The other four published Graphics donor images carry the same qualified
+# framebuffer code. Keep the bare input boundary limited to known images.
+FRAMEBUFFER_DONORS = DONORS | {
+    '4ff7988d89bb9d29673120906d51a8c8f850cae1894e86e8addfec2090774723',  # Big Sur
+    'd60562c8c6314c4c120c239f335dd738b7ebe3d4a5e8ac8b0d7ce9713188d5d9',  # Monterey
+    'f3bb3146d9d3a2f0073e70e31adb75ef0e5137c47e23cc402acb9f052cc85a64',  # Ventura
+    'd6d2dfa6d18eda452b959c7823272d84aff99c2da39a9f2b25f26152991866a9',  # Sonoma
+}
+
 START = '__ZN31AppleIntelFramebufferController5startEP9IOService'
 ENABLE = '__ZN17AppleIntelPortHAL10enablePortEv'
 DISABLE = '__ZN17AppleIntelPortHAL11disablePortEv'
@@ -324,7 +333,7 @@ def main():
              'other-index', 'wrong-port', 'wrong-register', 'snapshot-upgrade')
     parser.add_argument('--case', choices=cases)
     args = parser.parse_args()
-    assert hashlib.sha256(args.donor.read_bytes()).hexdigest() in DONORS
+    assert hashlib.sha256(args.donor.read_bytes()).hexdigest() in FRAMEBUFFER_DONORS
     if bool(args.vbt) != bool(args.opregion):
         parser.error('--vbt and --opregion are supplied together')
     raw, region = (args.vbt.read_bytes(), args.opregion.read_bytes()) if args.vbt else synthetic_input()
