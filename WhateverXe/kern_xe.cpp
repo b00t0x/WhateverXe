@@ -13932,7 +13932,38 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRouteActivationObservations", routed);
 				patcher.clearError();
 			}
-			processTGLPathObservations(patcher,index,address,size);
+			{
+    const bool auxTrial=checkKernelArgument("-wex-tc-aux") && checkKernelArgument("-wex-tc-bootstrap");
+    const uint32_t offsets[] {0x1CC72,0x1CEB0,0x1D2B6};
+    const char *names[] {"__ZN14AppleIntelPort7readAUXEjPvj","__ZN14AppleIntelPort8writeAUXEjPvj","__ZN14AppleIntelPort13runI2COverAUXENS_11AUX_CommandEPjjh"};
+    const uint8_t entries[3][16] {{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec},{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec},{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec}};
+    bool auxKnown=auxTrial && size>=0x1D2C6;
+    if(auxKnown)for(unsigned i=0;i<3;++i){
+     const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,names[i],address,size);
+     auxKnown&=fn==address+offsets[i] && !memcmp(reinterpret_cast<const void *>(address+offsets[i]),entries[i],16);
+    }
+    patcher.clearError();
+				KernelPatcher::RouteRequest observations[] {
+					{"__ZN14AppleIntelPort12linkTrainingEP18AGDCDPPortConfig_t", wrapTGLPortTraining, orgTGLPortTraining},
+					{"__ZN31AppleIntelFramebufferController9LightUpDPEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", wrapTGLLightUpDP, orgTGLLightUpDP},
+					{"__ZN31AppleIntelFramebufferController11LightUpTMDSEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", wrapTGLLightUpTMDS, orgTGLLightUpTMDS},
+					{"__ZN31AppleIntelFramebufferController14disableDisplayEP21AppleIntelFramebufferP21AppleIntelDisplayPathh", wrapTGLDisableDisplay, orgTGLDisableDisplay},
+					{"__ZN31AppleIntelFramebufferController10enablePipeEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", wrapTGLEnablePipe, orgTGLEnablePipe},
+					{"__ZN14AppleIntelPort7readAUXEjPvj", wrapTGLReadAUX, orgTGLReadAUX},
+					{"__ZN14AppleIntelPort8writeAUXEjPvj", wrapTGLWriteAUX, orgTGLWriteAUX}
+				};
+				const bool routed = patcher.routeMultiple(index, observations, arrsize(observations), address, size);
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRoutePathObservations", routed);
+				patcher.clearError();
+				tglTrainingRateReady = routed && processTGLTrainingRate(patcher,index,address,size);
+				IORegistryEntry::getRegistryRoot()->setProperty("WEXTGLTrainingRateReady",tglTrainingRateReady);
+    if(auxKnown && routed && orgTGLReadAUX && orgTGLWriteAUX){
+     KernelPatcher::RouteRequest route(names[2],wrapTGLI2CAUX,orgTGLI2CAUX);
+     tglBootstrapAUXReady=patcher.routeMultiple(index,&route,1,address,size);
+     patcher.clearError();
+    }
+    IORegistryEntry::getRegistryRoot()->setProperty("TGLBootstrapAUXReady",tglBootstrapAUXReady);
+			}
 			{
 				KernelPatcher::RouteRequest observations[] {
 					{"__ZN21AppleIntelFramebuffer20freeDisplayResourcesEv", wrapTGLFreeResources, orgTGLFreeResources},
@@ -20892,58 +20923,26 @@ void XE::wrapTGLEnablePipe(void *controller, void *fb, void *path, const void *t
 	tglObserveScanout(fb, nullptr, 3, true, 0);
 }
 
-void XE::processTGLPathObservations(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
-    const bool auxTrial=checkKernelArgument("-wex-tc-aux") && checkKernelArgument("-wex-tc-bootstrap");
-    const uint32_t offsets[] {0x1CC72,0x1CEB0,0x1D2B6};
-    const char *names[] {"__ZN14AppleIntelPort7readAUXEjPvj","__ZN14AppleIntelPort8writeAUXEjPvj","__ZN14AppleIntelPort13runI2COverAUXENS_11AUX_CommandEPjjh"};
-    const uint8_t entries[3][16] {{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec},{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec},{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec}};
-    bool auxKnown=auxTrial && size>=0x1D2C6;
-    if(auxKnown)for(unsigned i=0;i<3;++i){
-     const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,names[i],address,size);
-     auxKnown&=fn==address+offsets[i] && !memcmp(reinterpret_cast<const void *>(address+offsets[i]),entries[i],16);
-    }
-    patcher.clearError();
-    KernelPatcher::RouteRequest observations[] {
-        {"__ZN14AppleIntelPort12linkTrainingEP18AGDCDPPortConfig_t", wrapTGLPortTraining, orgTGLPortTraining},
-        {"__ZN31AppleIntelFramebufferController9LightUpDPEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", wrapTGLLightUpDP, orgTGLLightUpDP},
-        {"__ZN31AppleIntelFramebufferController11LightUpTMDSEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", wrapTGLLightUpTMDS, orgTGLLightUpTMDS},
-        {"__ZN31AppleIntelFramebufferController14disableDisplayEP21AppleIntelFramebufferP21AppleIntelDisplayPathh", wrapTGLDisableDisplay, orgTGLDisableDisplay},
-        {"__ZN31AppleIntelFramebufferController10enablePipeEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", wrapTGLEnablePipe, orgTGLEnablePipe},
-        {"__ZN14AppleIntelPort7readAUXEjPvj", wrapTGLReadAUX, orgTGLReadAUX},
-        {"__ZN14AppleIntelPort8writeAUXEjPvj", wrapTGLWriteAUX, orgTGLWriteAUX}
-    };
-    const bool routed = patcher.routeMultiple(index, observations, arrsize(observations), address, size);
-    IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRoutePathObservations", routed);
-    patcher.clearError();
-    tglTrainingRateReady = routed && processTGLTrainingRate(patcher,index,address,size);
-    IORegistryEntry::getRegistryRoot()->setProperty("WEXTGLTrainingRateReady",tglTrainingRateReady);
-    if(auxKnown && routed && orgTGLReadAUX && orgTGLWriteAUX){
-     KernelPatcher::RouteRequest route(names[2],wrapTGLI2CAUX,orgTGLI2CAUX);
-     tglBootstrapAUXReady=patcher.routeMultiple(index,&route,1,address,size);
-     patcher.clearError();
-    }
-    IORegistryEntry::getRegistryRoot()->setProperty("TGLBootstrapAUXReady",tglBootstrapAUXReady);
-}
-
 bool XE::processTGLTrainingRate(KernelPatcher &patcher,size_t index,mach_vm_address_t image,size_t size) {
     using namespace EDPTrainingRate;
     if (!tglActive || XELP::displayAdapter(xeProfile.family) != XELP::DisplayAdapter::TGL ||
-        !orgTGLReadAUX || !orgTGLWriteAUX || !orgTGLPortTraining || size < 0x6d320)
+        !orgTGLReadAUX || !orgTGLWriteAUX || !orgTGLPortTraining || size < 0x6d682)
         return false;
     const char *symbol = "__ZN14AppleIntelPort11getDPCDInfoEv";
     const auto info = patcher.solveSymbol<mach_vm_address_t>(index,symbol,image,size);
     const auto read = patcher.solveSymbol<mach_vm_address_t>(index,"__ZN14AppleIntelPort7readAUXEjPvj",image,size);
     const auto write = patcher.solveSymbol<mach_vm_address_t>(index,"__ZN14AppleIntelPort8writeAUXEjPvj",image,size);
     patcher.clearError();
-    constexpr uint8_t infoEntry[] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
+    constexpr uint8_t infoEntry[] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+        0x48,0x81,0xec,0x98,0,0,0}; // complete non-RIP-relative trampoline prefix
     // Verify the capability input, native cache/plan fields, and both
     // normal and fast training consumers of the committed link parameters.
     constexpr uint8_t baseArgs[] {0x31,0xf6,0xb9,16,0,0,0};
     constexpr uint8_t cacheStore[] {0x41,0x88,0x47,0x0f};
     constexpr uint8_t setupFields[] {0x0f,0xb6,0x43,0x0f,0x89,0x83,0x28,0x01,0,0,
         0x0f,0xb6,0x43,0x11,0x89,0x83,0x24,0x01,0,0};
-    constexpr uint8_t clockSources[] {0x41,0x80,0xbe,0x14,0x01,0,0,0,0x0f,0x84,0x58,0x01,0,0,
-        0x48,0xff,0x05,0x7f,0x81,0x07,0,0x41,0x8b,0x8e,0x28,0x01,0,0};
+    constexpr uint8_t clockSourceBranch[] {0x41,0x80,0xbe,0x14,0x01,0,0,0,0x0f,0x84};
+    constexpr uint8_t plannedClock[] {0x41,0x8b,0x8e,0x28,0x01,0,0};
     constexpr uint8_t capabilityClock[] {0x41,0x0f,0xb6,0x4e,0x0f,0x83,0xf9,0x0b};
     constexpr uint8_t normalFields[] {0x41,0x8a,0x85,0x28,0x01,0,0,0x48,0x8d,0x55,0xca,0x88,0x02,
         0x41,0x0f,0xb6,0x85,0x1a,0x01,0,0,0x89,0xc1,0xc1,0xe1,7,0x41,0x0b,0x8d,0x24,0x01,0,0};
@@ -20959,8 +20958,9 @@ bool XE::processTGLTrainingRate(KernelPatcher &patcher,size_t index,mach_vm_addr
         !XELPCall::targets(reinterpret_cast<const uint8_t *>(baseCall),5,baseCall,read) ||
         !matches(0x1e230,cacheStore,sizeof(cacheStore)) ||
         !matches(0x1b686,setupFields,sizeof(setupFields)) ||
-        !matches(0x6d514,clockSources,sizeof(clockSources)) ||
-        !matches(0x6d67a,capabilityClock,sizeof(capabilityClock)) ||
+        !matches(0x6d514,clockSourceBranch,sizeof(clockSourceBranch)) ||
+        XELPCall::relativeTarget(reinterpret_cast<const uint8_t *>(image+0x6d51e),image+0x6d522) != image+0x6d67a ||
+        !matches(0x6d529,plannedClock,sizeof(plannedClock)) || !matches(0x6d67a,capabilityClock,sizeof(capabilityClock)) ||
         !matches(0x1bbf2,normalFields,sizeof(normalFields)) ||
         !matches(0x1c7f1,fastFields,sizeof(fastFields)))
         return false;
@@ -20973,7 +20973,7 @@ bool XE::processTGLTrainingRate(KernelPatcher &patcher,size_t index,mach_vm_addr
         !tglTrainingRateWriters[0] || !tglTrainingRateWriters[1])
         return false;
     KernelPatcher::RouteRequest route(symbol,wrapTGLDPCDInfo,orgTGLDPCDInfo);
-    const bool routed = patcher.routeMultipleShort(index,&route,1,image,size);
+    const bool routed = patcher.routeMultiple(index,&route,1,image,size);
     patcher.clearError();
     return routed && orgTGLDPCDInfo;
 }

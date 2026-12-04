@@ -2,9 +2,10 @@
 
 extern "C" mach_vm_address_t fixtureLookup(size_t, const char *);
 extern "C" bool fixtureRoute(size_t, const char *, mach_vm_address_t, mach_vm_address_t *,
-                             mach_vm_address_t, size_t, size_t);
+                             mach_vm_address_t, size_t, size_t, bool);
 
 static XE xe {};
+static KernelPatcher::KextInfo framebuffer {};
 
 KernelPatcher::Error KernelPatcher::getError() { return code; }
 void KernelPatcher::clearError() { code = Error::NoError; }
@@ -15,28 +16,50 @@ mach_vm_address_t KernelPatcher::solveSymbol(size_t index, const char *symbol) {
     return result;
 }
 
-bool KernelPatcher::routeMultiple(size_t index, RouteRequest *requests, size_t count,
-                                  mach_vm_address_t base, size_t size, bool, bool) {
+static bool fixtureRoutes(size_t index, KernelPatcher::RouteRequest *requests, size_t count,
+                          mach_vm_address_t base, size_t size, bool shortOnly) {
     for (size_t i = 0; i < count; ++i) {
         auto &request = requests[i];
-        if (!fixtureRoute(index, request.symbol, request.to, request.org, base, size, count)) {
-            code = Error::Unsupported;
+        if (!fixtureRoute(index, request.symbol, request.to, request.org, base, size, count, shortOnly))
             return false;
-        }
     }
     return true;
 }
 
+bool KernelPatcher::routeMultiple(size_t index, RouteRequest *requests, size_t count,
+                                  mach_vm_address_t base, size_t size, bool, bool) {
+    const bool routed = fixtureRoutes(index,requests,count,base,size,false);
+    code = routed ? Error::NoError : Error::Unsupported;
+    return routed;
+}
+
 bool KernelPatcher::routeMultipleShort(size_t index, RouteRequest *requests, size_t count,
-                                       mach_vm_address_t base, size_t size, bool kernel, bool force) {
-    return routeMultiple(index, requests, count, base, size, kernel, force);
+                                       mach_vm_address_t base, size_t size, bool, bool) {
+    const bool routed = fixtureRoutes(index,requests,count,base,size,true);
+    code = routed ? Error::NoError : Error::Unsupported;
+    return routed;
+}
+
+void KernelPatcher::applyLookupPatch(const LookupPatch *, uint8_t *, size_t) {
+    code = Error::Unsupported;
+}
+
+void KernelPatcher::applyLookupPatch(const LookupPatch *) {
+    code = Error::Unsupported;
+}
+
+mach_vm_address_t KernelPatcher::routeBlock(mach_vm_address_t, const uint8_t *, size_t, bool, bool) {
+    code = Error::Unsupported;
+    return 0;
 }
 
 extern "C" bool fixtureInstallTrainingRate(size_t index, mach_vm_address_t base, size_t size,
                                             void *controller, uint32_t panelMask) {
     KernelPatcher patcher {};
     xe = {};
-    xe.tglActive = true;
+    framebuffer.loadIndex = index;
+    xe.currentFramebuffer = &framebuffer;
+    xe.tglRequested = xe.tglActive = true;
     xe.xeProfile.family = XELP::Family::TigerLake;
     xe.tglObservationController = controller;
     xe.firmwarePorts.status = XELP::VBT::Status::Valid;
@@ -44,19 +67,11 @@ extern "C" bool fixtureInstallTrainingRate(size_t index, mach_vm_address_t base,
     for (unsigned ddi=0; ddi<2; ++ddi)
         xe.firmwarePorts.port[ddi].type = (panelMask & (1U << ddi)) ? 0x1004 : 0x14;
     XE::callbackXE = &xe;
+    if (!xe.processKextFull(patcher,index,base,size))
+        return false;
 #ifdef TRAINING_RATE_BASELINE
-    // These are the three relevant entries of the predecessor's
-    // processKextFull connection/AUX registration. The wrappers are the
-    // predecessor's full production object.
-    KernelPatcher::RouteRequest routes[] {
-        {"__ZN14AppleIntelPort12linkTrainingEP18AGDCDPPortConfig_t", XE::wrapTGLPortTraining, xe.orgTGLPortTraining},
-        {"__ZN14AppleIntelPort7readAUXEjPvj", XE::wrapTGLReadAUX, xe.orgTGLReadAUX},
-        {"__ZN14AppleIntelPort8writeAUXEjPvj", XE::wrapTGLWriteAUX, xe.orgTGLWriteAUX}
-    };
-    patcher.routeMultiple(index,routes,3,base,size);
     return false;
 #else
-    xe.processTGLPathObservations(patcher,index,base,size);
     return xe.tglTrainingRateReady;
 #endif
 }

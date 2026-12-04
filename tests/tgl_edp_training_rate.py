@@ -27,6 +27,13 @@ LINK_CONFIG = '__ZN14AppleIntelPort13setLinkConfigEP18AGDCDPLinkConfig_t'
 LANES = '__ZN14AppleIntelPort21setupOptimalLaneCountEPK29IODetailedTimingInformationV2j'
 CLOCK = '__ZN31AppleIntelFramebufferController12enableClocksEP14AppleIntelPortS1_P11ClockParams'
 CONTROL = '__ZN31AppleIntelRegisterAccessManager14ReadRegister32Em'
+OBSERVATIONS = {
+    INFO, READ, WRITE, TRAIN,
+    '__ZN31AppleIntelFramebufferController9LightUpDPEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2',
+    '__ZN31AppleIntelFramebufferController11LightUpTMDSEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2',
+    '__ZN31AppleIntelFramebufferController14disableDisplayEP21AppleIntelFramebufferP21AppleIntelDisplayPathh',
+    '__ZN31AppleIntelFramebufferController10enablePipeEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2',
+}
 BANK_WIDTH = 0x100
 BANK_LANES = 0x101
 SELECT = 0x115
@@ -72,7 +79,7 @@ def absolute_jump(target):
 
 
 class Replay:
-    def __init__(self, product_path, donor_path, installation='normal', baseline=False):
+    def __init__(self, product_path, donor_path, installation='normal', baseline=False, panel_mask=1):
         self.product, self.native = Image(product_path), Image(donor_path)
         self.callbacks_error = None
         self.platform = bytearray(0x800)
@@ -101,14 +108,20 @@ class Replay:
         bindings['___stack_chk_guard'] = C.addressof(self.guard)
         for key in ('_kprintf', '_lilu_os_log', '_lilu_os_log_dbg', '_IOLog', '_IODelay', '_IOSleep'):
             bindings[key] = self.callback(None, (), lambda: None)
+        for key in ('_IOSimpleLockAlloc', '_IORecursiveLockAlloc', '_IOLockAlloc'):
+            bindings[key] = self.callback(PTR, (), lambda: None)
+        time_pointer = C.POINTER(U64)
+        bindings['_clock_get_uptime'] = self.callback(None,(time_pointer,),lambda out: out.__setitem__(0,1))
+        bindings['_absolutetime_to_nanoseconds'] = self.callback(
+            None,(U64,time_pointer),lambda value,out: out.__setitem__(0,value))
         bindings['_current_thread'] = self.callback(PTR, (), lambda: 0x12340)
         bindings['_PE_parse_boot_argn'] = self.callback(C.c_bool, (), lambda: False)
         bindings['__ZN15IORegistryEntry15getRegistryRootEv'] = self.callback(
             PTR, (), lambda: C.addressof(self.registry))
         bindings['_fixtureLookup'] = self.callback(U64, (C.c_size_t, C.c_char_p),
-            lambda _, name: native.base + native.symbols[name.decode()] if name.decode() in native.symbols else 0)
+            lambda _, name: native.ptr(name.decode()) if name.decode() in OBSERVATIONS else 0)
         bindings['_fixtureRoute'] = self.callback(
-            C.c_bool, (C.c_size_t, C.c_char_p, U64, C.POINTER(U64), U64, C.c_size_t, C.c_size_t),
+            C.c_bool, (C.c_size_t, C.c_char_p, U64, C.POINTER(U64), U64, C.c_size_t, C.c_size_t, C.c_bool),
             self.route)
         product.link(bindings=bindings)
         native.link(bindings=bindings)
@@ -140,10 +153,14 @@ class Replay:
             # Keep the call opcode, arguments and locations intact. Change only
             # the resolved callee at the fast training write.
             put(native.mem,0x1c82a,native.symbols[READ]-0x1c82e,'i')
+        if installation == 'retarget-counter':
+            # An unrelated RIP-relative counter in the clock decision has
+            # moved to a different writable word in the donor's data range.
+            put(native.mem,0x6d525,native.symbols['_gController']+8-0x6d529,'i')
         install = product.function('_fixtureInstallTrainingRate',C.c_bool,C.c_size_t,U64,C.c_size_t,PTR,U32)
-        ready = install(17,native.base,len(native.mem),self.addr(self.controller),1)
+        ready = install(17,native.base,len(native.mem),self.addr(self.controller),panel_mask)
         self.check_callbacks()
-        assert ready == (installation == 'normal' and not baseline), ('production route',self.installed,self.blocked)
+        assert ready == (installation not in ('wrong-callee','no-probe-route') and not baseline), ('production route',self.installed,self.blocked)
         assert all(symbol in self.installed for symbol in (READ,WRITE,TRAIN)), self.installed
         self.probe = native.function(INFO,U32,PTR)
         self.set_config = native.function(LINK_CONFIG,U32,PTR,PTR)
@@ -171,11 +188,14 @@ class Replay:
         if self.callbacks_error:
             raise self.callbacks_error
 
-    def route(self, index, symbol, replacement, original, base, size, count):
+    def route(self, index, symbol, replacement, original, base, size, count, short_only):
         name = symbol.decode()
         assert index == 17 and base == self.native.base and size == len(self.native.mem)
+        if name not in OBSERVATIONS:
+            return False
         self.installed.append(name)
-        if name == INFO and (self.baseline or self.installation == 'no-probe-route'):
+        if name == INFO and (self.baseline or self.installation == 'no-probe-route' or
+                             (self.installation == 'far-route' and short_only)):
             self.blocked.append(name)
             return False
         if name not in (INFO,READ,WRITE,TRAIN):
@@ -235,7 +255,7 @@ class Replay:
         return value
 
     def prepare(self, table, *, legacy=0, ddi=0, lanes=2, cap=0, ext=None, stale=0,
-                old_selector=0xa5, alternate_reset=True, edp_revision=3):
+                old_selector=0xa5, alternate_reset=True, edp_revision=3, board_rate=False):
         # The donor's capability-valid bit starts clear on a new port object.
         self.port, self.config = bytearray(0x800), bytearray(0x40)
         self.platform[0xf8] = cap
@@ -251,6 +271,7 @@ class Replay:
         self.sink[BANK_WIDTH] = stale
         self.sink[SELECT] = old_selector
         put(self.config,0,ddi,'I')
+        self.config[0x15] = int(board_rate)
         put(self.port,0x548,self.addr(self.config))
         put(self.port,0x578,C.addressof(self.access))
         put(self.port,0x120,ddi,'I')
@@ -318,10 +339,13 @@ SPARSE = (8100,12150,27000)
 def expect_link(replay, table, line_rate, index, lanes, **opts):
     port = replay.prepare(table,**opts.get('caps',{}))
     assert replay.probe(port) == 0, 'valid panel capability selection failed'
-    code, planned_lanes, symbol_hz = replay.source(port,opts.get('request'))
+    code, planned_lanes, symbol_hz = replay.source(port,opts.get('request'),bpp=opts.get('bpp',24))
     assert (code*270000,planned_lanes,symbol_hz) == (line_rate,lanes,line_rate*100), (
         'native source plan rate/lane mismatch',code,planned_lanes,symbol_hz,line_rate,lanes)
     assert replay.baud() == line_rate, ('programmed transmitter rate mismatch',replay.mmio)
+    if 'training_table' in opts:
+        table = opts['training_table']
+        replay.sink[0x10:0x20] = struct.pack('<8H',*table,*([0]*(8-len(table))))
     replay.aux.clear()
     phase = opts.get('phase_result',0)
     fast = opts.get('fast',False)
@@ -345,7 +369,10 @@ def run_cases(product, donor):
     expect_link(replay,SHARP,5400000,7,1,fast=True,caps={'old_selector':0xa0})
     expect_link(replay,SPARSE,5400000,2,1,caps={'alternate_reset':False},phase_result=PHASE_ERROR)
     expect_link(replay,SPARSE,1620000,0,2,request=0x06)
+    expect_link(replay,SPARSE,5400000,7,1,training_table=SHARP)
     expect_link(replay,SHARP,2700000,3,2,caps={'cap':0x40})
+    expect_link(replay,SHARP,3240000,4,2,caps={'board_rate':True},bpp=30)
+    expect_link(replay,(16200,),3240000,0,2)
     expect_link(replay,SHARP,5400000,7,1,caps={'legacy':0x14,'ext':0})
     expect_link(replay,(8100,40500),8100000,1,1)
 
@@ -391,7 +418,17 @@ def run_cases(product, donor):
         expected = AUX_ERROR if fault in ('read','write') else IO_ERROR if fault == 'readback' else UNSUPPORTED
         assert result == expected and replay.native_branch is None, (fault,hex(result),replay.aux)
         assert not any(op == 'W' for op,_,_ in replay.aux) or fault in ('write','readback'), (fault,replay.aux)
-    print('PASS invalid rate/lane/source and AUX failures stopped before native training')
+    replay.bad_readback = replay.after_write = False
+    replay.aux.clear()
+    assert replay.run_training(port) == 0
+    assert replay.native_branch == ('normal',0) and replay.sink[SELECT]&7 == 2
+    print('PASS invalid rate/lane/source and AUX failures stopped before native training; retry committed')
+
+    expect_link(Replay(product,donor,installation='far-route',panel_mask=2),
+                DELL,2700000,3,2,caps={'ddi':1})
+    expect_link(Replay(product,donor,installation='retarget-counter'),
+                SHARP,5400000,7,1)
+    print('PASS DDI B panel, route with no rel32 reach, and relocated instrumentation counter')
 
     for condition in ('wrong-callee','no-probe-route'):
         negative = Replay(product,donor,installation=condition)

@@ -794,7 +794,6 @@ private:
 	mach_vm_address_t orgTGLDPCDInfo {};
 	uintptr_t tglTrainingCapsCallers[3] {}, tglTrainingRateWriters[2] {};
 	bool tglTrainingRateReady {};
-	void processTGLPathObservations(KernelPatcher &,size_t,mach_vm_address_t,size_t);
 	bool processTGLTrainingRate(KernelPatcher &,size_t,mach_vm_address_t,size_t);
 	unsigned tglTrainingPanel(void *port) const;
 	static uint32_t wrapTGLDPCDInfo(void *port);

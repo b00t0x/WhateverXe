@@ -50,9 +50,9 @@ struct RateTable {
         return (uint32_t(bytes[2 * slot + 1]) << 8 | bytes[2 * slot]) * 200U;
     }
     int slotFor(uint32_t donorCode) const {
-        // Both native TX programming and the TGL Combo signal policy
-        // accept these codes. The current-mode decoder has a different set.
-        if (donorCode != 0x06 && donorCode != 0x0a && donorCode != 0x14 && donorCode != 0x1e)
+        // Native SST lane and PLL programming accept these codes. At
+        // 3.24 Gbit/s WEX delegates signal levels to the donor.
+        if (donorCode != 0x06 && donorCode != 0x0a && donorCode != 0x0c && donorCode != 0x14 && donorCode != 0x1e)
             return -1;
         for (unsigned slot = 0; slot < rateSlots; ++slot) {
             const auto lineKbit = lineKbitPerSecond(slot);
@@ -64,7 +64,7 @@ struct RateTable {
         return -1;
     }
     uint8_t highestCode(uint8_t ceiling) const {
-        constexpr uint8_t codes[] {0x1e, 0x14, 0x0a, 0x06};
+        constexpr uint8_t codes[] {0x1e, 0x14, 0x0c, 0x0a, 0x06};
         for (auto code : codes)
             if (code <= ceiling && slotFor(code) >= 0)
                 return code;
