@@ -195,6 +195,13 @@ int main(int argc,char **argv) {
     assert(returned[1]==existing[1] && returned[12]==0x01800040 && returned[16]==18);
     assert(Display13FBMemory::field<uint64_t>(fb,0x4358)==540000000);
 
+    // Change only the inactive dither target on the live stream. The donor
+    // compares against the old target, while the partial copy must use RGB8.
+    registers[0x70030]=0x01000000;
+    memcpy(returned,desired,sizeof(returned));
+    assert(XE::keepTGLBootLink(ctl,fb,path,returned,&timing,nullptr));
+    assert(returned[12]==0x01800000 && returned[16]==18);
+
     // Logical mode information can change while the owned pipe and raster
     // stay constant. A changed raster must still go to the full modeset.
     put(fb,0x4250,0x80002000U);

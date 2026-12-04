@@ -31,7 +31,9 @@ Timing, PLL, M/N and AUX values supplied by the fixture are synthetic.
 The fixed donor also compares a same-depth RGB8 request whose planned
 PIPE_MISC differs from the running stream. With the argument, an equivalent
 physical mode can retain the link after a dither enable change and a new
-logical mode record. A real raster or refresh change, receiver lane loss,
+logical mode record. If dithering is disabled, the native compare ignores
+a stale target through the proposed plan while the partial copy records
+the live value. A real raster or refresh change, receiver lane loss,
 native forced modeset, HDR, DSC or VSC still goes to the native full modeset.
 Explicit stop and invalidation retire the boot handoff.
 The one-lane HBR input preserves the standard `0x0a` case observed on Tiger Lake.

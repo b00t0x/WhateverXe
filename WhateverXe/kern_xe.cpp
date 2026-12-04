@@ -18635,8 +18635,17 @@ bool XE::keepTGLBootLink(void *controller, void *fb, void *path, void *params,
     uint32_t plan[0xf0/4];
     memcpy(plan,params,sizeof(plan));
     if (!TGLEDPHandoff::propose(live,sink,timing,plan)) return finish(6);
-    if (FunctionCast(wrapTGLRetainedMode,self->orgTGLRetainedMode)(controller,fb,path,plan,timing,scaler))
-        return finish(7);
+    // paramsFbCompare compares the dither target even with dithering disabled.
+    // Use the cached target for that comparison only. The partial modeset
+    // copies the plan to the path, so publish the currently programmed value.
+    const auto livePipeMisc = plan[12];
+    const auto cachedPipeMisc = field<uint32_t>(path,0x128+0x30);
+    constexpr uint32_t ditherEnable = 0x10, ditherTarget = 0xe0;
+    if (!((livePipeMisc | cachedPipeMisc) & ditherEnable))
+        plan[12] = (livePipeMisc & ~ditherTarget) | (cachedPipeMisc & ditherTarget);
+    const bool full = FunctionCast(wrapTGLRetainedMode,self->orgTGLRetainedMode)(controller,fb,path,plan,timing,scaler);
+    plan[12] = livePipeMisc;
+    if (full) return finish(7);
     if (!readSink(confirmed) || sink.symbolKHz != confirmed.symbolKHz ||
         sink.enhanced != confirmed.enhanced || sink.alternateReset != confirmed.alternateReset ||
         !readSource(rechecked) || live.pipeMisc != rechecked.pipeMisc) return finish(8);
