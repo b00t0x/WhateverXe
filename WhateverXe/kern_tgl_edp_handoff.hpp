@@ -53,13 +53,20 @@ template<class Read> bool capture(Read read, unsigned pipe, Stream &s) {
         s.linkN && !(s.linkN & 0xff000000);
 }
 
-// Restrict the alternative to the same SDR mode, same lane count and port,
-// and a depth promotion. The original timing and the full-mode plan remain
-// owned by the donor. It gets the last word on the normalized partial plan.
+// PIPE_MISC dithering can change during donor setup without changing the
+// physical link. Use the current value when constructing the partial plan.
+inline bool sameLink(Stream live, const Stream &firmware) {
+    live.pipeMisc = firmware.pipeMisc;
+    return !memcmp(&live, &firmware, sizeof(live));
+}
+
+// Keep the same SDR mode, lane count and port, at the requested depth or
+// during a depth promotion. The donor still decides whether the resulting
+// plan can be applied through its partial modeset.
 inline bool propose(const Stream &stream, const Receiver &sink, const void *timing, uint32_t *plan) {
     const unsigned depth = (stream.func >> 20) & 7, desired = (plan[1] >> 20) & 7;
     const unsigned bpc[] = {8,10,6}, enc[] = {2,4,1}, msa[] = {0x20,0x40,0};
-    if (depth > 2 || desired > 2 || bpc[depth] >= bpc[desired] ||
+    if (depth > 2 || desired > 2 || bpc[depth] > bpc[desired] ||
         ((stream.func ^ plan[1]) & ~0x700000U) || field<uint16_t>(timing,0x88) != 1 ||
         field<uint16_t>(timing,0x8a) != enc[desired] || field<uint16_t>(timing,0x8e) > 1 ||
         field<uint32_t>(timing,0x84) || field<uint16_t>(timing,0x90) || (plan[3] & 0xc006) ||

@@ -28,8 +28,12 @@ TL156MDMP01 record and on the alternative plan for the retained link with
 `-wex-tgl-edp-keep`. Without that argument, an 8 bpc boot mode must allow
 the native initial and repeated 10 bpc request without changing its plan.
 Timing, PLL, M/N and AUX values supplied by the fixture are synthetic.
-Checks cover source changes, receiver lane loss, native forced modesets,
-HDR, DSC, VSC, refresh changes and retirement at the next mode or stop.
+The fixed donor also compares a same-depth RGB8 request whose planned
+PIPE_MISC differs from the running stream. With the argument, an equivalent
+physical mode can retain the link after a dither enable change and a new
+logical mode record. A real raster or refresh change, receiver lane loss,
+native forced modeset, HDR, DSC or VSC still goes to the native full modeset.
+Explicit stop and invalidation retire the boot handoff.
 The one-lane HBR input preserves the standard `0x0a` case observed on Tiger Lake.
 The physical takeover and subsequent scanout require a separate hardware run.
 

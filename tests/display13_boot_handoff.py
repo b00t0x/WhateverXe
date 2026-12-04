@@ -46,6 +46,7 @@ void IORecursiveLockLock(IORecursiveLock *lock) { ++lock->depth; }
 void IORecursiveLockUnlock(IORecursiveLock *lock) { assert(lock->depth); --lock->depth; }
 void *current_thread() { static int thread; return &thread; }
 void IODelay(unsigned us) { assert(us==8); }
+void endTGLBootMode(void *) {} // no boot capture in this fixture
 '''+base
 base=base.replace('return regs.at(reg);','return regs[reg];')
 base=base.replace('struct OSObject {','std::map<const void *,unsigned> objectSizes;\nstruct OSObject {').replace(
@@ -69,7 +70,7 @@ base=base.replace('struct XE {','''struct XE {
  static void wrapTGLRegisterWrite(void*,unsigned long,uint32_t);
  static uint32_t tglPanelDepthPort(void *p){return Display13FBMemory::field<uint32_t>(p,0x120);}
  static bool tglDPSSTMode(unsigned,unsigned){assert(false);return false;}
- static bool selectTGLBootDepth(bool full,void*,void*,void*,void*,const void*,void*){return full;}
+ static bool keepTGLBootLink(void*,void*,void*,void*,const void*,void*){return false;}
  bool display13FramingReady=true;
  static bool wrapBootModeCompare(void*,void*,void*,void*,const void*,void*);
  static bool prepareDisplay13RGBMode(void*,void*,void*,uint32_t*,const void*,bool);

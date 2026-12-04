@@ -53,9 +53,7 @@ enum TGLBootPhase : unsigned { Unseen, Available, Checking, Retained, Finished }
 struct TGLBootPanel {
     Display13Handoff::Stream firmware {};
     unsigned phase {};
-    void *fb {}, *path {};
-    uint32_t mode {};
-    IODetailedTimingInformationV2 request {};
+    void *path {}, *port {};
 };
 TGLBootPanel tglBootPanels[4];
 // A healthy firmware link alone does not justify suppressing a native
@@ -18590,61 +18588,59 @@ uint32_t XE::wrapTGLGMBus(void *controller, uint32_t bus, uint32_t speed, void *
 	return result;
 }
 
-bool XE::selectTGLBootDepth(bool update, void *controller, void *fb, void *path, void *params,
-                            const void *timing, void *scaler) {
+bool XE::keepTGLBootLink(void *controller, void *fb, void *path, void *params,
+                        const void *timing, void *scaler) {
     using Display13FBMemory::field;
     auto self = callbackXE;
     if (!fb || !path || !timing || !params || !controller || controller != self->tglObservationController ||
-        field<void *>(fb,0x1d0) != controller) return update;
+        field<void *>(fb,0x1d0) != controller) return false;
     const auto pipe = field<uint32_t>(path,0x3640);
-    if (pipe >= 4) return update;
+    if (pipe >= 4) return false;
     auto &boot = tglBootPanels[pipe];
     unsigned phase = __atomic_load_n(&boot.phase,__ATOMIC_ACQUIRE);
-    if (phase == Finished || phase == Unseen) return update;
+    if (phase == Finished || phase == Unseen) return false;
     if (phase == Checking || !__atomic_compare_exchange_n(&boot.phase,&phase,Checking,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
         endTGLBootMode(path);
-        return update;
+        return false;
     }
-    const auto mode = field<uint32_t>(fb,0x4250);
     void *port = field<void *>(path,0x3648);
     const auto ddi = tglPanelDepthPort(port);
     const auto wanted = static_cast<uint32_t *>(params);
-    uint32_t record[] = {pipe, phase, uint32_t(update), boot.firmware.func, wanted[1], 0};
+    uint32_t record[] = {pipe, phase, 1, boot.firmware.func, wanted[1], 0};
     const auto finish = [&](unsigned reason) {
         __atomic_store_n(&boot.phase,Finished,__ATOMIC_RELEASE);
         record[5]=reason;
         IORegistryEntry::getRegistryRoot()->setProperty("TGLBootDepthEnd",record,sizeof(record));
-        return update;
+        return false;
     };
-    if (!update || ddi > 1 || ((boot.firmware.func >> 27) & 15) != ddi+1 ||
-        !self->orgTGLReadAUX || (phase == Retained && (boot.fb != fb || boot.path != path ||
-        boot.mode != mode || memcmp(&boot.request,timing,sizeof(boot.request))))) return finish(1);
-    // A request which needs no depth promotion has no bootstrap alternative.
-    if (!((wanted[1] ^ boot.firmware.func) & 0x700000)) return finish(2);
+    if (ddi > 1 || ((boot.firmware.func >> 27) & 15) != ddi+1 || !self->orgTGLReadAUX ||
+        (phase == Retained && (boot.path != path || boot.port != port))) return finish(1);
     auto access = field<void *>(controller,0xc40);
     if (!access) return finish(3);
     const auto read = [&](uint32_t reg) {
         return FunctionCast(wrapTGLRegisterRead,self->orgTGLRegisterRead)(access,reg);
     };
-    const auto sameSource = [&] {
-        Display13Handoff::Stream live {};
-        return TGLEDPHandoff::capture(read,pipe,live) && !memcmp(&boot.firmware,&live,sizeof(live)) &&
+    const auto readSource = [&](Display13Handoff::Stream &live) {
+        return TGLEDPHandoff::capture(read,pipe,live) && TGLEDPHandoff::sameLink(live,boot.firmware) &&
             !(read(0x60410+pipe*0x1000) & 0xc006);
     };
-    if (!sameSource()) return finish(4);
+    Display13Handoff::Stream live {}, rechecked {};
+    if (!readSource(live)) return finish(4);
     const auto aux = [&](uint32_t reg,void *out,uint32_t size) {return !wrapTGLReadAUX(port,reg,out,size);};
     Display13Handoff::Receiver sink {}, confirmed {};
-    if (!Display13Handoff::receiver(aux,boot.firmware.lanes(),true,sink)) return finish(5);
+    const auto readSink = [&](Display13Handoff::Receiver &receiver) {
+        return Display13Handoff::receiver(aux,live.lanes(),true,receiver,live.symbolKHz);
+    };
+    if (!readSink(sink)) return finish(5);
     uint32_t plan[0xf0/4];
     memcpy(plan,params,sizeof(plan));
-    if (!TGLEDPHandoff::propose(boot.firmware,sink,timing,plan)) return finish(6);
+    if (!TGLEDPHandoff::propose(live,sink,timing,plan)) return finish(6);
     if (FunctionCast(wrapTGLRetainedMode,self->orgTGLRetainedMode)(controller,fb,path,plan,timing,scaler))
         return finish(7);
-    if (!Display13Handoff::receiver(aux,boot.firmware.lanes(),true,confirmed) ||
-        sink.symbolKHz != confirmed.symbolKHz || sink.enhanced != confirmed.enhanced ||
-        sink.alternateReset != confirmed.alternateReset || !sameSource()) return finish(8);
-    boot.fb=fb; boot.path=path; boot.mode=mode;
-    memcpy(&boot.request,timing,sizeof(boot.request));
+    if (!readSink(confirmed) || sink.symbolKHz != confirmed.symbolKHz ||
+        sink.enhanced != confirmed.enhanced || sink.alternateReset != confirmed.alternateReset ||
+        !readSource(rechecked) || live.pipeMisc != rechecked.pipeMisc) return finish(8);
+    boot.path=path; boot.port=port;
     unsigned checking=Checking;
     if (!__atomic_compare_exchange_n(&boot.phase,&checking,Retained,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))
         return finish(9);
@@ -18663,7 +18659,7 @@ bool XE::selectTGLBootDepth(bool update, void *controller, void *fb, void *path,
     memcpy(params,plan,sizeof(plan));
     record[5]=10;
     IORegistryEntry::getRegistryRoot()->setProperty("TGLBootDepthKept",record,sizeof(record));
-    return false;
+    return true;
 }
 
 // hwSetMode copies CRTCParams into the path on a partial update, without
@@ -18682,10 +18678,12 @@ bool XE::wrapTGLRetainedMode(void *controller, void *fb, void *path, void *param
     auto mode=static_cast<uint32_t *>(params);
     if (rgb) prepareDisplay12RGBMode(controller,path,mode,false);
     const bool update=native(controller,fb,path,params,timing,scaler);
-    if (update) return selectTGLBootDepth(true,controller,fb,path,params,timing,scaler);
-    // A native partial decision also ends any bootstrap alternative.
-    selectTGLBootDepth(false,controller,fb,path,params,timing,scaler);
-    return rgb && prepareDisplay12RGBMode(controller,path,mode,true);
+    if (update) return !keepTGLBootLink(controller,fb,path,params,timing,scaler);
+    // A successful native partial update leaves the firmware link eligible.
+    // A forced retrain must end the handoff even before the native stop.
+    const bool retrain = rgb && prepareDisplay12RGBMode(controller,path,mode,true);
+    if (!rgb || retrain) endTGLBootMode(path);
+    return retrain;
 }
 
 // Translate the native request before comparison. Only the retained phase

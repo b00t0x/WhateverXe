@@ -26,7 +26,7 @@ struct XE {
     // This fixture exercises boot adoption's publication boundary. The
     // retained-depth suite exercises the actual register transaction.
     static bool prepareDisplay12RGBMode(void*,void*,uint32_t*,bool) {return fault==13;}
-    static bool selectTGLBootDepth(bool,void*,void*,void*,void*,const void*,void*);
+    static bool keepTGLBootLink(void*,void*,void*,void*,const void*,void*);
 } self,*callbackXE=&self;
 #define FunctionCast(fn,p) (p)
 // PRODUCTION_DECISION
@@ -116,7 +116,7 @@ int main(int argc,char **argv) {
         if(fault==13)plan[3]=1;
         uint32_t old[60];memcpy(old,plan,sizeof(plan));
         assert(self.orgTGLRetainedMode(ctl,fb,path,plan,&timing,nullptr));
-        bool full=XE::selectTGLBootDepth(true,ctl,fb,path,plan,&timing,nullptr);
+        bool full=!XE::keepTGLBootLink(ctl,fb,path,plan,&timing,nullptr);
         bool eligible=fault==0 || fault==7 || l13;
         assert(full!=eligible);
         if(full) {
@@ -127,11 +127,11 @@ int main(int argc,char **argv) {
         assert(plan[14]==(l13?1U:6U) && plan[15]==(l13?3U:5U) &&
                plan[16]==(l13?3U:27U) && plan[17]==(l13?4U:40U));
         memcpy(plan,old,sizeof(plan));
-        assert(!XE::selectTGLBootDepth(true,ctl,fb,path,plan,&timing,nullptr));
+        assert(XE::keepTGLBootLink(ctl,fb,path,plan,&timing,nullptr));
         assert(Display13FBMemory::field<uint64_t>(fb,0x4358)==(l13?270000000:540000000));
-        if(fault==0)invalidateTGLBootPanels();else put(fb,0x4250,1U);
+        if(fault==0)invalidateTGLBootPanels();else timing.pixelClock += 1000000;
         memcpy(plan,old,sizeof(plan));
-        assert(XE::selectTGLBootDepth(true,ctl,fb,path,plan,&timing,nullptr) && !memcmp(old,plan,sizeof(plan)));
+        assert(!XE::keepTGLBootLink(ctl,fb,path,plan,&timing,nullptr) && !memcmp(old,plan,sizeof(plan)));
     }
     if (!donor) return 0;
     fault=0;
@@ -174,7 +174,35 @@ int main(int argc,char **argv) {
     for (unsigned attempt=0; attempt<2; ++attempt) {
         memcpy(returned,desired,sizeof(returned));
         bool full=self.orgTGLRetainedMode(ctl,fb,path,returned,&timing,nullptr);
-        assert(full && XE::selectTGLBootDepth(full,ctl,fb,path,returned,&timing,nullptr));
+        assert(full && !XE::keepTGLBootLink(ctl,fb,path,returned,&timing,nullptr));
         assert(!memcmp(returned,desired,sizeof(returned)));
     }
+
+    // A stale but disabled dither target may have been copied from the GOP.
+    // It can differ from the donor plan even when both links are RGB8.
+    existing[12]=0x01000040;
+    memcpy(path+0x128,existing,sizeof(existing));
+    desired[1]=existing[1];
+    timing.bitsPerColorComponent=2;
+    registers[0x70030]=0x01000050;
+    bootArgument="-wex-tgl-edp-keep";
+    captureTGLBootPanels([](auto r){return reg(nullptr,r);});
+    registers[0x70030]=existing[12];
+
+    memcpy(returned,desired,sizeof(returned));
+    assert(self.orgTGLRetainedMode(ctl,fb,path,returned,&timing,nullptr));
+    assert(XE::keepTGLBootLink(ctl,fb,path,returned,&timing,nullptr));
+    assert(returned[1]==existing[1] && returned[12]==0x01800040 && returned[16]==18);
+    assert(Display13FBMemory::field<uint64_t>(fb,0x4358)==540000000);
+
+    // Logical mode information can change while the owned pipe and raster
+    // stay constant. A changed raster must still go to the full modeset.
+    put(fb,0x4250,0x80002000U);
+    ++timing.horizontalScaledInset;
+    memcpy(returned,desired,sizeof(returned));
+    assert(XE::keepTGLBootLink(ctl,fb,path,returned,&timing,nullptr));
+    ++desired[4];
+    memcpy(returned,desired,sizeof(returned));
+    assert(!XE::keepTGLBootLink(ctl,fb,path,returned,&timing,nullptr));
+    assert(!memcmp(returned,desired,sizeof(returned)));
 }
