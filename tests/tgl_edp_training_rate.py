@@ -399,6 +399,18 @@ def run_cases(product, donor):
             assert result == 0 and replay.port[0x0f] == 6, 'native cap included a slot after the terminator'
         else:
             assert result == UNSUPPORTED and replay.port[0x0f] == 0, ('unsupported panel advertised',result)
+    for reg in (0x700,0x10):
+        port = replay.prepare(DELL,alternate_reset=False)
+        replay.fail = ('R',reg)
+        assert replay.probe(port) == AUX_ERROR and replay.port[0x115] == 1, ('optional probe failure',reg,replay.aux)
+        replay.fail = None
+        replay.aux.clear()
+        assert replay.probe(port) == 0 and ('R',reg,1 if reg == 0x700 else 16) in replay.aux, (
+            'cached native probe did not recover after AUX failure',reg,replay.aux)
+        assert replay.source(port) == (0x0a,2,270000000)
+        assert replay.run_training(port) == 0 and replay.sink[SELECT]&7 == 3
+    print('PASS cached native probe retries a failed eDP revision or rate-table read')
+
     for fault in ('missing-rate','lane-overflow','source-mismatch','read','write','readback'):
         port = replay.prepare(SPARSE)
         assert replay.probe(port) == 0

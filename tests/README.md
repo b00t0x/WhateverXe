@@ -50,7 +50,7 @@ table](https://github.com/b00t0x/WhateverXe/issues/21#issuecomment-6779684998)
 and [Sharp table](https://github.com/b00t0x/WhateverXe/issues/154) supply
 the slot and line-rate expectations. Rate admission, shifted slots, a lower
 explicit native request, the board's 3.24 Gbit/s mode, extended caps, legacy
-eDP, external DP, AUX failure/retry and an unqualified donor call target are
+eDP, external DP, AUX probe and training failures/retries and an unqualified donor call target are
 covered. The installer also runs with the short route placement unavailable
 and with an unrelated profiling counter moved.
 The end of the replay supplies the result after the native link setup write.

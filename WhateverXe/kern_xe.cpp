@@ -20998,7 +20998,7 @@ struct TGLPanelRateState {
     void *controller {}, *port {};
     EDPTrainingRate::Capabilities base {}, extended {}, sink {};
     uint8_t edpRevision {};
-    bool probing {}, committed {}, mismatched {};
+    bool probing {}, edpRevisionKnown {}, committed {}, mismatched {};
     uint8_t donorCode {}, laneByte {};
 } tglPanelRates[2];
 
@@ -21053,6 +21053,7 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
         slot.port = port;
         slot.controller = controller;
         slot.edpRevision = 0;
+        slot.edpRevisionKnown = false;
         slot.base = slot.extended = slot.sink = {};
     }
     slot.probing = !cached;
@@ -21075,6 +21076,14 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
     RateTable rates;
     auto &donorMax = static_cast<uint8_t *>(port)[NativePort::maxRateCode];
     donorMax = 0;
+    // The donor can cache the capability block even when its 0x700 read
+    // failed. Retry that missing input independently of its cache.
+    if (!slot.edpRevisionKnown) {
+        const auto error = wrapTGLReadAUX(port,edpRevision,&slot.edpRevision,1);
+        if (error)
+            return error;
+        slot.edpRevisionKnown = true;
+    }
     if (slot.edpRevision < 3 || slot.edpRevision == 0xff || !validLanes(slot.sink.maxLanes))
         return uint32_t(kIOReturnUnsupported);
     const auto read = wrapTGLReadAUX(port,supportedLinkRates,rates.bytes,sizeof(rates.bytes));
@@ -21098,8 +21107,10 @@ void XE::captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uin
         slot->base.capture(bytes);
     if (caller == self->tglTrainingCapsCallers[1] && address == EDPTrainingRate::extendedReceiverCaps && length == 16)
         slot->extended.capture(bytes);
-    if (caller == self->tglTrainingCapsCallers[2] && address == EDPTrainingRate::edpRevision && length == 1)
+    if (caller == self->tglTrainingCapsCallers[2] && address == EDPTrainingRate::edpRevision && length == 1) {
         slot->edpRevision = bytes[0];
+        slot->edpRevisionKnown = true;
+    }
 }
 
 bool XE::committedTGLPanelRate(void *port,uintptr_t caller,uint32_t address,const void *data,uint32_t length,uint32_t &result) {
@@ -21141,7 +21152,7 @@ uint32_t XE::trainTGLPanel(void *port,void *request) {
     const auto enhanced = field<uint8_t>(port,NativePort::enhancedFraming);
     const auto donorMax = field<uint8_t>(port,NativePort::maxRateCode);
     const auto clockCode = field<uint8_t>(port,NativePort::clockUsesPlan) ? donorCode : donorMax;
-    if (slot.edpRevision < 3 || slot.edpRevision == 0xff || !validLanes(lanes) ||
+    if (!slot.edpRevisionKnown || slot.edpRevision < 3 || slot.edpRevision == 0xff || !validLanes(lanes) ||
         !validLanes(slot.sink.maxLanes) || lanes > slot.sink.maxLanes || enhanced > 1 ||
         donorCode > donorMax || donorCode != clockCode)
         return uint32_t(kIOReturnUnsupported);
