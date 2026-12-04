@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""Replay the release-compiled TGL route, original probe, source PLL and training writes."""
+import argparse
+import ctypes as C
+import hashlib
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+from native_macho import Image, get, put
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT/'WhateverXe/kern_xe.cpp'
+DONORS = {
+    '1b9f425f46c2a833e3c819b1efc6b7be2f52eac80390f699f37b339d1134129f',
+    '115a4616e862228a8c82df6e52ba41ac02b9750f116352ff3575aadcc950888e',
+    'c004fc1ac9ee4157e2e12736f40fa6639bde025a279326beeb9dd48c9b445731',
+}
+INFO = '__ZN14AppleIntelPort11getDPCDInfoEv'
+READ = '__ZN14AppleIntelPort7readAUXEjPvj'
+WRITE = '__ZN14AppleIntelPort8writeAUXEjPvj'
+TRAIN = '__ZN14AppleIntelPort12linkTrainingEP18AGDCDPPortConfig_t'
+SETUP = '__ZN14AppleIntelPort9setupPortEv'
+LINK_CONFIG = '__ZN14AppleIntelPort13setLinkConfigEP18AGDCDPLinkConfig_t'
+LANES = '__ZN14AppleIntelPort21setupOptimalLaneCountEPK29IODetailedTimingInformationV2j'
+CLOCK = '__ZN31AppleIntelFramebufferController12enableClocksEP14AppleIntelPortS1_P11ClockParams'
+CONTROL = '__ZN31AppleIntelRegisterAccessManager14ReadRegister32Em'
+BANK_WIDTH = 0x100
+BANK_LANES = 0x101
+SELECT = 0x115
+IO_ERROR = 0xe00002ca
+AUX_ERROR = 0xe00002d6
+UNSUPPORTED = 0xe00002c7
+PHASE_ERROR = 0xe00002bc
+PTR, U32, U64 = C.c_void_p, C.c_uint32, C.c_uint64
+
+
+def build_product(out, source, *, baseline=False):
+    sys.path.insert(0, str(ROOT/'tools'))
+    from build import compile_targets
+
+    (out/'WhateverXe').mkdir(parents=True)
+    sdk = (ROOT/'MacKernelSDK').resolve()
+    lilu = (ROOT/'Lilu.kext/Contents/Resources').resolve()
+    _, _, commands = next(compile_targets(sdk, lilu, out, release=True))
+    _, obj, command = next(record for record in commands if record[0] == SOURCE)
+    fixture = ROOT/'tests/tgl_edp_training_rate_fixture.cpp'
+    fixture_obj = out/'fixture.o'
+    if baseline:
+        command = [('-I'+str(source.parent)) if arg == '-I'+str(SOURCE.parent) else arg for arg in command]
+        command += ['-DTRAINING_RATE_BASELINE']
+    for cmd in (
+        [source if arg == SOURCE else arg for arg in command],
+        [fixture if arg == SOURCE else fixture_obj if arg == obj else arg for arg in command] +
+        ['-fno-access-control'],
+    ):
+        result = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        if result.returncode:
+            sys.stderr.write(result.stderr)
+            result.check_returncode()
+    image = out/'production'
+    subprocess.run(['xcrun', 'ld', '-arch', 'x86_64', '-kext', '-undefined', 'dynamic_lookup',
+                    '-no_fixup_chains', '-macos_version_min', '10.6', '-o', image, obj, fixture_obj],
+                   check=True)
+    return image
+
+
+def absolute_jump(target):
+    return b'\xff\x25\0\0\0\0' + struct.pack('<Q', target)
+
+
+class Replay:
+    def __init__(self, product_path, donor_path, installation='normal', baseline=False):
+        self.product, self.native = Image(product_path), Image(donor_path)
+        self.callbacks_error = None
+        self.platform = bytearray(0x800)
+        self.controller = bytearray(0x2000)
+        self.access = C.c_uint64()
+        self.path = C.c_uint64()
+        self.guard = C.c_uint64(0x1234)
+        self.registers = {}
+        self.installed = []
+        self.blocked = []
+        self.mmio = []
+        self.phase_result = 0
+        self.installation = installation
+        self.baseline = baseline
+        self.native_branch = None
+        self.aux = []
+        self.sink = bytearray(0x2300)
+        self.config, self.port = bytearray(0x40), bytearray(0x800)
+
+        product, native = self.product, self.native
+        libc = C.CDLL(None)
+        bindings = {name: C.cast(getattr(libc, name[1:]), PTR).value for name in
+                    ('_memcmp', '_memset', '_memcpy', '_bzero', '_bcmp', '_snprintf')}
+        bindings['___bzero'] = bindings['_bzero']
+        bindings['___memcpy_chk'] = C.cast(libc.memcpy, PTR).value
+        bindings['___stack_chk_guard'] = C.addressof(self.guard)
+        for key in ('_kprintf', '_lilu_os_log', '_lilu_os_log_dbg', '_IOLog', '_IODelay', '_IOSleep'):
+            bindings[key] = self.callback(None, (), lambda: None)
+        bindings['_current_thread'] = self.callback(PTR, (), lambda: 0x12340)
+        bindings['_PE_parse_boot_argn'] = self.callback(C.c_bool, (), lambda: False)
+        bindings['__ZN15IORegistryEntry15getRegistryRootEv'] = self.callback(
+            PTR, (), lambda: C.addressof(self.registry))
+        bindings['_fixtureLookup'] = self.callback(U64, (C.c_size_t, C.c_char_p),
+            lambda _, name: native.base + native.symbols[name.decode()] if name.decode() in native.symbols else 0)
+        bindings['_fixtureRoute'] = self.callback(
+            C.c_bool, (C.c_size_t, C.c_char_p, U64, C.POINTER(U64), U64, C.c_size_t, C.c_size_t),
+            self.route)
+        product.link(bindings=bindings)
+        native.link(bindings=bindings)
+        self.aux_read = self.callback(U32, (PTR, U32, PTR, U32), self.read_aux)
+        self.aux_write = self.callback(U32, (PTR, U32, PTR, U32), self.write_aux)
+        self.access_methods = (U64 * 64)()
+        self.access_methods[0x130//8] = self.callback(None, (PTR, U64, U32), self.write_mmio)
+        self.access.value = C.addressof(self.access_methods)
+        put(self.controller,0xc40,C.addressof(self.access))
+        put(self.controller,0xd40,self.addr(self.platform))
+        put(native.mem,native.symbols['_gController'],self.addr(self.controller))
+        native.override(CONTROL,self.callback(U32,(PTR,U64),self.read_mmio))
+        native.override('__ZN31AppleIntelFramebufferController14hwWriteMailboxEjjb',
+                        self.callback(U32,(),lambda: 0))
+        native.override('__ZN14AppleIntelPort18enablePowerWellDDIEv',
+                        self.callback(None,(),lambda: None))
+        native.override('__ZN31AppleIntelFramebufferController21calculateVoltageLevelEv',
+                        self.callback(U32,(),lambda: 0))
+        native.override('__ZN21AppleIntelDisplayPath18getFirstPathByPortEP14AppleIntelPort',
+                        self.callback(PTR,(PTR,),lambda _: C.addressof(self.path)))
+
+        property_slot = product.function('_fixturePropertySlot',C.c_size_t,C.c_bool)
+        self.methods = (U64 * 256)()
+        self.methods[property_slot(False)] = self.callback(C.c_bool,(PTR,C.c_char_p,C.c_bool),lambda *_: True)
+        self.methods[property_slot(True)] = self.callback(C.c_bool,(PTR,C.c_char_p,U64,C.c_uint),lambda *_: True)
+        self.registry = U64(C.addressof(self.methods))
+
+        if installation == 'wrong-callee':
+            # Keep the call opcode, arguments and locations intact. Change only
+            # the resolved callee at the fast training write.
+            put(native.mem,0x1c82a,native.symbols[READ]-0x1c82e,'i')
+        install = product.function('_fixtureInstallTrainingRate',C.c_bool,C.c_size_t,U64,C.c_size_t,PTR,U32)
+        ready = install(17,native.base,len(native.mem),self.addr(self.controller),1)
+        self.check_callbacks()
+        assert ready == (installation == 'normal' and not baseline), ('production route',self.installed,self.blocked)
+        assert all(symbol in self.installed for symbol in (READ,WRITE,TRAIN)), self.installed
+        self.probe = native.function(INFO,U32,PTR)
+        self.set_config = native.function(LINK_CONFIG,U32,PTR,PTR)
+        self.setup = native.function(SETUP,U32,PTR)
+        self.compute_lanes = native.function(LANES,U32,PTR,PTR,U32)
+        self.enable_clock = native.function(CLOCK,None,PTR,PTR,PTR,PTR)
+        self.train = native.function(TRAIN,U32,PTR,PTR)
+        self.raw_read = native.function(READ,U32,PTR,U32,PTR,U32)
+
+    @staticmethod
+    def addr(buffer):
+        return C.addressof(C.c_char.from_buffer(buffer))
+
+    def callback(self, result, args, body):
+        def record(*values):
+            try:
+                return body(*values)
+            except Exception as error:
+                if self.callbacks_error is None:
+                    self.callbacks_error = error
+                return None if result is None else 0
+        return self.product.callback(result,args,record)
+
+    def check_callbacks(self):
+        if self.callbacks_error:
+            raise self.callbacks_error
+
+    def route(self, index, symbol, replacement, original, base, size, count):
+        name = symbol.decode()
+        assert index == 17 and base == self.native.base and size == len(self.native.mem)
+        self.installed.append(name)
+        if name == INFO and (self.baseline or self.installation == 'no-probe-route'):
+            self.blocked.append(name)
+            return False
+        if name not in (INFO,READ,WRITE,TRAIN):
+            # Unused lifecycle entries are out of the replay.
+            return True
+        if name in (READ,WRITE):
+            original[0] = self.aux_read if name == READ else self.aux_write
+        else:
+            offset = self.native.symbols[name]
+            length = 20 if name == INFO else 17
+            site = self.native.thunk
+            self.native.thunk += 48
+            self.native.mem[site:site+length] = self.native.mem[offset:offset+length]
+            jump = absolute_jump(self.native.base+offset+length)
+            self.native.mem[site+length:site+length+len(jump)] = jump
+            original[0] = self.native.base+site
+        offset = self.native.symbols[name]
+        jump = absolute_jump(replacement)
+        self.native.mem[offset:offset+len(jump)] = jump
+        return True
+
+    def read_aux(self, port, reg, data, length):
+        assert port == self.addr(self.port) and 0 < length <= 16 and reg+length <= len(self.sink)
+        self.aux.append(('R',reg,length))
+        if ('R',reg) == self.fail and not self.after_write:
+            return AUX_ERROR
+        value = bytes(self.sink[reg:reg+length])
+        if self.bad_readback and reg == SELECT and self.after_write:
+            value = bytes([value[0] ^ 1])
+        C.memmove(data,value,length)
+        return 0
+
+    def write_aux(self, port, reg, data, length):
+        assert port == self.addr(self.port) and 0 < length <= 16 and reg+length <= len(self.sink)
+        value = C.string_at(data,length)
+        self.aux.append(('W',reg,value))
+        self.after_write = True
+        if ('W',reg) == self.fail:
+            return AUX_ERROR
+        # eDP 1.4x ignores LINK_RATE_SET when legacy bandwidth is nonzero.
+        if reg != SELECT or not self.sink[BANK_WIDTH]:
+            self.sink[reg:reg+length] = value
+        return 0
+
+    def write_mmio(self, _, reg, value):
+        self.mmio.append((reg,value))
+        self.registers[reg] = value
+
+    def read_mmio(self, _, reg):
+        value = self.registers.get(reg,0)
+        # Supply a locked clock after its native enable request.
+        if reg in (0x46010,0x46014):
+            if value & 0x08000000:
+                value |= 0x04000000
+            if value & 0x80000000:
+                value |= 0x40000000
+        return value
+
+    def prepare(self, table, *, legacy=0, ddi=0, lanes=2, cap=0, ext=None, stale=0,
+                old_selector=0xa5, alternate_reset=True, edp_revision=3):
+        # The donor's capability-valid bit starts clear on a new port object.
+        self.port, self.config = bytearray(0x800), bytearray(0x40)
+        self.platform[0xf8] = cap
+        self.sink[:] = bytes(len(self.sink))
+        self.sink[:4] = bytes([0x14,legacy,0xc0 | lanes,0x41])
+        self.sink[13] = 8 if alternate_reset else 0
+        if ext is not None:
+            self.sink[14] = 0x80
+            self.sink[0x2200:0x2210] = self.sink[:16]
+            self.sink[0x2201] = ext
+        self.sink[0x10:0x20] = struct.pack('<8H',*table,*([0]*(8-len(table))))
+        self.sink[0x700] = edp_revision
+        self.sink[BANK_WIDTH] = stale
+        self.sink[SELECT] = old_selector
+        put(self.config,0,ddi,'I')
+        put(self.port,0x548,self.addr(self.config))
+        put(self.port,0x578,C.addressof(self.access))
+        put(self.port,0x120,ddi,'I')
+        self.aux.clear()
+        self.mmio.clear()
+        self.registers.clear()
+        self.fail, self.bad_readback, self.after_write = None, False, False
+        self.native_branch = None
+        self.phase_result = 0
+        return self.addr(self.port)
+
+    def source(self, port, requested=None, *, timing_hz=148500000, bpp=24, lane_count=2):
+        if requested is not None:
+            config = bytearray(0x40)
+            config[2] = requested
+            config[0xb] = lane_count
+            assert self.set_config(port,self.addr(config)) == 0
+        self.setup(port)
+        if requested is None:
+            timing = bytearray(0x100)
+            put(timing,0x28,timing_hz)
+            self.compute_lanes(port,self.addr(timing),bpp)
+        clock_params = bytearray(0x80)
+        self.enable_clock(self.addr(self.controller),port,0,self.addr(clock_params))
+        self.check_callbacks()
+        return (get(self.port,0x128), get(self.port,0x124), get(self.port,0x140,'Q'))
+
+    def run_training(self, port, *, fast=False, phase_result=0):
+        self.phase_result = phase_result
+        # Keep the exact native normal/fast prefixes and their AUX calls. End
+        # after that call using the donor's own unwind. At this boundary the
+        # hardware clock recovery and channel equalization have not executed.
+        self.port[0x14] = int(fast)
+        self.platform[0xf8] = (self.platform[0xf8] & ~1) | int(not fast)
+        for label, at, end in [('normal',0x1bc2f,0x1c71d),('fast',0x1c82e,0x1cc4b)]:
+            hook = self.callback(U32,(U32,),lambda code, branch=label: self.leave_training(branch,code))
+            target = self.native.jump(hook)
+            instructions = b'\x89\xc7\xe8' + struct.pack('<i',target-(self.native.base+at+7))
+            instructions += b'\xe9' + struct.pack('<i',end-(at+12))
+            self.native.mem[at:at+len(instructions)] = instructions
+        result = self.train(port,0)
+        self.check_callbacks()
+        return result
+
+    def leave_training(self, branch, aux_result):
+        self.native_branch = (branch, aux_result)
+        return self.phase_result if branch == 'normal' else 0
+
+    def baud(self):
+        # The native donor's controller reference selection is 24 MHz. Read
+        # the raw register operands before WEX's existing address relocation.
+        divider = 0x164000 if 0x164000 in self.registers else 0x164080
+        cfg0, cfg1 = self.registers[divider],self.registers[divider+4]
+        p = {1:2,2:3,4:5,8:7}[(cfg1>>2)&15]
+        k = {1:1,2:2,4:3}[(cfg1>>6)&7]
+        q = (cfg1>>10)&255 if cfg1&0x200 else 1
+        return round(24000*((cfg0&1023)+((cfg0>>10)&32767)/32768)/(5*p*q*k))*10
+
+
+DELL = (8100,10800,12150,13500)
+SHARP = (8100,10800,12150,13500,16200,18900,21600,27000)
+SPARSE = (8100,12150,27000)
+
+
+def expect_link(replay, table, line_rate, index, lanes, **opts):
+    port = replay.prepare(table,**opts.get('caps',{}))
+    assert replay.probe(port) == 0, 'valid panel capability selection failed'
+    code, planned_lanes, symbol_hz = replay.source(port,opts.get('request'))
+    assert (code*270000,planned_lanes,symbol_hz) == (line_rate,lanes,line_rate*100), (
+        'native source plan rate/lane mismatch',code,planned_lanes,symbol_hz,line_rate,lanes)
+    assert replay.baud() == line_rate, ('programmed transmitter rate mismatch',replay.mmio)
+    replay.aux.clear()
+    phase = opts.get('phase_result',0)
+    fast = opts.get('fast',False)
+    assert replay.run_training(port,fast=fast,phase_result=phase) == phase
+    assert replay.native_branch == ('fast' if fast else 'normal',0), replay.native_branch
+    assert (replay.sink[SELECT]&7) == index, ('sink selected wrong rate table slot',replay.aux)
+    assert replay.sink[BANK_WIDTH] == 0 and replay.sink[BANK_LANES]&31 == lanes, (
+        'sink bandwidth or lanes did not match the source',replay.aux)
+    assert not any(reg == BANK_WIDTH and value[0] for _,reg,value in replay.aux if isinstance(value,bytes)), (
+        'legacy bandwidth write escaped after optional negotiation',replay.aux)
+    # A raw observer neither obtains capabilities from the active selector nor
+    # receives a substituted current rate.
+    result = C.c_uint8()
+    assert replay.raw_read(port,BANK_WIDTH,C.addressof(result),1) == 0 and result.value == 0
+    print(f'PASS source/sink {line_rate} kbit/s x{lanes}: slot {index}, {replay.native_branch[0]}, result {phase:#x}')
+
+
+def run_cases(product, donor):
+    replay = Replay(product,donor)
+    expect_link(replay,DELL,2700000,3,2,caps={'stale':0x14,'old_selector':0xa3})
+    expect_link(replay,SHARP,5400000,7,1,fast=True,caps={'old_selector':0xa0})
+    expect_link(replay,SPARSE,5400000,2,1,caps={'alternate_reset':False},phase_result=PHASE_ERROR)
+    expect_link(replay,SPARSE,1620000,0,2,request=0x06)
+    expect_link(replay,SHARP,2700000,3,2,caps={'cap':0x40})
+    expect_link(replay,SHARP,5400000,7,1,caps={'legacy':0x14,'ext':0})
+    expect_link(replay,(8100,40500),8100000,1,1)
+
+    for opts in ({'legacy':0x14},{'ext':0x14},{'legacy':0x14,'ddi':1}):
+        port = replay.prepare(SHARP,**opts)
+        assert replay.probe(port) == 0
+        replay.source(port)
+        replay.aux.clear()
+        assert replay.run_training(port) == 0
+        assert replay.aux == [('W',BANK_WIDTH,b'\x14\x81')], ('legacy path changed',replay.aux)
+    port = replay.prepare(SHARP,ddi=1)
+    replay.probe(port)
+    replay.source(port)
+    replay.aux.clear()
+    replay.run_training(port)
+    assert len(replay.aux) == 1 and replay.aux[0][:2] == ('W',BANK_WIDTH), replay.aux
+    print('PASS existing legacy eDP, extended legacy caps and external DP bypass')
+
+    for table, opts in (((10800,12150),{}), ((8100,0,27000),{'cap':0x40}),
+                        (SHARP,{'edp_revision':2})):
+        port = replay.prepare(table,**opts)
+        result = replay.probe(port)
+        if table == (8100,0,27000):
+            assert result == 0 and replay.port[0x0f] == 6, 'native cap included a slot after the terminator'
+        else:
+            assert result == UNSUPPORTED and replay.port[0x0f] == 0, ('unsupported panel advertised',result)
+    for fault in ('missing-rate','lane-overflow','source-mismatch','read','write','readback'):
+        port = replay.prepare(SPARSE)
+        assert replay.probe(port) == 0
+        replay.source(port,0x0a if fault == 'missing-rate' else None)
+        if fault == 'lane-overflow':
+            put(replay.port,0x124,4,'I')
+        if fault == 'source-mismatch':
+            replay.port[0x114] = 0
+            put(replay.port,0x128,6,'I')
+        if fault == 'read':
+            replay.fail = ('R',0x10)
+        if fault == 'write':
+            replay.fail = ('W',SELECT)
+        replay.bad_readback = fault == 'readback'
+        replay.aux.clear()
+        result = replay.run_training(port)
+        expected = AUX_ERROR if fault in ('read','write') else IO_ERROR if fault == 'readback' else UNSUPPORTED
+        assert result == expected and replay.native_branch is None, (fault,hex(result),replay.aux)
+        assert not any(op == 'W' for op,_,_ in replay.aux) or fault in ('write','readback'), (fault,replay.aux)
+    print('PASS invalid rate/lane/source and AUX failures stopped before native training')
+
+    for condition in ('wrong-callee','no-probe-route'):
+        negative = Replay(product,donor,installation=condition)
+        port = negative.prepare(SHARP,legacy=0x14)
+        assert negative.probe(port) == 0
+        negative.source(port)
+        negative.aux.clear()
+        # Do not execute a deliberately corrupted fast writer.
+        assert negative.run_training(port) == 0
+        assert negative.aux == [('W',BANK_WIDTH,b'\x14\x81')]
+    print('PASS rejected or unavailable adapters preserve the otherwise valid legacy route')
+
+
+def run_predecessor(product, donor):
+    old = Replay(product,donor,baseline=True)
+    for alternate_reset, code, selector in ((False,0,0xa5),(True,0x14,0xa5)):
+        port = old.prepare(SHARP,alternate_reset=alternate_reset)
+        assert old.probe(port) == 0
+        observed_code = old.source(port)[0]
+        assert observed_code == code and any(reg == 0x164000 for reg,_ in old.mmio) == bool(code)
+        old.run_training(port)
+        assert old.aux[-1][0:2] == ('W',BANK_WIDTH) and old.sink[SELECT] == selector
+        assert old.aux[-1][2][0] == code
+        print(f'OBSERVED predecessor selected {code:#04x}, legacy BW write {old.aux[-1][2].hex()}, selector remained {selector:#04x}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('donor',type=Path)
+    parser.add_argument('--source',type=Path,default=SOURCE)
+    parser.add_argument('--baseline-source',type=Path,help='optional kern_xe.cpp from the common-base checkout')
+    args = parser.parse_args()
+    assert hashlib.sha256(args.donor.read_bytes()).hexdigest() in DONORS, 'unqualified framebuffer donor'
+    with tempfile.TemporaryDirectory(prefix='wex-edp-training-') as tmp:
+        run_cases(build_product(Path(tmp)/'candidate',args.source.resolve()),args.donor)
+        if args.baseline_source:
+            run_predecessor(build_product(Path(tmp)/'predecessor',args.baseline_source.resolve(),baseline=True),args.donor)
+
+
+if __name__ == '__main__':
+    main()

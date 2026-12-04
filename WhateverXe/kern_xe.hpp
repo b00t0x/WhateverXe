@@ -791,6 +791,17 @@ private:
 	mach_vm_address_t orgTGLPortTraining {}, orgTGLPathLookup {}, orgTGLFreePath {};
 	mach_vm_address_t orgTGLLightUpDP {}, orgTGLDisableDisplay {}, orgTGLEnablePipe {};
 	mach_vm_address_t orgTGLReadAUX {}, orgTGLWriteAUX {}, orgTGLI2CAUX {};
+	mach_vm_address_t orgTGLDPCDInfo {};
+	uintptr_t tglTrainingCapsCallers[3] {}, tglTrainingRateWriters[2] {};
+	bool tglTrainingRateReady {};
+	void processTGLPathObservations(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+	bool processTGLTrainingRate(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+	unsigned tglTrainingPanel(void *port) const;
+	static uint32_t wrapTGLDPCDInfo(void *port);
+	static void captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uint32_t length,uintptr_t caller);
+	static bool committedTGLPanelRate(void *port,uintptr_t caller,uint32_t address,const void *data,uint32_t length,uint32_t &result);
+	static uint32_t trainTGLPanel(void *port,void *request);
+
 	bool tglBootstrapAUXReady {};
 	static uint32_t wrapTGLPortTraining(void *port, void *request);
 	static void *wrapTGLPathLookup(void *port);

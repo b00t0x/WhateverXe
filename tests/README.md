@@ -39,6 +39,23 @@ Explicit stop and invalidation retire the boot handoff.
 The one-lane HBR input preserves the standard `0x0a` case observed on Tiger Lake.
 The physical takeover and subsequent scanout require a separate hardware run.
 
+The original-framebuffer job `tgl_edp_training_rate_native` compiles the full
+RELEASE translation unit and installs its path/AUX routes in a RAM copy of a
+qualified framebuffer. The original DPCD probe and port/lane setup feed its
+Combo PLL programming and normal or fast training AUX call. The source PLL
+operands are decoded independently. A model of the sink enforces eDP 1.4's
+selector rule while legacy bandwidth is nonzero. The [Latitude 7420
+table](https://github.com/b00t0x/WhateverXe/issues/21#issuecomment-6779684998)
+and [Sharp table](https://github.com/b00t0x/WhateverXe/issues/154) supply
+the slot and line-rate expectations. Rate admission, shifted slots, a lower
+explicit native request, native rate ceilings, extended caps, legacy eDP,
+external DP, AUX failure, and an unqualified donor call target are covered.
+The end of the replay supplies the result after the native link setup write.
+MMIO, Lilu routing, AUX transport and physical training need separate
+observation. An optional `--baseline-source` argument to the standalone
+script compiles the predecessor and exercises its AUX and training routes
+with the same donor and panel inputs.
+
 The `tgl_no_edp` CPU job exercises the actual low-level AUX wrapper for the
 explicit `-wex-no-edp` wiring choice proposed in [issue #218](https://github.com/b00t0x/WhateverXe/issues/218).
 The donor's embedded-panel role (type 2) and existing DP/HDMI role conversion

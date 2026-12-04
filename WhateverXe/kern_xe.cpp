@@ -46,6 +46,7 @@
 #include "kern_alderlake_n_gpu.hpp"
 #include "kern_display13_fb_memory.hpp"
 #include "kern_display13_handoff.hpp"
+#include "kern_edp_training_rate.hpp"
 #include "kern_tgl_edp_handoff.hpp"
 
 namespace {
@@ -13931,36 +13932,7 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRouteActivationObservations", routed);
 				patcher.clearError();
 			}
-			{
-    const bool auxTrial=checkKernelArgument("-wex-tc-aux") && checkKernelArgument("-wex-tc-bootstrap");
-    const uint32_t offsets[] {0x1CC72,0x1CEB0,0x1D2B6};
-    const char *names[] {"__ZN14AppleIntelPort7readAUXEjPvj","__ZN14AppleIntelPort8writeAUXEjPvj","__ZN14AppleIntelPort13runI2COverAUXENS_11AUX_CommandEPjjh"};
-    const uint8_t entries[3][16] {{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec},{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec},{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec}};
-    bool auxKnown=auxTrial && size>=0x1D2C6;
-    if(auxKnown)for(unsigned i=0;i<3;++i){
-     const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,names[i],address,size);
-     auxKnown&=fn==address+offsets[i] && !memcmp(reinterpret_cast<const void *>(address+offsets[i]),entries[i],16);
-    }
-    patcher.clearError();
-				KernelPatcher::RouteRequest observations[] {
-					{"__ZN14AppleIntelPort12linkTrainingEP18AGDCDPPortConfig_t", wrapTGLPortTraining, orgTGLPortTraining},
-					{"__ZN31AppleIntelFramebufferController9LightUpDPEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", wrapTGLLightUpDP, orgTGLLightUpDP},
-					{"__ZN31AppleIntelFramebufferController11LightUpTMDSEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", wrapTGLLightUpTMDS, orgTGLLightUpTMDS},
-					{"__ZN31AppleIntelFramebufferController14disableDisplayEP21AppleIntelFramebufferP21AppleIntelDisplayPathh", wrapTGLDisableDisplay, orgTGLDisableDisplay},
-					{"__ZN31AppleIntelFramebufferController10enablePipeEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", wrapTGLEnablePipe, orgTGLEnablePipe},
-					{"__ZN14AppleIntelPort7readAUXEjPvj", wrapTGLReadAUX, orgTGLReadAUX},
-					{"__ZN14AppleIntelPort8writeAUXEjPvj", wrapTGLWriteAUX, orgTGLWriteAUX}
-				};
-				const bool routed = patcher.routeMultiple(index, observations, arrsize(observations), address, size);
-				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRoutePathObservations", routed);
-				patcher.clearError();
-    if(auxKnown && routed && orgTGLReadAUX && orgTGLWriteAUX){
-     KernelPatcher::RouteRequest route(names[2],wrapTGLI2CAUX,orgTGLI2CAUX);
-     tglBootstrapAUXReady=patcher.routeMultiple(index,&route,1,address,size);
-     patcher.clearError();
-    }
-    IORegistryEntry::getRegistryRoot()->setProperty("TGLBootstrapAUXReady",tglBootstrapAUXReady);
-			}
+			processTGLPathObservations(patcher,index,address,size);
 			{
 				KernelPatcher::RouteRequest observations[] {
 					{"__ZN21AppleIntelFramebuffer20freeDisplayResourcesEv", wrapTGLFreeResources, orgTGLFreeResources},
@@ -19908,7 +19880,7 @@ uint32_t XE::wrapTGLPortTraining(void *port, void *request) {
 	auto caller = __builtin_return_address(0);
 	tglObservePath(port, nullptr, 0, false, 0, request != nullptr, caller);
 	const auto token = tglTrainingScopes.enter(reinterpret_cast<uintptr_t>(current_thread()));
-	const auto r = FunctionCast(wrapTGLPortTraining, callbackXE->orgTGLPortTraining)(port, request);
+	const auto r = trainTGLPanel(port, request);
 	tglTrainingScopes.leave(token);
  tglAUXRecord(port,10,true,r,0,0);
 	SYSLOG("igfx", "TGL330 port-training return result=%x", r);
@@ -20920,6 +20892,301 @@ void XE::wrapTGLEnablePipe(void *controller, void *fb, void *path, const void *t
 	tglObserveScanout(fb, nullptr, 3, true, 0);
 }
 
+void XE::processTGLPathObservations(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+    const bool auxTrial=checkKernelArgument("-wex-tc-aux") && checkKernelArgument("-wex-tc-bootstrap");
+    const uint32_t offsets[] {0x1CC72,0x1CEB0,0x1D2B6};
+    const char *names[] {"__ZN14AppleIntelPort7readAUXEjPvj","__ZN14AppleIntelPort8writeAUXEjPvj","__ZN14AppleIntelPort13runI2COverAUXENS_11AUX_CommandEPjjh"};
+    const uint8_t entries[3][16] {{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec},{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec},{0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec}};
+    bool auxKnown=auxTrial && size>=0x1D2C6;
+    if(auxKnown)for(unsigned i=0;i<3;++i){
+     const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,names[i],address,size);
+     auxKnown&=fn==address+offsets[i] && !memcmp(reinterpret_cast<const void *>(address+offsets[i]),entries[i],16);
+    }
+    patcher.clearError();
+    KernelPatcher::RouteRequest observations[] {
+        {"__ZN14AppleIntelPort12linkTrainingEP18AGDCDPPortConfig_t", wrapTGLPortTraining, orgTGLPortTraining},
+        {"__ZN31AppleIntelFramebufferController9LightUpDPEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", wrapTGLLightUpDP, orgTGLLightUpDP},
+        {"__ZN31AppleIntelFramebufferController11LightUpTMDSEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", wrapTGLLightUpTMDS, orgTGLLightUpTMDS},
+        {"__ZN31AppleIntelFramebufferController14disableDisplayEP21AppleIntelFramebufferP21AppleIntelDisplayPathh", wrapTGLDisableDisplay, orgTGLDisableDisplay},
+        {"__ZN31AppleIntelFramebufferController10enablePipeEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2", wrapTGLEnablePipe, orgTGLEnablePipe},
+        {"__ZN14AppleIntelPort7readAUXEjPvj", wrapTGLReadAUX, orgTGLReadAUX},
+        {"__ZN14AppleIntelPort8writeAUXEjPvj", wrapTGLWriteAUX, orgTGLWriteAUX}
+    };
+    const bool routed = patcher.routeMultiple(index, observations, arrsize(observations), address, size);
+    IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRoutePathObservations", routed);
+    patcher.clearError();
+    tglTrainingRateReady = routed && processTGLTrainingRate(patcher,index,address,size);
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXTGLTrainingRateReady",tglTrainingRateReady);
+    if(auxKnown && routed && orgTGLReadAUX && orgTGLWriteAUX){
+     KernelPatcher::RouteRequest route(names[2],wrapTGLI2CAUX,orgTGLI2CAUX);
+     tglBootstrapAUXReady=patcher.routeMultiple(index,&route,1,address,size);
+     patcher.clearError();
+    }
+    IORegistryEntry::getRegistryRoot()->setProperty("TGLBootstrapAUXReady",tglBootstrapAUXReady);
+}
+
+bool XE::processTGLTrainingRate(KernelPatcher &patcher,size_t index,mach_vm_address_t image,size_t size) {
+    using namespace EDPTrainingRate;
+    if (!tglActive || XELP::displayAdapter(xeProfile.family) != XELP::DisplayAdapter::TGL ||
+        !orgTGLReadAUX || !orgTGLWriteAUX || !orgTGLPortTraining || size < 0x6d320)
+        return false;
+    const char *symbol = "__ZN14AppleIntelPort11getDPCDInfoEv";
+    const auto info = patcher.solveSymbol<mach_vm_address_t>(index,symbol,image,size);
+    const auto read = patcher.solveSymbol<mach_vm_address_t>(index,"__ZN14AppleIntelPort7readAUXEjPvj",image,size);
+    const auto write = patcher.solveSymbol<mach_vm_address_t>(index,"__ZN14AppleIntelPort8writeAUXEjPvj",image,size);
+    patcher.clearError();
+    constexpr uint8_t infoEntry[] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
+    // Verify the capability input, native cache/plan fields, and both
+    // normal and fast training consumers of the committed link parameters.
+    constexpr uint8_t baseArgs[] {0x31,0xf6,0xb9,16,0,0,0};
+    constexpr uint8_t cacheStore[] {0x41,0x88,0x47,0x0f};
+    constexpr uint8_t setupFields[] {0x0f,0xb6,0x43,0x0f,0x89,0x83,0x28,0x01,0,0,
+        0x0f,0xb6,0x43,0x11,0x89,0x83,0x24,0x01,0,0};
+    constexpr uint8_t clockSources[] {0x41,0x80,0xbe,0x14,0x01,0,0,0,0x0f,0x84,0x58,0x01,0,0,
+        0x48,0xff,0x05,0x7f,0x81,0x07,0,0x41,0x8b,0x8e,0x28,0x01,0,0};
+    constexpr uint8_t capabilityClock[] {0x41,0x0f,0xb6,0x4e,0x0f,0x83,0xf9,0x0b};
+    constexpr uint8_t normalFields[] {0x41,0x8a,0x85,0x28,0x01,0,0,0x48,0x8d,0x55,0xca,0x88,0x02,
+        0x41,0x0f,0xb6,0x85,0x1a,0x01,0,0,0x89,0xc1,0xc1,0xe1,7,0x41,0x0b,0x8d,0x24,0x01,0,0};
+    constexpr uint8_t fastFields[] {0x41,0x8a,0x87,0x28,0x01,0,0,0x48,0x8d,0x55,0xde,0x88,0x02,
+        0x41,0x0f,0xb6,0x87,0x1a,0x01,0,0,0x89,0xc1,0xc1,0xe1,7,0x41,0x0b,0x8f,0x24,0x01,0,0};
+    const auto matches = [&](uint32_t offset,const uint8_t *bytes,size_t count) {
+        return !memcmp(reinterpret_cast<const void *>(image+offset),bytes,count);
+    };
+    const auto baseCall = image+0x1df32;
+    if (info != image+0x1de0e || read != image+0x1cc72 || write != image+0x1ceb0 ||
+        !matches(0x1de0e,infoEntry,sizeof(infoEntry)) ||
+        !matches(0x1df2b,baseArgs,sizeof(baseArgs)) ||
+        !XELPCall::targets(reinterpret_cast<const uint8_t *>(baseCall),5,baseCall,read) ||
+        !matches(0x1e230,cacheStore,sizeof(cacheStore)) ||
+        !matches(0x1b686,setupFields,sizeof(setupFields)) ||
+        !matches(0x6d514,clockSources,sizeof(clockSources)) ||
+        !matches(0x6d67a,capabilityClock,sizeof(capabilityClock)) ||
+        !matches(0x1bbf2,normalFields,sizeof(normalFields)) ||
+        !matches(0x1c7f1,fastFields,sizeof(fastFields)))
+        return false;
+    tglTrainingCapsCallers[0] = baseCall+5;
+    tglTrainingCapsCallers[1] = extendedCapsCall.returnAddress(image,read);
+    tglTrainingCapsCallers[2] = edpRevisionCall.returnAddress(image,read);
+    for (unsigned i=0; i<arrsize(trainingWrites); ++i)
+        tglTrainingRateWriters[i] = trainingWrites[i].returnAddress(image,write);
+    if (!tglTrainingCapsCallers[1] || !tglTrainingCapsCallers[2] ||
+        !tglTrainingRateWriters[0] || !tglTrainingRateWriters[1])
+        return false;
+    KernelPatcher::RouteRequest route(symbol,wrapTGLDPCDInfo,orgTGLDPCDInfo);
+    const bool routed = patcher.routeMultipleShort(index,&route,1,image,size);
+    patcher.clearError();
+    return routed && orgTGLDPCDInfo;
+}
+
+unsigned XE::tglTrainingPanel(void *port) const {
+    using Display13FBMemory::field;
+    auto controller = tglObservationController;
+    if (!tglTrainingRateReady || !controller || !port || !firmwarePorts.valid())
+        return 2;
+    const auto config = field<const uint32_t *>(port,0x548);
+    const auto access = field<void *>(port,0x578);
+    if (!config || config[0] >= 2 || config[2] || config[3] || !access ||
+        access != field<void *>(controller,0xc40) || !(firmwarePorts.present & (1U<<config[0])))
+        return 2;
+    const auto &wiring = firmwarePorts.port[config[0]];
+    return wiring.internal() && wiring.dp() && field<void *>(controller,0xd40) ? config[0] : 2;
+}
+
+namespace {
+struct TGLPanelRateState {
+    uintptr_t thread {};
+    void *controller {}, *port {};
+    EDPTrainingRate::Capabilities base {}, extended {}, sink {};
+    uint8_t edpRevision {};
+    bool probing {}, committed {}, mismatched {};
+    uint8_t donorCode {}, laneByte {};
+} tglPanelRates[2];
+
+// The native probe and both training paths synchronously use the same port
+// fields. Protect probe/commit for that DDI without holding an AUX or
+// display lock across an original trampoline.
+class TGLPanelRateScope {
+    TGLPanelRateState *owned {};
+public:
+    explicit TGLPanelRateScope(TGLPanelRateState &slot) {
+        uintptr_t idle = 0;
+        const auto thread = reinterpret_cast<uintptr_t>(current_thread());
+        if (__atomic_compare_exchange_n(&slot.thread,&idle,thread,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))
+            owned = &slot;
+    }
+    ~TGLPanelRateScope() {
+        if (owned) {
+            owned->committed = owned->probing = false;
+            __atomic_store_n(&owned->thread,0,__ATOMIC_RELEASE);
+        }
+    }
+    explicit operator bool() const { return owned; }
+    TGLPanelRateScope(const TGLPanelRateScope &) = delete;
+    TGLPanelRateScope &operator=(const TGLPanelRateScope &) = delete;
+};
+
+TGLPanelRateState *activeTGLPanelRate(void *port) {
+    const auto thread = reinterpret_cast<uintptr_t>(current_thread());
+    for (auto &slot : tglPanelRates)
+        if (__atomic_load_n(&slot.thread,__ATOMIC_RELAXED) == thread && slot.port == port)
+            return &slot;
+    return nullptr;
+}
+}
+
+uint32_t XE::wrapTGLDPCDInfo(void *port) {
+    using namespace EDPTrainingRate;
+    using Display13FBMemory::field;
+    auto self = callbackXE;
+    const auto original = FunctionCast(wrapTGLDPCDInfo,self->orgTGLDPCDInfo);
+    const auto ddi = self->tglTrainingPanel(port);
+    if (ddi >= arrsize(tglPanelRates))
+        return original(port);
+    auto &slot = tglPanelRates[ddi];
+    TGLPanelRateScope scope(slot);
+    if (!scope)
+        return uint32_t(kIOReturnBusy);
+    auto controller = self->tglObservationController;
+    const bool cached = field<uint8_t>(port,NativePort::capsValid) == 1 &&
+        slot.port == port && slot.controller == controller;
+    if (!cached) {
+        slot.port = port;
+        slot.controller = controller;
+        slot.edpRevision = 0;
+        slot.base = slot.extended = slot.sink = {};
+    }
+    slot.probing = !cached;
+    const auto result = original(port);
+    slot.probing = false;
+    if (result || self->tglTrainingPanel(port) != ddi || self->tglObservationController != controller)
+        return result;
+    if (!cached)
+        slot.sink = slot.extended.read && (slot.base.extended || slot.extended.extended) ?
+            slot.extended : slot.base;
+    if (!slot.sink.tableOnly())
+        return result;
+
+    // Keep the donor's board rate limits, then cap at an exact table entry.
+    // The native eDP table conversion rounds and can leave an unusable code
+    // in this field even when MAX_LINK_RATE was zero.
+    const auto config = field<const uint8_t *>(port,0x548);
+    const auto platform = field<const uint8_t *>(controller,0xd40);
+    const uint8_t sourceCeiling = (config[0x15] & 1) ? 0x0c : (platform[0xf8] & 0x40) ? 0x0a : 0x1e;
+    RateTable rates;
+    auto &donorMax = static_cast<uint8_t *>(port)[NativePort::maxRateCode];
+    donorMax = 0;
+    if (slot.edpRevision < 3 || slot.edpRevision == 0xff || !validLanes(slot.sink.maxLanes))
+        return uint32_t(kIOReturnUnsupported);
+    const auto read = wrapTGLReadAUX(port,supportedLinkRates,rates.bytes,sizeof(rates.bytes));
+    if (read)
+        return read;
+    donorMax = rates.highestCode(sourceCeiling);
+    return donorMax ? 0 : uint32_t(kIOReturnUnsupported);
+}
+
+void XE::captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uint32_t length,uintptr_t caller) {
+    auto self = callbackXE;
+    if (!self->tglTrainingRateReady || !data ||
+        (caller != self->tglTrainingCapsCallers[0] && caller != self->tglTrainingCapsCallers[1] &&
+         caller != self->tglTrainingCapsCallers[2]))
+        return;
+    auto slot = activeTGLPanelRate(port);
+    if (!slot || !slot->probing)
+        return;
+    const auto bytes = static_cast<const uint8_t *>(data);
+    if (caller == self->tglTrainingCapsCallers[0] && address == EDPTrainingRate::receiverCaps && length == 16)
+        slot->base.capture(bytes);
+    if (caller == self->tglTrainingCapsCallers[1] && address == EDPTrainingRate::extendedReceiverCaps && length == 16)
+        slot->extended.capture(bytes);
+    if (caller == self->tglTrainingCapsCallers[2] && address == EDPTrainingRate::edpRevision && length == 1)
+        slot->edpRevision = bytes[0];
+}
+
+bool XE::committedTGLPanelRate(void *port,uintptr_t caller,uint32_t address,const void *data,uint32_t length,uint32_t &result) {
+    auto self = callbackXE;
+    if (!self->tglTrainingRateReady ||
+        (caller != self->tglTrainingRateWriters[0] && caller != self->tglTrainingRateWriters[1]))
+        return false;
+    auto slot = activeTGLPanelRate(port);
+    if (!slot || !slot->committed)
+        return false;
+    const auto bytes = static_cast<const uint8_t *>(data);
+    slot->mismatched |= address != EDPTrainingRate::linkBWSet || length != 2 || !data ||
+        bytes[0] != slot->donorCode || bytes[1] != slot->laneByte;
+    result = slot->mismatched ? uint32_t(kIOReturnIOError) : 0;
+    return true;
+}
+
+uint32_t XE::trainTGLPanel(void *port,void *request) {
+    using namespace EDPTrainingRate;
+    using Display13FBMemory::field;
+    auto self = callbackXE;
+    const auto original = FunctionCast(wrapTGLPortTraining,self->orgTGLPortTraining);
+    const auto ddi = self->tglTrainingPanel(port);
+    if (ddi >= arrsize(tglPanelRates))
+        return original(port,request);
+    auto &slot = tglPanelRates[ddi];
+    TGLPanelRateScope scope(slot);
+    if (!scope)
+        return uint32_t(kIOReturnBusy);
+    if (slot.port != port || slot.controller != self->tglObservationController ||
+        field<uint8_t>(port,NativePort::capsValid) != 1 || !slot.sink.tableOnly())
+        return original(port,request);
+
+    // setupPort and the native lane calculation chose these values before
+    // the source was enabled. An explicit native request can use a lower
+    // rate, provided the receiver advertises that exact table entry.
+    const auto donorCode = field<uint32_t>(port,NativePort::plannedRateCode);
+    const auto lanes = field<uint32_t>(port,NativePort::plannedLanes);
+    const auto enhanced = field<uint8_t>(port,NativePort::enhancedFraming);
+    const auto donorMax = field<uint8_t>(port,NativePort::maxRateCode);
+    const auto clockCode = field<uint8_t>(port,NativePort::clockUsesPlan) ? donorCode : donorMax;
+    if (slot.edpRevision < 3 || slot.edpRevision == 0xff || !validLanes(lanes) ||
+        !validLanes(slot.sink.maxLanes) || lanes > slot.sink.maxLanes || enhanced > 1 ||
+        donorCode > donorMax || donorCode != clockCode)
+        return uint32_t(kIOReturnUnsupported);
+    RateTable rates;
+    if (const auto error = wrapTGLReadAUX(port,supportedLinkRates,rates.bytes,sizeof(rates.bytes)))
+        return error;
+    const auto index = rates.slotFor(donorCode);
+    if (index < 0)
+        return uint32_t(kIOReturnUnsupported);
+
+    uint8_t current[2] {}, selection = 0;
+    if (const auto error = wrapTGLReadAUX(port,linkBWSet,current,sizeof(current)))
+        return error;
+    if (const auto error = wrapTGLReadAUX(port,linkRateSet,&selection,1))
+        return error;
+
+    uint8_t config[2] {0,static_cast<uint8_t>(lanes | (enhanced<<7))};
+    // eDP 1.4 ignores the selector while legacy bandwidth is nonzero.
+    // Leave a zero LINK_BW_SET alone, as i915 does, or clear stale legacy
+    // state before selecting the rate. On eDP 1.5 the last method wins.
+    const auto configError = current[0] ? wrapTGLWriteAUX(port,linkBWSet,config,sizeof(config)) :
+        wrapTGLWriteAUX(port,laneCountSet,&config[1],1);
+    if (configError)
+        return configError;
+    selection = (selection & ~rateSelectMask) | static_cast<uint8_t>(index);
+    if (const auto error = wrapTGLWriteAUX(port,linkRateSet,&selection,1))
+        return error;
+    if (const auto error = wrapTGLReadAUX(port,linkRateSet,&selection,1))
+        return error;
+    if (const auto error = wrapTGLReadAUX(port,linkBWSet,current,sizeof(current)))
+        return error;
+    if ((selection & rateSelectMask) != static_cast<unsigned>(index) || current[0] || current[1] != config[1])
+        return uint32_t(kIOReturnIOError);
+
+    // The donor logs a failed normal LINK_BW_SET write and keeps training.
+    // Complete and verify the transaction before entering either path, then
+    // consume only their two proven duplicate writes from this invocation.
+    slot.donorCode = static_cast<uint8_t>(donorCode);
+    slot.laneByte = config[1];
+    slot.mismatched = false;
+    slot.committed = true;
+    const auto result = original(port,request);
+    return slot.mismatched ? uint32_t(kIOReturnIOError) : result;
+}
+
 uint32_t XE::wrapTGLReadAUX(void *port, uint32_t address, void *data, uint32_t length) {
 	auto caller = __builtin_return_address(0);
 	tglDPCDRecord(port, address, data, length, false, false, 0, caller);
@@ -20927,11 +21194,16 @@ uint32_t XE::wrapTGLReadAUX(void *port, uint32_t address, void *data, uint32_t l
 		return FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, address, data, length);
 	});
 	tglDPCDRecord(port, address, data, length, false, true, r, caller);
+	if (!r)
+		captureTGLTrainingCaps(port,address,data,length,reinterpret_cast<uintptr_t>(caller));
 	return r;
 }
 
 uint32_t XE::wrapTGLWriteAUX(void *port, uint32_t address, void *data, uint32_t length) {
 	auto caller = __builtin_return_address(0);
+	uint32_t committed;
+	if (committedTGLPanelRate(port,reinterpret_cast<uintptr_t>(caller),address,data,length,committed))
+		return committed;
 	tglDPCDRecord(port, address, data, length, true, false, 0, caller);
 	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 1, port, [&] {
 		return FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX)(port, address, data, length);
