@@ -255,7 +255,7 @@ class Replay:
         return value
 
     def prepare(self, table, *, legacy=0, ddi=0, lanes=2, cap=0, ext=None, stale=0,
-                old_selector=0xa5, alternate_reset=True, edp_revision=3, board_rate=False):
+                old_selector=0xa5, alternate_reset=True, edp_revision=3, board_rate=False, ext_lanes=None):
         # The donor's capability-valid bit starts clear on a new port object.
         self.port, self.config = bytearray(0x800), bytearray(0x40)
         self.platform[0xf8] = cap
@@ -266,6 +266,8 @@ class Replay:
             self.sink[14] = 0x80
             self.sink[0x2200:0x2210] = self.sink[:16]
             self.sink[0x2201] = ext
+            if ext_lanes is not None:
+                self.sink[0x2202] = 0xc0 | ext_lanes
         self.sink[0x10:0x20] = struct.pack('<8H',*table,*([0]*(8-len(table))))
         self.sink[0x700] = edp_revision
         self.sink[BANK_WIDTH] = stale
@@ -410,6 +412,33 @@ def run_cases(product, donor):
         assert replay.source(port) == (0x0a,2,270000000)
         assert replay.run_training(port) == 0 and replay.sink[SELECT]&7 == 3
     print('PASS cached native probe retries a failed eDP revision or rate-table read')
+
+    for base, extended in ((0x14,0),(0,0x14)):
+        port = replay.prepare(DELL,legacy=base,ext=extended,lanes=4,ext_lanes=2)
+        replay.fail = ('R',0x2200)
+        assert replay.probe(port) == 0 and replay.port[0x11] == 4, ('native base fallback',replay.aux)
+        fallback = (0x14,1,540000000) if base else (0x0a,2,270000000)
+        assert replay.source(port) == fallback
+        replay.fail = None
+        replay.aux.clear()
+        assert replay.probe(port) == 0 and ('R',0x2200,16) in replay.aux and replay.port[0x11] == 2, (
+            'cached native probe did not rebuild extended capabilities',base,extended,replay.aux)
+        plan = (0x14,1,540000000) if extended else (0x0a,2,270000000)
+        assert replay.source(port) == plan and replay.baud() == plan[0]*270000
+        assert replay.run_training(port) == 0
+        expected = (5,0x14) if extended else (3,0)
+        assert (replay.sink[SELECT]&7,replay.sink[BANK_WIDTH]) == expected
+    print('PASS cached base fallback re-probes the extension and switches wire format/lane capability in both directions')
+
+    for reg in (0,0x90):
+        port = replay.prepare(DELL)
+        replay.fail = ('R',reg)
+        assert replay.probe(port) == AUX_ERROR and replay.port[0x115] == 0, ('native probe failure',reg,replay.aux)
+        replay.fail = None
+        assert replay.probe(port) == 0 and replay.source(port) == (0x0a,2,270000000)
+        assert replay.run_training(port) == 0 and replay.sink[SELECT]&7 == 3
+    print('PASS native probe failures remain retryable around the capability reads')
+
 
     for fault in ('missing-rate','lane-overflow','source-mismatch','read','write','readback'):
         port = replay.prepare(SPARSE)

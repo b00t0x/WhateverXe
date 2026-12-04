@@ -20939,6 +20939,8 @@ bool XE::processTGLTrainingRate(KernelPatcher &patcher,size_t index,mach_vm_addr
     // normal and fast training consumers of the committed link parameters.
     constexpr uint8_t baseArgs[] {0x31,0xf6,0xb9,16,0,0,0};
     constexpr uint8_t cacheStore[] {0x41,0x88,0x47,0x0f};
+    constexpr uint8_t cacheTest[] {0x80,0xbf,0x15,0x01,0,0,0,0x74,0x2f};
+    constexpr uint8_t cacheValidStore[] {0x41,0x0f,0x94,0x87,0x15,0x01,0,0};
     constexpr uint8_t setupFields[] {0x0f,0xb6,0x43,0x0f,0x89,0x83,0x28,0x01,0,0,
         0x0f,0xb6,0x43,0x11,0x89,0x83,0x24,0x01,0,0};
     constexpr uint8_t clockSourceBranch[] {0x41,0x80,0xbe,0x14,0x01,0,0,0,0x0f,0x84};
@@ -20957,6 +20959,8 @@ bool XE::processTGLTrainingRate(KernelPatcher &patcher,size_t index,mach_vm_addr
         !matches(0x1df2b,baseArgs,sizeof(baseArgs)) ||
         !XELPCall::targets(reinterpret_cast<const uint8_t *>(baseCall),5,baseCall,read) ||
         !matches(0x1e230,cacheStore,sizeof(cacheStore)) ||
+        !matches(0x1de47,cacheTest,sizeof(cacheTest)) ||
+        !matches(0x1eb27,cacheValidStore,sizeof(cacheValidStore)) ||
         !matches(0x1b686,setupFields,sizeof(setupFields)) ||
         !matches(0x6d514,clockSourceBranch,sizeof(clockSourceBranch)) ||
         XELPCall::relativeTarget(reinterpret_cast<const uint8_t *>(image+0x6d51e),image+0x6d522) != image+0x6d67a ||
@@ -21047,8 +21051,15 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
     if (!scope)
         return uint32_t(kIOReturnBusy);
     auto controller = self->tglObservationController;
-    const bool cached = field<uint8_t>(port,NativePort::capsValid) == 1 &&
-        slot.port == port && slot.controller == controller;
+    auto &nativeCapsValid = static_cast<uint8_t *>(port)[NativePort::capsValid];
+    const bool cacheOwned = nativeCapsValid == 1 && slot.port == port && slot.controller == controller;
+    // A successful base fallback can leave the donor cache marked valid even
+    // though the advertised extension failed. Let the next native probe
+    // rebuild the entire capability state, including its lane limit.
+    const bool refreshCaps = cacheOwned && slot.base.extended && !slot.extended.read;
+    if (refreshCaps)
+        nativeCapsValid = 0;
+    const bool cached = cacheOwned && !refreshCaps;
     if (!cached) {
         slot.port = port;
         slot.controller = controller;
