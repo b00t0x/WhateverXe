@@ -21,7 +21,8 @@ void XE::captureFirmware(IOPCIDevice *pci,const XELP::Profile &profile) {
     // a borrowed DeviceInfo pointer. Never replace a valid early snapshot with
     // a later missing/reclaimed OpRegion, or reuse it for a different device.
     const auto owner=pci->getRegistryEntryID();
-    if(owner && firmwareOwnerID==owner && firmwareFamily==profile.family && firmwarePorts.valid())return;
+    if(owner && firmwareOwnerID==owner && firmwareFamily==profile.family &&
+       (firmwarePorts.valid() || firmwarePorts.isolatedTGLPanelAUX))return;
     firmwarePorts={};firmwareOwnerID=0;
     const uint32_t asls=pci->configRead32(0xFC);
     uint32_t source=0;
@@ -43,6 +44,7 @@ void XE::captureFirmware(IOPCIDevice *pci,const XELP::Profile &profile) {
                         const auto data=reinterpret_cast<const void *>(vbtMap->getVirtualAddress());
                         firmwarePorts=XELP::VBT::parse(data,region.bytes,profile.family,identity);
                         if(firmwarePorts.valid()){source=2;publishBytes(pci,"TGLVBT",data,firmwarePorts.bytes);}
+                        else if(firmwarePorts.isolatedTGLPanelAUX)source=2;
                     }
                     if(vbtMap)vbtMap->release();
                     if(vbtMemory)vbtMemory->release();
@@ -52,6 +54,8 @@ void XE::captureFirmware(IOPCIDevice *pci,const XELP::Profile &profile) {
                     if(embedded.valid()) {
                         firmwarePorts=embedded;source=1;
                         publishBytes(pci,"TGLVBT",bytes+0x400,firmwarePorts.bytes);
+                    } else if(embedded.isolatedTGLPanelAUX && !firmwarePorts.isolatedTGLPanelAUX) {
+                        firmwarePorts=embedded;source=1;
                     } else if(firmwarePorts.status==XELP::VBT::Status::Missing)firmwarePorts=embedded;
                 }
             }
@@ -69,7 +73,7 @@ void XE::captureFirmware(IOPCIDevice *pci,const XELP::Profile &profile) {
     const auto &panel=firmwarePorts.panel;
     uint32_t panelFacts[]={panel.valid,panel.type,panel.ddi,panel.lowSwing,panel.hobl};
     pci->setProperty("WhateverXeFirmwarePanel",panelFacts,sizeof(panelFacts));
-    if(firmwarePorts.valid()){firmwareOwnerID=owner;firmwareFamily=profile.family;}
+    if(source){firmwareOwnerID=owner;firmwareFamily=profile.family;}
     if(checkKernelArgument("-wex-dsi-audit")) {
         // Synchronous audit of the existing copied firmware property. Never
         // retain borrowed sequence pointers, acquire power, or authorize IO.

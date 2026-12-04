@@ -21857,11 +21857,19 @@ void XE::tglComboAUXReference(void *port,bool acquire) {
 	if(*reinterpret_cast<uint32_t *>(p+0x590)!=buffer)return finish(6);
     XELP::Display12SSTRoute route;
     const XELP::Display12SSTRoutes routes{adls?s->adlsWiring.dp:fixed?s->tglComboDPMask:0,0,0};
-	if(acquire && (config[3]!=0 || p[0x117] ||
-        !routes.resolve(ddi,config[2],*reinterpret_cast<uint32_t *>(p+0x550),route) || !route.retainComboAUX() ||
-        !s->firmwarePorts.valid() || !(s->firmwarePorts.present&(1U<<ddi)) ||
-        !s->firmwarePorts.port[ddi].dp() ||
-        (!adls && !fixed && (config[2]!=0 || !s->firmwarePorts.port[ddi].internal()))))return finish(7);
+    if(acquire) {
+        if(config[3]!=0 || p[0x117] ||
+           !routes.resolve(ddi,config[2],*reinterpret_cast<uint32_t *>(p+0x550),route) ||
+           !route.retainComboAUX())return finish(7);
+        const auto &firmware=s->firmwarePorts;
+        const auto &wiring=firmware.port[ddi];
+        const uint32_t bit=1U<<ddi;
+        const bool completeWiring=firmware.valid() && (firmware.present&bit) && wiring.dp() &&
+            (adls || fixed || (route.panel && wiring.internal()));
+        const bool isolatedPanel=!adls && !fixed && route.panel &&
+            *reinterpret_cast<uint32_t *>(p+0x120)==ddi && (firmware.isolatedTGLPanelAUX&bit);
+        if(!completeWiring && !isolatedPanel)return finish(7);
+    }
 	const auto io=wrapTGLRegisterRead(access,0x45454);
 	observed[8]=io;
  if(io==~0U || (io&mask)!=mask)return finish(8);

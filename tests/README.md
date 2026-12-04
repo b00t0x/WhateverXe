@@ -72,6 +72,20 @@ and failure result. Upper native power ownership is unchanged; the original
 `tgl_aux_native_native` and TC-lifetime jobs protect that separate boundary.
 This CPU job does not measure boot delay or physical display behavior.
 
+`tgl_combo_aux_firmware_native` takes a RELEASE WhateverXe binary built from
+the matching source (`--wex-release`) and a qualified framebuffer (`--donor`).
+It runs production OpRegion acquisition and Display12 AUX route registration,
+then invokes the donor's port enable and disable. The model supplies kernel
+mapping and the physical ACK for a powered AUX well. It checks the reference
+before the actual buffer write, AUX availability while the buffer is enabled,
+and balanced release after disable. The BDB General Definitions fields from
+[#251](https://github.com/b00t0x/WhateverXe/issues/251) supply an independent
+route case. An external DDI collision leaves the dedicated eDP AUX usable.
+Collisions on the eDP DDI or AUX itself and a mismatched native DDI do not grant
+the reference. The standalone script accepts paired `--opregion` and `--vbt`
+to replay the original attachment. Panel response and physical display require
+hardware observation.
+
 ## Maintaining test contracts
 
 `tgl_vdenc_cpp` checks legacy AVC VDEnc conversion within a padded native-owned

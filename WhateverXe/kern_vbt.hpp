@@ -28,6 +28,7 @@ struct Ports {
     Status status {Status::Missing};
     uint32_t version {},bytes {},present {},unmapped {},ambiguous {};
     uint32_t checksum {};
+    uint32_t isolatedTGLPanelAUX {}; // Direct Combo eDP AUX routes in a conflicting table.
     struct Panel {
         bool valid {},lowSwing {},hobl {};
         uint32_t type {},ddi {PortCount};
@@ -251,23 +252,45 @@ inline Ports parse(const void *data,size_t length,Family family,const uint8_t *i
     const auto stride=children[4];
     if(stride<38 || stride>64 || (childBytes-5)%stride)return r;
     const uint8_t *records[PortCount] {};uint16_t panelHandle=0;
+    uint32_t conflictingDDIs=0;
+    uint32_t comboAUXClaims[2] {};
+    // VBT AUX selector encodings, indexed by physical Tiger Lake Combo DDI.
+    constexpr uint8_t comboAUXSelector[]={0x40,0x10};
     for(size_t at=5;at<childBytes;at+=stride) {
         const auto c=children+at;const auto type=u16(c+2);
         // Non-digital placeholders have no DVO association. ADL-S firmware
         // includes TV/CRT entries with DVO0 alongside the real digital A.
         if(!(type&2))continue;
         const auto d=ddi(family,c[16]);
+        if(displayAdapter(family)==DisplayAdapter::TGL) {
+            for(unsigned i=0;i<2;++i)
+                if(c[25]==comboAUXSelector[i])comboAUXClaims[i]|=1U<<d;
+        }
         if(d==PortCount){++r.unmapped;continue;}
         if(r.present&(1U<<d)) {
             // Identical wire records carry no competing ownership. Preserve
             // every byte (including the native handle) when deciding equality.
             if(!memcmp(records[d],c,stride))continue;
-            r.status=Status::Conflict;return r;
+            conflictingDDIs|=1U<<d;
+            continue;
         }
         records[d]=c;if((type&0x1004)==0x1004)panelHandle=u16(c);
         auto &q=r.port[d];q.type=type;q.dvo=c[16];q.ddc=c[19];q.aux=c[25];q.flags=c[23];q.capabilities=c[33];q.hdmiPreset=c[7]&31;
         r.present|=1U<<d;
         if(!q.fixedTMDS())r.ambiguous|=1U<<d;
+    }
+    if(conflictingDDIs) {
+        // Whole-board facts still require a consistent table. An eDP AUX
+        // hold can use a unique native Combo DDI and its unshared AUX channel.
+        for(unsigned d=0;d<2;++d) {
+            const uint32_t bit=1U<<d;
+            const auto &q=r.port[d];
+            if((r.present&bit) && !(conflictingDDIs&bit) && q.internal() && q.dp() &&
+               q.aux==comboAUXSelector[d] && comboAUXClaims[d]==bit)
+                r.isolatedTGLPanelAUX|=bit;
+        }
+        r.status=Status::Conflict;
+        return r;
     }
     r.status=Status::Valid;panelFacts(b,bh,bs,r,identity,panelHandle);return r;
 }

@@ -95,6 +95,7 @@ def make_jobs(args, root, output):
     # Replays with additional evidence or a distinct original input. Their
     # dependencies are visible even when these modes cannot be selected yet.
     for name, requirements, values in [
+        ('tgl_combo_aux_firmware',('donor','wex_release'),[args.donor,'--product',args.wex_release]),
         ('tgl_ccs_alignment',('accelerator','ccs_records'),[args.accelerator,args.ccs_records]),
         ('tgl_outer_flush',('accelerator',),[args.accelerator,args.outer_source or root/'WhateverXe/kern_xe.cpp']),
         ('tgl_dkl_signal',('donor','linux_tables'),[args.donor,'--linux-tables',args.linux_tables]),
@@ -175,7 +176,7 @@ def main(argv=None):
     parser.add_argument('--kernel',action='append',default=[],metavar='FAMILY=PATH')
     parser.add_argument('--host',action='append',type=Path,default=[])
     parser.add_argument('--hde-source',type=Path)
-    for option in ['ccs-records','outer-source','linux-tables','pcode-donor']:
+    for option in ['ccs-records','outer-source','linux-tables','pcode-donor','wex-release']:
         parser.add_argument('--'+option,type=Path)
     parser.add_argument('--list',action='store_true',help='list every job and missing input, without running')
     parser.add_argument('--only',action='append',default=[],metavar='GLOB',help='select jobs; repeatable')
@@ -207,7 +208,7 @@ def main(argv=None):
         if not separator or family not in FAMILIES or family in args.kernels or not Path(path).is_file():
             parser.error('expected unique supported FAMILY=existing-kernel path')
         args.kernels[family] = Path(path).resolve()
-    for key in ['donor','accelerator','ioaccel','hde_source','ccs_records','outer_source','linux_tables','pcode_donor']:
+    for key in ['donor','accelerator','ioaccel','hde_source','ccs_records','outer_source','linux_tables','pcode_donor','wex_release']:
         value = getattr(args,key)
         if value:
             if not value.is_file():parser.error('--'+key.replace('_','-')+' requires a file')
