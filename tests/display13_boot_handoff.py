@@ -7,7 +7,8 @@ AUX lease transfer and stop/enable wrappers are production code.
 """
 from pathlib import Path
 import hashlib,re,subprocess,sys,tempfile
-r=Path(__file__).resolve().parents[1];s=(r/'WhateverXe/kern_xe.cpp').read_text()
+from production_source import read_source
+r=Path(__file__).resolve().parents[1];s=read_source(r/'WhateverXe/kern_xe.cpp')
 def fn(sig):return re.search(re.escape(sig)+r'.*?\n\}',s,re.S).group()
 base=(r/'tests/display13_sst_fixture.cpp').read_text().split('int main(')[0]
 base=base.replace('// NATIVE_OBJECTS',(r/'tests/tgl_fb_binding.cpp').read_text().split('int main()')[0].replace('port[0x580]','port[0x2000]'))
@@ -146,13 +147,14 @@ unsigned fault=0,comparisons=0,sinkReads=0;
 constexpr unsigned matchingTableRate=22,mismatchedTableRate=23;
 bool unreadDSC(){return fault>=11 && fault<=21;}
 bool tableRate(){return fault==matchingTableRate || fault==mismatchedTableRate;}
-enum Sink { Supported, Unsupported, Legacy, AlreadyOff };
+enum Sink { Supported, Unsupported, Legacy, AlreadyOff, OffWithPassthrough };
 Sink stoppedSink=Supported;
 unsigned identityFailure=0,optionalReads=0;
 unsigned dscReads=0,dscWrites=0,trains=0,nativeDSCWrites=0;
 uint8_t dscEnable=0;
 bool restarting=false,dscReadFails=false,dscWriteFails=false,downstream=false;
 bool nativeDSCWriteFails=false;
+std::vector<uint32_t> dscAUXReads;
 enum Stage { PanelOn, Clocks, Training, Plane, Scaler, Pipe, Brightness };
 std::vector<Stage> lightStages;
 bool replayCleanup=false;
@@ -163,6 +165,7 @@ uint8_t *donor=nullptr,*accelerator=nullptr;
 uint32_t XE::readDisplay13AUX(void*,uint32_t reg,void *out,uint32_t n) {
  assert(!locked);auto bytes=static_cast<uint8_t*>(out);memset(out,0,n);
  AUXCommand command(replayCleanup);
+ if(restarting)dscAUXReads.push_back(reg);
  switch(reg){
  case 0x100:assert(n==3);++sinkReads;bytes[0]=tableRate()?1:10;bytes[1]=0x84;
   if(fault==1 || fault==14 || (fault==7 && sinkReads>1))bytes[1]=0x82;
@@ -434,7 +437,9 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
  // Keep the AUX read failure from the mode comparison for the unread case.
  restarting=true;identityFailure=optionalReads=0;dscReadFails=unreadDSC();dscWriteFails=false;downstream=false;
  nativeDSCWriteFails=true;nativeDSCWrites=0;
- dscEnable=stoppedSink==Supported?(unreadDSC()?1:3):0;dscReads=dscWrites=trains=0;
+ dscEnable=stoppedSink==Supported?(unreadDSC()?1:3):stoppedSink==OffWithPassthrough?2:0;
+ dscReads=dscWrites=trains=0;
+ dscAUXReads.clear();
  state.orgTGLPathLookup=reinterpret_cast<uintptr_t>(+[](void *port)->OSObject* {
   return static_cast<OSObject *>(firstPath(port));
  });
@@ -457,7 +462,7 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
   map.regs[0x70008]=map.regs[0x60400]=map.regs[0x60540]=0;
   assert(!XE::wrapDisplay13DisablePort(f.port) && !objectRefs.count(f.port));
  }
- // Qualify inherited CMTG at adoption, then vary each register independently.
+ // Vary each stop register independently of the inherited CMTG pair.
  map.regs[0x60404]=map.regs[0x6fa88]=0;
  // A previous owner may leave DSC or CMTG active even with the pipe off.
  for(auto reg:{0x60404U,0x6fa88U,0x78004U}) {
@@ -485,20 +490,32 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
   assert(!dscWrites && !trains && c.bootPanelDSCCheckPending);
   downstream=false;
  }
- if(!ddi && fault==12) {
+ const bool retainedCMTG=!ddi && fault==12;
+ if(retainedCMTG) {
+  assert(c.bootPanelCMTGSecondary);
   map.regs[0x60404]=8;map.regs[0x6fa88]=0x80800000;
   // Even the qualified firmware pair cannot discharge an unknown sink
   // or authorize training while the source DSC block is still active.
   identityFailure=1;
   assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
   identityFailure=0;
+  dscAUXReads.clear();
   map.regs[0x78004]=0x80000000U;
   assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
   map.regs[0x78004]=0;
-  assert(!dscWrites && !trains && c.bootPanelDSCCheckPending);
-  if(stoppedSink==Supported || stoppedSink==AlreadyOff) {
-   assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
-   assert(!dscWrites && !trains && c.bootPanelDSCCheckPending);
+  assert(dscAUXReads.empty() && !dscWrites && !trains && c.bootPanelDSCCheckPending);
+  if(stoppedSink==Supported) {
+   // Both an unreadable enable and known active decompression require the
+   // check to stay pending. Neither may use the stopped-source write paths.
+   for(bool unread:{true,false}) {
+    dscReadFails=unread;
+    dscAUXReads.clear();
+    assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
+    assert((dscAUXReads==std::vector<uint32_t>{0,0x60,0x160}));
+    assert(dscEnable==1 && !dscWrites && !trains && c.bootPanelDSCCheckPending);
+   }
+   dscReadFails=true;
+   optionalReads=dscReads=0;
    map.regs[0x60404]=map.regs[0x6fa88]=0;
   }
  }
@@ -515,9 +532,18 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
   // of the failed pre-stop receiver proof. Optional DSC is never accessed
   // on non-supporting sinks; readable off needs no write either.
   dscReadFails=false;
+  dscAUXReads.clear();
+  const auto before=dscEnable;
   assert(!lightUp());
-  assert(trains==1 && !dscWrites && !c.bootPanelDSCCheckPending);
-  assert(optionalReads==(stoppedSink==AlreadyOff?1U:0U));
+  assert(trains==1 && !dscWrites && dscEnable==before && !c.bootPanelDSCCheckPending);
+  if(stoppedSink==AlreadyOff || stoppedSink==OffWithPassthrough) {
+   assert((dscAUXReads==std::vector<uint32_t>{0,0x60,0x160}));
+   assert(optionalReads==1);
+  } else if(stoppedSink==Unsupported) {
+   assert((dscAUXReads==std::vector<uint32_t>{0,0x60}) && !optionalReads);
+  } else {
+   assert((dscAUXReads==std::vector<uint32_t>{0}) && !optionalReads);
+  }
  } else {
  dscWriteFails=true;
  if(unreadDSC() && ddi==1)nativeDSCWriteFails=false;
@@ -542,9 +568,10 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
  if(donor)assert((lightStages==std::vector<Stage>{PanelOn,Clocks,Training,Plane,Scaler,Pipe,Brightness}));
  assert(c.mainLink[ddi].owner==reinterpret_cast<uintptr_t>(f.port));
  // Duty was discharged once. A later plain training does not repeat checks.
- const auto reads=optionalReads,writes=dscWrites;
+ const auto reads=dscAUXReads.size();
+ const auto writes=dscWrites;
  assert(!XE::wrapDisplay13PortTraining(f.port,nullptr));
- assert(optionalReads==reads && dscWrites==writes);
+ assert(dscAUXReads.size()==reads && dscWrites==writes && trains==2);
  if(donor) {
   nativeStop(f,donor);
   assertStopped(f,map,ddi);
@@ -590,8 +617,9 @@ int main(int argc,char **argv){
   redirect(accelerator,0x7ef0f,0x300000,reinterpret_cast<uintptr_t>(strncmp));
  }
  for(fault=0;fault<=mismatchedTableRate;++fault)for(unsigned ddi:{0U,1U})for(unsigned mode:{0U,1U,3U,4U})for(bool foreign:{false,true})
- for(auto sink:{Supported,Unsupported,Legacy,AlreadyOff}) {
+ for(auto sink:{Supported,Unsupported,Legacy,AlreadyOff,OffWithPassthrough}) {
   if(sink!=Supported && fault!=12 && fault!=0)continue;
+  if(sink==OffWithPassthrough && (ddi!=0 || fault!=12))continue;
   stoppedSink=sink;
   objectRefs.clear();objectSizes.clear();realDisable=nullptr;
   Fixture f(0,0,ddi);Map map;setup(f,map,ddi,0,4,20,true);
@@ -669,6 +697,7 @@ int main(int argc,char **argv){
  assert(!producerReplay); // The dedicated producer case must execute and exit above.
  if(donor)puts("PASS native eDP modeset error unwind through port and Combo clocks, peer preserved, retry succeeds");
  puts("PASS link-loss inputs, non-DSC and unknown sinks, native DSC ownership, fastset and stopped DSC retry; same-address tiling and AUX leases");
+ puts("PASS retained CMTG: train with decompression off and no DSC writes; reject active or unreadable DSC");
  puts("PASS table-selected HBR2 in the boot handoff, with native fallback when the PLL disagrees");
 }
 '''

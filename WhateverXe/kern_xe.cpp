@@ -4838,8 +4838,8 @@ struct Display13FBPowerContext {
     bool bootPanel {};
     OSObject *firmwareLink {}; // Borrowed from the adopted path. Cleared before port stop.
     // A physical boot panel carries this obligation independently of the
-    // firmware link's fastset eligibility. Only a stopped plain-link check
-    // consumes it; teardown, unreadable state and native DSC training do not.
+    // firmware link's fastset eligibility. Only a successful plain-link
+    // DSC-off check consumes it, including read-only proof with retained CMTG.
     bool bootPanelDSCCheckPending {};
     bool bootPanelCMTGSecondary {};
     Display13FBMemory::Readout firmwarePlane; // Complete only while the original slot is eligible.
@@ -7953,31 +7953,31 @@ bool XE::display13BootPanelDSCOff(void *port,unsigned ddi) {
   return SourceState::Busy;
  };
  IOLockLock(c.lock);const auto source=sourceState();IOLockUnlock(c.lock);
- const bool ready=source==SourceState::Stopped;
+ const bool sourceStopped=source==SourceState::Stopped;
  bool complete=false;
  if(source!=SourceState::Busy) {
-  // An identified non-DSC panel needs no sink write. Retained CMTG alone
-  // never authorizes a write to a DSC receiver.
+  constexpr uint32_t dscEnable=0x160;
+  constexpr uint8_t decompressionEnable=1U<<0;
   uint8_t revision=0,cap=0,enable=0;
   const bool identified=!wrapDisplay13ReadAUX(port,0,&revision,1) && revision>=0x10 && revision!=0xff;
   const bool known=identified && (revision<0x14 || !wrapDisplay13ReadAUX(port,0x60,&cap,1));
   if(known && !(cap&1))complete=true; // Optional register: no read/write on a non-DSC sink.
-  else if(known && ready) {
+  else if(known) {
    // Native disableDSCEngine can skip the sink or ignore a failed write.
-   // Preserve other DSC_ENABLE bits if the register is now readable.
-   if(!wrapDisplay13ReadAUX(port,0x160,&enable,1)) {
-    complete=!(enable&1);
-    if(!complete) {
-     enable&=~1U;
-     complete=!wrapDisplay13WriteAUX(port,0x160,&enable,1);
+   // Retained CMTG permits read-only proof, but both write paths require stop.
+   const bool readEnable=!wrapDisplay13ReadAUX(port,dscEnable,&enable,1);
+   complete=readEnable && !(enable&decompressionEnable);
+   if(!complete && sourceStopped) {
+    if(readEnable) {
+     enable&=~decompressionEnable; // Preserve the other DSC_ENABLE bits.
+     complete=!wrapDisplay13WriteAUX(port,dscEnable,&enable,1);
+    } else {
+     // With no readback, require a direct panel and an AUX write ACK.
+     uint8_t downstream=0;
+     enable=0;
+     complete=!wrapDisplay13ReadAUX(port,0x005,&downstream,1) && !(downstream&1) &&
+      !wrapDisplay13WriteAUX(port,dscEnable,&enable,1);
     }
-   } else {
-    // A directly wired panel has no downstream DSC passthrough to preserve.
-    // With no readback, require the AUX write ACK, as native would on stop.
-    uint8_t downstream=0;
-    enable=0;
-    complete=!wrapDisplay13ReadAUX(port,0x005,&downstream,1) && !(downstream&1) &&
-     !wrapDisplay13WriteAUX(port,0x160,&enable,1);
    }
   }
  }
@@ -7985,7 +7985,7 @@ bool XE::display13BootPanelDSCOff(void *port,unsigned ddi) {
  complete=complete && sourceState()==source;
  if(complete)c.bootPanelDSCCheckPending=false;
  IOLockUnlock(c.lock);
- uint32_t record[]={1,ddi,pipe,ready,complete};
+ uint32_t record[]={1,ddi,pipe,sourceStopped,complete};
  IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13BootPanelDSCOff",record,sizeof(record));
  return complete;
 }
