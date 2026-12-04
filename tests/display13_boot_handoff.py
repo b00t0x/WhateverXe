@@ -154,6 +154,7 @@ unsigned dscReads=0,dscWrites=0,trains=0,nativeDSCWrites=0;
 uint8_t dscEnable=0;
 bool restarting=false,dscReadFails=false,dscWriteFails=false,downstream=false;
 bool nativeDSCWriteFails=false;
+uint8_t *detachPathOnDSCRead=nullptr;
 std::vector<uint32_t> dscAUXReads;
 enum Stage { PanelOn, Clocks, Training, Plane, Scaler, Pipe, Brightness };
 std::vector<Stage> lightStages;
@@ -189,7 +190,9 @@ uint32_t XE::readDisplay13AUX(void*,uint32_t reg,void *out,uint32_t n) {
   if(restarting) {
    ++optionalReads;++dscReads;
    if(dscReadFails)return kIOReturnNotReady;
-   bytes[0]=dscEnable;break;
+   bytes[0]=dscEnable;
+   if(detachPathOnDSCRead)put(detachPathOnDSCRead,0x3648,static_cast<void *>(nullptr));
+   break;
   }
   if(unreadDSC())return kIOReturnNotReady;
   bytes[0]=fault==3;break;
@@ -517,6 +520,18 @@ void restartPanel(Fixture &f,Map &map,unsigned ddi) {
    dscReadFails=true;
    optionalReads=dscReads=0;
    map.regs[0x60404]=map.regs[0x6fa88]=0;
+  } else if(stoppedSink==AlreadyOff) {
+   // Even a successful AUX reply is unusable once the path owner changes.
+   // Restore only the association and use the pending check in lightUp below.
+   dscReadFails=false;
+   dscAUXReads.clear();
+   detachPathOnDSCRead=f.path;
+   assert(XE::wrapDisplay13PortTraining(f.port,nullptr)==kIOReturnNotReady);
+   detachPathOnDSCRead=nullptr;
+   assert((dscAUXReads==std::vector<uint32_t>{0,0x60,0x160}));
+   assert(!dscWrites && !trains && c.bootPanelDSCCheckPending);
+   put(f.path,0x3648,static_cast<void *>(f.port));
+   optionalReads=dscReads=0;
   }
  }
  if(donor)nativePutDDI(f.port);
