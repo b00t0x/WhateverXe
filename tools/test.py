@@ -96,6 +96,7 @@ def make_jobs(args, root, output):
     # dependencies are visible even when these modes cannot be selected yet.
     for name, requirements, values in [
         ('tgl_combo_aux_firmware',('donor','wex_release'),[args.donor,'--product',args.wex_release]),
+        ('dp_channel_equalization',('donor','wex_release'),[args.donor,'--product',args.wex_release]),
         ('tgl_ccs_alignment',('accelerator','ccs_records'),[args.accelerator,args.ccs_records]),
         ('tgl_outer_flush',('accelerator',),[args.accelerator,args.outer_source or root/'WhateverXe/kern_xe.cpp']),
         ('tgl_dkl_signal',('donor','linux_tables'),[args.donor,'--linux-tables',args.linux_tables]),

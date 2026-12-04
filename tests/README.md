@@ -86,6 +86,17 @@ the reference. The standalone script accepts paired `--opregion` and `--vbt`
 to replay the original attachment. Panel response and physical display require
 hardware observation.
 
+`dp_channel_equalization_native` uses the same RELEASE binary and framebuffer
+inputs. It places the selected source link and a DPCD response trace at the
+normal Apple training entry and executes its real Phase 1/2 loops, native
+training-pattern writes and completion/failure consumers. The
+[#272 trace](https://github.com/user-attachments/files/35687480/wex-ioreg.txt)
+has all lane flags set while the interlane alignment bit is clear. Compare
+one-lane eDP, four-lane external DP, delayed alignment, missing alignment,
+missing symbol lock and a transport error alongside completed-looking data.
+The replay models the receiver and source PHY. It checks the native decision
+and cleanup after those inputs, rather than measuring physical equalization.
+
 ## Maintaining test contracts
 
 `tgl_vdenc_cpp` checks legacy AVC VDEnc conversion within a padded native-owned

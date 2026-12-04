@@ -13120,6 +13120,70 @@ static bool installDPTrainingInterval(KernelPatcher &patcher,size_t index,mach_v
  return !memcmp(image+0x1e964,cache,sizeof(cache));
 }
 
+static bool installDPChannelEqualization(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+    constexpr uintptr_t training=0x1ba02, readCall=0x1c364, statusDecision=0x1c369;
+    constexpr uintptr_t retry=0x1c39e, complete=0x1c463, fail=0x1c5c4;
+    const auto train=patcher.solveSymbol<mach_vm_address_t>(
+        index,"__ZN14AppleIntelPort12linkTrainingEP18AGDCDPPortConfig_t",address,size);
+    patcher.clearError();
+    const auto read=patcher.solveSymbol<mach_vm_address_t>(
+        index,"__ZN14AppleIntelPort7readAUXEjPvj",address,size);
+    patcher.clearError();
+    if(train!=address+training || read<address || read-address>=size || size<fail+14)return false;
+
+    const auto image=reinterpret_cast<const uint8_t *>(address);
+    const uint8_t frame[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x48};
+    const uint8_t statusRead[]={0x4c,0x89,0xef,0xbe,2,2,0,0,0x48,0x8d,0x55,0xc0,0xb9,6,0,0,0,0xe8};
+    const uint8_t laneMask[]={0x81,0x65,0xbc,0x77,0x77,0,0};
+    const uint8_t oldResult[]={0x85,0xc0,0x74,0x1e,0x48,0xff,0x05};
+    const uint8_t logFormat[]={0x48,0x8d,0x3d},logClass[]={0x48,0x8d,0x35};
+    const uint8_t logCall[]={0x89,0xc2,0x31,0xc0,0xe8};
+    const uint8_t oldLaneTest[]={0x0f,0xb7,0x45,0xc0,0x8b,0x4d,0xbc,0x66,0x21,0xc8,0x66,0x39,0xc1,0x0f,0x84,0xc5,0,0,0};
+    const uint8_t adjustRequest[]={0x8a,0x4d,0xc4,0x89,0xcb};
+    const uint8_t success[]={0x49,0x89,0xdc};
+    const uint8_t cleanup[]={0x49,0x8b,0x45,0,0x4c,0x89,0xef};
+    int32_t readDisplacement;
+    memcpy(&readDisplacement,image+readCall+1,sizeof(readDisplacement));
+    if(memcmp(image+training,frame,sizeof(frame)) ||
+       memcmp(image+readCall+1-sizeof(statusRead),statusRead,sizeof(statusRead)) ||
+       address+statusDecision+readDisplacement!=read ||
+       memcmp(image+0x1c243,laneMask,sizeof(laneMask)) ||
+       memcmp(image+statusDecision,oldResult,sizeof(oldResult)) ||
+       memcmp(image+0x1c374,logFormat,sizeof(logFormat)) ||
+       memcmp(image+0x1c37b,logClass,sizeof(logClass)) ||
+       memcmp(image+0x1c382,logCall,sizeof(logCall)) ||
+       memcmp(image+retry-sizeof(oldLaneTest),oldLaneTest,sizeof(oldLaneTest)) ||
+       memcmp(image+retry,adjustRequest,sizeof(adjustRequest)) ||
+       memcmp(image+complete,success,sizeof(success)) ||
+       memcmp(image+fail+7,cleanup,sizeof(cleanup)))return false;
+
+    // DPCD 0x202/0x203 hold the donor's per-lane flags. In the same LE
+    // 32-bit load, bit 16 is INTERLANE_ALIGN_DONE (DPCD 0x204 bit 0).
+    // On a failed read, run the native Phase 2 cleanup without using stale
+    // status bytes. A valid reply can continue the donor's adjustment loop.
+    uint8_t replacement[retry-statusDecision];
+    memset(replacement,0x90,sizeof(replacement));
+    constexpr uint8_t alignmentBitInStatus=16;
+    const uint8_t decision[]={
+        0x85,0xc0,                          // test eax,eax (readAUX result)
+        0x0f,0x85,0,0,0,0,                 // jne native failure
+        0x8b,0x45,0xc0,                     // mov eax,[rbp-0x40] (status)
+        0x8b,0x4d,0xbc,                     // mov ecx,[rbp-0x44] (lane mask)
+        0x0f,0xba,0xe9,alignmentBitInStatus, // bts ecx,16
+        0xf7,0xd0,                          // not eax
+        0x85,0xc8,                          // test eax,ecx (missing required bits)
+        0x0f,0x84,0,0,0,0                   // jz native completion
+    };
+    memcpy(replacement,decision,sizeof(decision));
+    const int32_t failDisplacement=fail-(statusDecision+8);
+    const int32_t completeDisplacement=complete-(statusDecision+sizeof(decision));
+    memcpy(replacement+4,&failDisplacement,sizeof(failDisplacement));
+    memcpy(replacement+sizeof(decision)-4,&completeDisplacement,sizeof(completeDisplacement));
+    patcher.routeBlock(address+statusDecision,replacement,sizeof(replacement));
+    patcher.clearError();
+    return !memcmp(image+statusDecision,replacement,sizeof(replacement));
+}
+
 // One entry owns donor ABI/lifecycle repairs for every hardware backend.
 // Backend installers cannot independently opt into or replace these hooks.
 bool XE::processFramebufferKext(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
@@ -13137,6 +13201,8 @@ bool XE::processFramebufferKext(KernelPatcher &patcher,size_t index,mach_vm_addr
   processDisplay13Shutdown(patcher,index,address,size);
 
  IORegistryEntry::getRegistryRoot()->setProperty("WEXDPTrainingIntervalReady",installDPTrainingInterval(patcher,index,address,size));
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXDPChannelEqualizationReady",
+     installDPChannelEqualization(patcher,index,address,size));
  framebufferDonorCommonReady=processFramebufferCommon(patcher,index,address,size);
  // Install hardware routes even after a common failure so their diagnostics
  // remain available. The common start gate never enters native startup then.
