@@ -93,9 +93,9 @@ training-pattern writes and completion/failure consumers. The
 [#272 trace](https://github.com/user-attachments/files/35687480/wex-ioreg.txt)
 has all lane flags set while the interlane alignment bit is clear. Compare
 one-lane eDP, four-lane external DP, delayed alignment, missing alignment,
-missing symbol lock and a transport error alongside completed-looking data.
-The replay models the receiver and source PHY. It checks the native decision
-and cleanup after those inputs, rather than measuring physical equalization.
+missing symbol lock, including the last lane of a four-lane link, and a
+transport error alongside completed-looking data. The receiver and source
+PHY are modeled. Physical equalization requires a hardware run.
 
 ## Maintaining test contracts
 

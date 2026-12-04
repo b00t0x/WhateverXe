@@ -39,7 +39,7 @@ class TrainingReplay(FirmwareReplay):
         self.installed.append(name)
         return True
 
-    def train_link(self, lanes, responses, *, external=False, tps4=False, request=True):
+    def train_link(self, lanes, responses, *, external=False, eq_pattern=3, request=True):
         self.pattern, self.eq_polls = 0, 0
         self.responses, self.agdc, self.writes = responses, [], []
         self.lanes = lanes
@@ -63,8 +63,8 @@ class TrainingReplay(FirmwareReplay):
             self.port_methods[offset//8] = self.callback(U32,(),lambda: 0)
         put(self.port,0x128,0x0a,'I')
         put(self.port,0x124,lanes,'I')
-        self.port[0x12] = 1   # Receiver's TPS3 capability as seen by setupPort.
-        self.port[0xfb] = int(tps4)
+        self.port[0x12] = int(eq_pattern >= 3)  # Receiver's TPS3 capability as seen by setupPort.
+        self.port[0xfb] = int(eq_pattern == 4)
         if external:
             put(self.config,0x08,1,'I')
         assert {READ,WRITE,TRAIN}.issubset(self.installed), self.installed
@@ -90,7 +90,7 @@ class TrainingReplay(FirmwareReplay):
             flags = sum(1<<(4*i) for i in range(self.lanes))
             C.memmove(data,flags.to_bytes(2,'little')+bytes(4),length)
             return 0
-        assert self.pattern in (0x23,0x07)
+        assert self.pattern in (0x22,0x23,0x07)
         response = self.responses[min(self.eq_polls,len(self.responses)-1)]
         self.eq_polls += 1
         if response is None:
@@ -104,12 +104,13 @@ class TrainingReplay(FirmwareReplay):
 
 def main():
     cases = {
-        'one-lane': (1,['070081000000'],False,False,True,0,0,1),
-        'external': (4,['777701000000'],True,True,True,0,0,1),
-        'wait-align': (2,['770080004099','770081004099'],False,False,True,0,0,2),
-        'missing-align': (2,['770080004099'],False,False,True,TRAINING_ERROR,5,6),
-        'missing-symbol': (2,['730081000000'],False,False,True,TRAINING_ERROR,5,6),
-        'failed-AUX': (2,[None],False,False,False,TRAINING_ERROR,None,1),
+        'one-lane': (1,['070081000000'],False,2,True,0,0,1),
+        'external': (4,['777701000000'],True,4,True,0,0,1),
+        'external-lane3': (4,['773701000000'],True,4,True,TRAINING_ERROR,5,6),
+        'wait-align': (2,['770080004099','770081004099'],False,3,True,0,0,2),
+        'missing-align': (2,['770080004099'],False,3,True,TRAINING_ERROR,5,6),
+        'missing-symbol': (2,['730081000000'],False,3,True,TRAINING_ERROR,5,6),
+        'failed-AUX': (2,[None],False,3,False,TRAINING_ERROR,None,1),
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('donor',type=Path)
@@ -122,9 +123,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix='wex-dp-eq-') as tmp:
         build = args.product, build_fixture(Path(tmp),args.product_source_root.resolve())
         for name in ([args.case] if args.case else cases):
-            lanes,replies,external,tps4,request,expected,phase,polls = cases[name]
+            lanes,replies,external,eq_pattern,request,expected,phase,polls = cases[name]
             replay = TrainingReplay(build,args.donor,firmware,opregion)
-            result = replay.train_link(lanes,replies,external=external,tps4=tps4,request=request)
+            result = replay.train_link(lanes,replies,external=external,eq_pattern=eq_pattern,request=request)
             print(f'{name}: result={result[0]:#010x}, phase={result[1]}, EQ polls={replay.eq_polls}, '
                   f'AGDC={replay.agdc}, installed={replay.boolean_properties.get(EQ_READY)}',flush=True)
             assert result == (expected,phase), 'native completion accepted the wrong status'
