@@ -13160,26 +13160,16 @@ static bool installDPChannelEqualization(KernelPatcher &patcher,size_t index,mac
     const uint8_t adjustRequest[]={0x8a,0x4d,0xc4,0x89,0xcb};
     const uint8_t success[]={0x49,0x89,0xdc};
     const uint8_t cleanup[]={0x49,0x8b,0x45,0,0x4c,0x89,0xef};
-    const auto callReaches=[&](uintptr_t call,uintptr_t expected) {
-        if(image[call]!=0xe8)return false;
-        int32_t displacement;
-        memcpy(&displacement,image+call+1,sizeof(displacement));
-        const auto target=address+call+5+displacement;
-        if(target==expected)return true;
-        if(target<address || target-address>size-12)return false;
-        const auto thunk=image+(target-address);
-        uintptr_t resolved;
-        if(thunk[0]==0x48 && thunk[1]==0xb8 && thunk[10]==0xff && thunk[11]==0xe0) {
-            memcpy(&resolved,thunk+2,sizeof(resolved)); // movabs rax,target; jmp rax
-        } else if(thunk[0]==0xff && thunk[1]==0x25) {
-            memcpy(&displacement,thunk+2,sizeof(displacement)); // jmp [rip+disp32]
-            const auto slot=target+6+displacement;
-            if(slot<address || slot-address>size-sizeof(resolved))return false;
-            memcpy(&resolved,image+(slot-address),sizeof(resolved));
-        } else {
-            return false;
+    const TGLPushImportRead kernelRead {reinterpret_cast<TGLPushWait::NoFaultCopy>(
+        patcher.solveSymbol(KernelPatcher::KernelID,"_ml_nofault_copy"))};
+    patcher.clearError();
+    const auto readImport=[&](uintptr_t target,void *output,size_t length) {
+        if(target>=address && length<=size && target-address<=size-length) {
+            memcpy(output,image+(target-address),length);
+            return true;
         }
-        return resolved==expected;
+        // AuxKC can place the import stub and its slot outside this kext.
+        return kernelRead(target,output,length);
     };
     int32_t readDisplacement;
     memcpy(&readDisplacement,image+readCall+1,sizeof(readDisplacement));
@@ -13188,9 +13178,9 @@ static bool installDPChannelEqualization(KernelPatcher &patcher,size_t index,mac
        address+statusDecision+readDisplacement!=read ||
        memcmp(image+0x1c243,laneMaskAndFirstPoll,sizeof(laneMaskAndFirstPoll)) ||
        memcmp(image+waitForReceiver,waitInterval,sizeof(waitInterval)) ||
-       !callReaches(sleepCall,reinterpret_cast<uintptr_t>(&IOSleep)) ||
+       !XELPCall::importedCall(image+sleepCall,5,address+sleepCall,reinterpret_cast<uintptr_t>(&IOSleep),readImport) ||
        memcmp(image+sleepCall+5,remainingDelay,sizeof(remainingDelay)) ||
-       !callReaches(delayCall,reinterpret_cast<uintptr_t>(&IODelay)) ||
+       !XELPCall::importedCall(image+delayCall,5,address+delayCall,reinterpret_cast<uintptr_t>(&IODelay),readImport) ||
        memcmp(image+nativeBudgetCheck,pollBudget,sizeof(pollBudget)) ||
        memcmp(image+complete-sizeof(advancePoll),advancePoll,sizeof(advancePoll)) ||
        memcmp(image+statusDecision,oldResult,sizeof(oldResult)) ||

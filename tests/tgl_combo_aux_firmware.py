@@ -130,6 +130,12 @@ class FirmwareReplay(Replay):
         self.product.link((self.shim,), bindings=bindings)
         self.shim.link((self.product,), bindings=bindings)
         self.native.link(bindings=bindings)
+        for site, relocation, name in self.native.external:
+            if name in ('_IODelay', '_IOSleep') and relocation >> 28 == 2:
+                # Match the kernel collection's RIP-relative import stub.
+                thunk = site + 4 + get(self.native.mem, site, 'i')
+                stub = absolute_jump(bindings[name])
+                self.native.mem[thunk:thunk+len(stub)] = stub
         put(self.native.mem, self.native.symbols['_gController'], address(self.controller))
         self.native_ports = (U64 * 1)(address(self.port))
         put(self.native.mem, self.native.symbols['__ZN14AppleIntelPort6fPortsE'], C.addressof(self.native_ports))
