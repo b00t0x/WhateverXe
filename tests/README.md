@@ -93,9 +93,15 @@ training-pattern writes and completion/failure consumers. The
 [#272 trace](https://github.com/user-attachments/files/35687480/wex-ioreg.txt)
 has all lane flags set while the interlane alignment bit is clear. Compare
 one-lane eDP, four-lane external DP, delayed alignment, missing alignment,
-missing symbol lock, including the last lane of a four-lane link, and a
-transport error alongside completed-looking data. The receiver and source
-PHY are modeled. Physical equalization requires a hardware run.
+and missing symbol lock, including the last lane of a four-lane link.
+An AUX timeout followed by a valid reply can finish the same training.
+The replay checks the native wait before the next read, preservation of the
+last drive and lane settings after an error, and the shared poll limit for
+transport errors and valid but incomplete replies. Completed-looking data
+from an unsuccessful read cannot complete training. The receiver and
+source PHY are modeled. The installer must reject a loaded donor that skips
+the wait, changes its callee, or drops the poll increment. Physical
+equalization requires a hardware run.
 
 ## Maintaining test contracts
 

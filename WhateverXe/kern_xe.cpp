@@ -13122,7 +13122,10 @@ static bool installDPTrainingInterval(KernelPatcher &patcher,size_t index,mach_v
 
 static bool installDPChannelEqualization(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
     constexpr uintptr_t training=0x1ba02, readCall=0x1c364, statusDecision=0x1c369;
-    constexpr uintptr_t retry=0x1c39e, complete=0x1c463, fail=0x1c5c4;
+    constexpr uintptr_t waitForReceiver=0x1c2fa, adjust=0x1c39e, nativeBudgetCheck=0x1c44a;
+    constexpr uintptr_t sleepCall=0x1c325, delayCall=0x1c34e;
+    constexpr uintptr_t complete=0x1c463, fail=0x1c5c4;
+    constexpr uint8_t lastPoll=6;
     const auto train=patcher.solveSymbol<mach_vm_address_t>(
         index,"__ZN14AppleIntelPort12linkTrainingEP18AGDCDPPortConfig_t",address,size);
     patcher.clearError();
@@ -13134,7 +13137,22 @@ static bool installDPChannelEqualization(KernelPatcher &patcher,size_t index,mac
     const auto image=reinterpret_cast<const uint8_t *>(address);
     const uint8_t frame[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x48};
     const uint8_t statusRead[]={0x4c,0x89,0xef,0xbe,2,2,0,0,0x48,0x8d,0x55,0xc0,0xb9,6,0,0,0,0xe8};
-    const uint8_t laneMask[]={0x81,0x65,0xbc,0x77,0x77,0,0};
+    const uint8_t laneMaskAndFirstPoll[]={0x81,0x65,0xbc,0x77,0x77,0,0,0x41,0xbf,1,0,0,0};
+    // Retrying a read enters the donor after the PHY and lane writes. Match
+    // both wait branches and the common counter used by valid replies.
+    const uint8_t waitInterval[]={
+        0x41,0x8b,0x85,0x30,0x01,0x00,0x00,0x3d,0xe7,0x03,0x00,0x00,
+        0x77,0x10,0x48,0xff,0x05,0x51,0xa3,0x0b,0x00,0x41,0x8b,0xbd,
+        0x30,0x01,0x00,0x00,0xeb,0x36,0x89,0xc0,0x48,0x69,0xf8,0xd3,
+        0x4d,0x62,0x10,0x48,0xc1,0xef,0x26
+    };
+    const uint8_t remainingDelay[]={
+        0x41,0x8b,0x85,0x30,0x01,0x00,0x00,0x48,0x69,0xc8,0xd3,0x4d,
+        0x62,0x10,0x48,0xc1,0xe9,0x26,0x69,0xc9,0xe8,0x03,0x00,0x00,
+        0x89,0xc2,0x29,0xca,0x69,0xfa,0x18,0xfc,0xff,0xff,0x01,0xc7
+    };
+    const uint8_t pollBudget[]={0x41,0x80,0xff,lastPoll,0x0f,0x84,0x70,1,0,0};
+    const uint8_t advancePoll[]={0x41,0xff,0xc7,0xe9,0xf3,0xfd,0xff,0xff};
     const uint8_t oldResult[]={0x85,0xc0,0x74,0x1e,0x48,0xff,0x05};
     const uint8_t logFormat[]={0x48,0x8d,0x3d},logClass[]={0x48,0x8d,0x35};
     const uint8_t logCall[]={0x89,0xc2,0x31,0xc0,0xe8};
@@ -13142,43 +13160,84 @@ static bool installDPChannelEqualization(KernelPatcher &patcher,size_t index,mac
     const uint8_t adjustRequest[]={0x8a,0x4d,0xc4,0x89,0xcb};
     const uint8_t success[]={0x49,0x89,0xdc};
     const uint8_t cleanup[]={0x49,0x8b,0x45,0,0x4c,0x89,0xef};
+    const auto callReaches=[&](uintptr_t call,uintptr_t expected) {
+        if(image[call]!=0xe8)return false;
+        int32_t displacement;
+        memcpy(&displacement,image+call+1,sizeof(displacement));
+        const auto target=address+call+5+displacement;
+        if(target==expected)return true;
+        if(target<address || target-address>size-12)return false;
+        const auto thunk=image+(target-address);
+        uintptr_t resolved;
+        if(thunk[0]==0x48 && thunk[1]==0xb8 && thunk[10]==0xff && thunk[11]==0xe0) {
+            memcpy(&resolved,thunk+2,sizeof(resolved)); // movabs rax,target; jmp rax
+        } else if(thunk[0]==0xff && thunk[1]==0x25) {
+            memcpy(&displacement,thunk+2,sizeof(displacement)); // jmp [rip+disp32]
+            const auto slot=target+6+displacement;
+            if(slot<address || slot-address>size-sizeof(resolved))return false;
+            memcpy(&resolved,image+(slot-address),sizeof(resolved));
+        } else {
+            return false;
+        }
+        return resolved==expected;
+    };
     int32_t readDisplacement;
     memcpy(&readDisplacement,image+readCall+1,sizeof(readDisplacement));
     if(memcmp(image+training,frame,sizeof(frame)) ||
        memcmp(image+readCall+1-sizeof(statusRead),statusRead,sizeof(statusRead)) ||
        address+statusDecision+readDisplacement!=read ||
-       memcmp(image+0x1c243,laneMask,sizeof(laneMask)) ||
+       memcmp(image+0x1c243,laneMaskAndFirstPoll,sizeof(laneMaskAndFirstPoll)) ||
+       memcmp(image+waitForReceiver,waitInterval,sizeof(waitInterval)) ||
+       !callReaches(sleepCall,reinterpret_cast<uintptr_t>(&IOSleep)) ||
+       memcmp(image+sleepCall+5,remainingDelay,sizeof(remainingDelay)) ||
+       !callReaches(delayCall,reinterpret_cast<uintptr_t>(&IODelay)) ||
+       memcmp(image+nativeBudgetCheck,pollBudget,sizeof(pollBudget)) ||
+       memcmp(image+complete-sizeof(advancePoll),advancePoll,sizeof(advancePoll)) ||
        memcmp(image+statusDecision,oldResult,sizeof(oldResult)) ||
        memcmp(image+0x1c374,logFormat,sizeof(logFormat)) ||
        memcmp(image+0x1c37b,logClass,sizeof(logClass)) ||
        memcmp(image+0x1c382,logCall,sizeof(logCall)) ||
-       memcmp(image+retry-sizeof(oldLaneTest),oldLaneTest,sizeof(oldLaneTest)) ||
-       memcmp(image+retry,adjustRequest,sizeof(adjustRequest)) ||
+       memcmp(image+adjust-sizeof(oldLaneTest),oldLaneTest,sizeof(oldLaneTest)) ||
+       memcmp(image+adjust,adjustRequest,sizeof(adjustRequest)) ||
        memcmp(image+complete,success,sizeof(success)) ||
        memcmp(image+fail+7,cleanup,sizeof(cleanup)))return false;
 
     // DPCD 0x202/0x203 hold the donor's per-lane flags. In the same LE
     // 32-bit load, bit 16 is INTERLANE_ALIGN_DONE (DPCD 0x204 bit 0).
-    // On a failed read, run the native Phase 2 cleanup without using stale
-    // status bytes. A valid reply can continue the donor's adjustment loop.
-    uint8_t replacement[retry-statusDecision];
-    memset(replacement,0x90,sizeof(replacement));
+    // Only a valid response can drive signal adjustments. On an AUX error,
+    // count the poll and repeat the native wait with the current settings.
     constexpr uint8_t alignmentBitInStatus=16;
-    const uint8_t decision[]={
+    constexpr uint8_t decision[]={
         0x85,0xc0,                          // test eax,eax (readAUX result)
-        0x0f,0x85,0,0,0,0,                 // jne native failure
+        0x75,0,                             // jne read-error path below
         0x8b,0x45,0xc0,                     // mov eax,[rbp-0x40] (status)
         0x8b,0x4d,0xbc,                     // mov ecx,[rbp-0x44] (lane mask)
         0x0f,0xba,0xe9,alignmentBitInStatus, // bts ecx,16
         0xf7,0xd0,                          // not eax
         0x85,0xc8,                          // test eax,ecx (missing required bits)
-        0x0f,0x84,0,0,0,0                   // jz native completion
+        0x0f,0x84,0,0,0,0,                 // jz native completion
+        0xeb,0                              // jmp native adjustment
     };
+    constexpr uint8_t readError[]={
+        0x41,0x80,0xff,lastPoll,             // cmp r15b,lastPoll
+        0x0f,0x83,0,0,0,0,                 // jae native Phase 2 failure
+        0x41,0xff,0xc7,                     // inc r15d
+        0xe9,0,0,0,0                       // jmp native wait before reading status
+    };
+    uint8_t replacement[adjust-statusDecision];
+    static_assert(sizeof(decision)+sizeof(readError)<=sizeof(replacement));
+    memset(replacement,0x90,sizeof(replacement));
     memcpy(replacement,decision,sizeof(decision));
-    const int32_t failDisplacement=fail-(statusDecision+8);
-    const int32_t completeDisplacement=complete-(statusDecision+sizeof(decision));
-    memcpy(replacement+4,&failDisplacement,sizeof(failDisplacement));
-    memcpy(replacement+sizeof(decision)-4,&completeDisplacement,sizeof(completeDisplacement));
+    memcpy(replacement+sizeof(decision),readError,sizeof(readError));
+    replacement[3]=sizeof(decision)-4;
+    replacement[sizeof(decision)-1]=sizeof(replacement)-sizeof(decision);
+    const auto writeDisplacement=[&](size_t operand,uintptr_t target) {
+        const auto displacement=static_cast<int32_t>(target)-static_cast<int32_t>(statusDecision+operand+sizeof(int32_t));
+        memcpy(replacement+operand,&displacement,sizeof(displacement));
+    };
+    writeDisplacement(sizeof(decision)-6,complete);
+    writeDisplacement(sizeof(decision)+6,fail);
+    writeDisplacement(sizeof(decision)+sizeof(readError)-4,waitForReceiver);
     patcher.routeBlock(address+statusDecision,replacement,sizeof(replacement));
     patcher.clearError();
     return !memcmp(image+statusDecision,replacement,sizeof(replacement));

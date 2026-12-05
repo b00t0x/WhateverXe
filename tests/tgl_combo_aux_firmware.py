@@ -40,7 +40,7 @@ AUX_POWER, DDI_IO, DDI_BUFFER = 0x45444, 0x45454, 0x64000
 
 
 class FirmwareReplay(Replay):
-    def __init__(self, build, donor, firmware, opregion, *, reacquire=False):
+    def __init__(self, build, donor, firmware, opregion, *, reacquire=False, native_delay=None):
         self.product, self.shim, self.native = (Image(path) for path in (*build, donor))
         self.callbacks_error = None
         self.registers = {AUX_POWER: 0, DDI_IO: 3, DDI_BUFFER: 0x80}
@@ -125,6 +125,8 @@ class FirmwareReplay(Replay):
             C.c_bool, (C.c_size_t, C.c_char_p, U64, C.POINTER(U64), U64, C.c_size_t, C.c_size_t, C.c_bool),
             self.route_native)
         bindings['_fixtureWriteBlock'] = self.callback(C.c_bool,(U64,PTR,C.c_size_t),self.write_block)
+        if native_delay is not None:
+            bindings['_IODelay'] = self.callback(None, (U32,), native_delay)
         self.product.link((self.shim,), bindings=bindings)
         self.shim.link((self.product,), bindings=bindings)
         self.native.link(bindings=bindings)
