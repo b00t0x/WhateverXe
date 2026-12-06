@@ -661,7 +661,8 @@ def run_cases(product, donor):
         port = explicit.prepare(DELL, legacy=0x14, ext=0x0a, lanes=4, ext_lanes=2)
         explicit.sink[13] = 0  # Only the extended block asks for a rate table.
         explicit.late_faults = ((0x2200, 16),)
-        assert explicit.probe(port) == 0 and ('R', *fault) not in explicit.aux
+        assert explicit.probe(port) == 0 and ('R', 0x10, 16) not in explicit.aux
+        assert explicit.source(port) == (0x14, 1, 540000000)
         explicit.late_faults = (fault,)
         explicit.aux.clear()
         assert explicit.probe(port) == 0 and ('R', *fault) in explicit.aux
