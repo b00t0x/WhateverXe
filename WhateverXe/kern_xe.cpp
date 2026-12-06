@@ -21277,7 +21277,7 @@ struct TGLProbeFailures {
 struct TGLPanelCapabilities {
     EDPTrainingRate::Capabilities base {}, extended {}, sink {};
     TGLProbeFailures failures {};
-    const uint8_t *tableRateConfig {};
+    const uint8_t *tableRateConfig {}; // Qualified caps owner, retained after a live table loses every usable rate.
     const void *access {};
     uint8_t edpRevision {}, qualifiedTableRate {}, tableRateCeiling {};
     bool edpRevisionKnown {};
@@ -21302,7 +21302,8 @@ struct TGLPanelRateState {
     const uint8_t *trainingConfig {};
     const void *trainingAccess {};
     uint32_t trainingError {};
-    uint8_t trainingCeiling {}, retiredTableRate {};
+    uint8_t trainingCeiling {};
+    int nextTableRate {-1};
 } tglPanelRates[2];
 
 // The native probe and both training paths synchronously use the same port
@@ -21399,6 +21400,11 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
         // The native eDP table conversion rounds. Keep the donor's board
         // limits and choose a representable rate that is present in the table.
         RateTable rates;
+        // A live training read can retire the last usable rate while keeping
+        // the decoded caps bound to this owner and ceiling for a retry.
+        if (donorMax || slot.caps.qualifiedTableRate || slot.caps.tableRateConfig != config ||
+            slot.caps.tableRateCeiling != ceiling)
+            slot.caps.tableRateConfig = nullptr;
         slot.caps.qualifiedTableRate = 0;
         donorMax = 0;
         if (!slot.caps.edpRevisionKnown) {
@@ -21426,10 +21432,13 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
             input.previousRateRemoved = true;
         if (nativeCapsValid != 1 || sourceCeiling() != ceiling)
             return uint32_t(kIOReturnNotReady);
+        const auto rate = rates.highestCode(ceiling);
+        if (!rate)
+            return uint32_t(kIOReturnUnsupported);
         slot.caps.tableRateConfig = config;
         slot.caps.tableRateCeiling = ceiling;
-        donorMax = slot.caps.qualifiedTableRate = rates.highestCode(ceiling);
-        return donorMax ? 0 : uint32_t(kIOReturnUnsupported);
+        donorMax = slot.caps.qualifiedTableRate = rate;
+        return 0;
     };
 
     uint8_t previousNative[NativePort::capsSize];
@@ -21512,6 +21521,7 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
             // Keep the base capability cache retryable without restoring a
             // rate that the live table, owner or ceiling no longer qualifies.
             donorMax = slot.caps.qualifiedTableRate = 0;
+            slot.caps.tableRateConfig = nullptr;
         }
         result = restoreRate && donorMax ? 0 : (result ? result : uint32_t(kIOReturnNotReady));
     }
@@ -21633,6 +21643,7 @@ __attribute__((used)) EDPTrainingRate::WriteOutcome XE::writeTGLTrainingRate(voi
 }
 
 uint32_t XE::trainTGLPanel(void *port,void *request) {
+    using namespace EDPTrainingRate::NativePort;
     using Display13FBMemory::field;
     auto self = callbackXE;
     const auto original = FunctionCast(wrapTGLPortTraining,self->orgTGLPortTraining);
@@ -21654,26 +21665,29 @@ uint32_t XE::trainTGLPanel(void *port,void *request) {
     const auto config = field<const uint8_t *>(port,0x548);
     const auto access = field<const void *>(port,0x578);
     if (slot.controller != self->tglObservationController ||
-        field<uint8_t>(port,EDPTrainingRate::NativePort::capsValid) != 1 ||
-        !slot.caps.qualifiedTableRate || slot.caps.tableRateConfig != config || slot.caps.access != access)
+        field<uint8_t>(port,capsValid) != 1 || slot.caps.tableRateConfig != config || slot.caps.access != access)
         return uint32_t(kIOReturnNotReady);
 
     slot.plan = TGLPanelLinkPlan::read(port);
+    slot.trainingCeiling = tglPanelSourceCeiling(slot.controller,config);
+    if (!slot.caps.qualifiedTableRate && (slot.plan.maximum || slot.caps.tableRateCeiling != slot.trainingCeiling))
+        return uint32_t(kIOReturnNotReady);
     slot.trainingConfig = config;
     slot.trainingAccess = access;
-    slot.trainingCeiling = tglPanelSourceCeiling(slot.controller,slot.trainingConfig);
     slot.training = true;
     slot.trainingError = 0;
-    slot.retiredTableRate = 0;
+    slot.nextTableRate = -1;
     const auto result = original(port,request);
-    // The in-flight native plan still needs its original maximum, including
-    // when an explicit lower rate succeeds. Retire the maximum on exit.
-    auto &maximum = static_cast<uint8_t *>(port)[EDPTrainingRate::NativePort::maxRateCode];
-    if (slot.retiredTableRate && maximum == slot.retiredTableRate &&
+    // Publish the live table result for the next plan, even if the receiver
+    // did not ACK this plan's selector. Native still owns the current clock.
+    auto &maximum = static_cast<uint8_t *>(port)[maxRateCode];
+    if (slot.nextTableRate >= 0 && maximum == slot.plan.maximum &&
         self->tglObservationController == slot.controller && self->tglTrainingPanel(port) == ddi &&
-        field<const uint8_t *>(port,0x548) == slot.trainingConfig &&
-        field<const void *>(port,0x578) == slot.trainingAccess)
-        maximum = 0;
+        field<const uint8_t *>(port,0x548) == config && field<const void *>(port,0x578) == access &&
+        field<uint8_t>(port,capsValid) == 1 && tglPanelSourceCeiling(slot.controller,config) == slot.trainingCeiling) {
+        maximum = slot.caps.qualifiedTableRate = static_cast<uint8_t>(slot.nextTableRate);
+        slot.caps.tableRateCeiling = slot.trainingCeiling;
+    }
     return slot.trainingError ? slot.trainingError : result;
 }
 
@@ -21686,13 +21700,11 @@ uint32_t XE::programTGLPanelRate(void *port,const uint8_t *bytes) {
     if (ddi >= arrsize(tglPanelRates) || active != &tglPanelRates[ddi])
         return uint32_t(kIOReturnNotReady);
     auto &slot = *active;
-    const auto samePanel = [&] {
+    const auto validTraining = [&] {
         return self->tglObservationController == slot.controller && self->tglTrainingPanel(port) == ddi &&
             field<const uint8_t *>(port,0x548) == slot.trainingConfig &&
-            field<const void *>(port,0x578) == slot.trainingAccess && field<uint8_t>(port,NativePort::capsValid) == 1;
-    };
-    const auto validTraining = [&] {
-        return samePanel() && tglPanelSourceCeiling(slot.controller,slot.trainingConfig) == slot.trainingCeiling;
+            field<const void *>(port,0x578) == slot.trainingAccess && field<uint8_t>(port,NativePort::capsValid) == 1 &&
+            tglPanelSourceCeiling(slot.controller,slot.trainingConfig) == slot.trainingCeiling;
     };
     if (!validTraining())
         return uint32_t(kIOReturnNotReady);
@@ -21704,9 +21716,12 @@ uint32_t XE::programTGLPanelRate(void *port,const uint8_t *bytes) {
     const auto lanes = plan.lanes;
     if (!(TGLPanelLinkPlan::read(port) == plan))
         return uint32_t(kIOReturnIOError);
+    // After losing all usable rates, a native explicit clock can still be
+    // checked against the transmitter ceiling and the live receiver table.
+    const bool exceedsMaximum = plan.rate > plan.maximum && (plan.maximum || slot.caps.qualifiedTableRate);
     if (!slot.caps.edpRevisionKnown || slot.caps.edpRevision < 3 || slot.caps.edpRevision == 0xff || !validLanes(lanes) ||
         !validLanes(slot.caps.sink.maxLanes) || lanes > slot.caps.sink.maxLanes || plan.enhanced > 1 ||
-        plan.rate > plan.maximum || plan.rate > slot.trainingCeiling || plan.rate != plan.clock)
+        exceedsMaximum || plan.rate > slot.trainingCeiling || plan.rate != plan.clock)
         return uint32_t(kIOReturnUnsupported);
     const auto laneByte = static_cast<uint8_t>(lanes | (plan.enhanced<<7));
     if (!bytes || bytes[0] != plan.rate || bytes[1] != laneByte)
@@ -21717,15 +21732,10 @@ uint32_t XE::programTGLPanelRate(void *port,const uint8_t *bytes) {
     RateTable rates;
     if (const auto error = wrapTGLReadAUX(port,supportedLinkRates,rates.bytes,sizeof(rates.bytes)))
         return error;
-    if (!samePanel())
+    if (!validTraining())
         return uint32_t(kIOReturnNotReady);
-    if (slot.caps.qualifiedTableRate && slot.caps.tableRateConfig == slot.trainingConfig &&
-        slot.caps.access == slot.trainingAccess && rates.slotFor(slot.caps.qualifiedTableRate) < 0) {
-        slot.retiredTableRate = slot.caps.qualifiedTableRate;
-        slot.caps.qualifiedTableRate = 0;
-    }
-    if (tglPanelSourceCeiling(slot.controller,slot.trainingConfig) != slot.trainingCeiling)
-        return uint32_t(kIOReturnNotReady);
+    if (plan.maximum == slot.caps.qualifiedTableRate && rates.slotFor(plan.maximum) < 0)
+        slot.nextTableRate = rates.highestCode(slot.trainingCeiling);
     const auto index = rates.slotFor(plan.rate);
     if (index < 0)
         return uint32_t(kIOReturnUnsupported);

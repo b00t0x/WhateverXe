@@ -23,6 +23,7 @@ READ = '__ZN14AppleIntelPort7readAUXEjPvj'
 WRITE = '__ZN14AppleIntelPort8writeAUXEjPvj'
 TRAIN = '__ZN14AppleIntelPort12linkTrainingEP18AGDCDPPortConfig_t'
 FAST_TRAIN = '__ZN14AppleIntelPort16fastLinkTrainingEv'
+DO_TRAIN = '__ZN31AppleIntelFramebufferController14doLinkTrainingEP18AGDCDPPortConfig_tS1_'
 PATH = '__ZN21AppleIntelDisplayPath18getFirstPathByPortEP14AppleIntelPort'
 SETUP = '__ZN14AppleIntelPort9setupPortEv'
 LINK_CONFIG = '__ZN14AppleIntelPort13setLinkConfigEP18AGDCDPLinkConfig_t'
@@ -99,6 +100,7 @@ class Replay:
         self.installation = installation
         self.baseline = baseline
         self.native_branch = None
+        self.do_train = None
         self.aux = []
         self.sink = bytearray(0x2300)
         self.config, self.port = bytearray(0x40), bytearray(0x800)
@@ -323,9 +325,34 @@ class Replay:
         clock_params = bytearray(0x80)
         self.enable_clock(self.addr(self.controller),port,0,self.addr(clock_params))
         self.check_callbacks()
+        return self.source_plan()
+
+    def source_plan(self):
         return (get(self.port,0x128), get(self.port,0x124), get(self.port,0x140,'Q'))
 
-    def run_training(self, port, *, fast=False, phase_result=0, fast_result=0):
+    def do_link_training(self, port, rate, lanes, *, fast=False):
+        if self.do_train is None:
+            native = self.native
+            self.do_train = native.function(DO_TRAIN,U32,PTR,PTR,PTR)
+            self.port_list = (U64 * 1)()
+            put(native.mem,native.symbols['__ZN14AppleIntelPort6fPortsE'],C.addressof(self.port_list))
+            put(native.mem,native.symbols['__ZN14AppleIntelPort10fPortCountE'],1,'I')
+            self.port_methods = (U64 * 40)()
+            # Model HPD and the two hardware stop operations on a retrain.
+            self.port_methods[0x130//8] = self.callback(None,(PTR,),lambda _: None)
+            native.override('__ZN14AppleIntelPort8isHPDLowEv',
+                            self.callback(C.c_bool,(PTR,),lambda _: False))
+            native.override('__ZN31AppleIntelFramebufferController13disableClocksEP14AppleIntelPortS1_',
+                            self.callback(None,(PTR,PTR,PTR),lambda *_: None))
+        self.port_list[0] = port
+        put(self.port,0,C.addressof(self.port_methods))
+        request = bytearray(0x50)
+        put(request,0,1,'I')
+        request[0xa] = rate
+        request[0x13] = lanes
+        return self.run_training(port,fast=fast,request=request)
+
+    def run_training(self, port, *, fast=False, phase_result=0, fast_result=0, request=None):
         self.phase_result = phase_result
         self.fast_result = fast_result
         self.lookups.clear()
@@ -342,7 +369,11 @@ class Replay:
             instructions = b'\x89\xc7\xe8' + struct.pack('<i',target-(self.native.base+at+7))
             instructions += b'\xe9' + struct.pack('<i',end-(at+12))
             self.native.mem[at:at+len(instructions)] = instructions
-        result = self.train(port,0)
+        if request is None:
+            result = self.train(port,0)
+        else:
+            output = bytearray(0x50)
+            result = self.do_train(self.addr(self.controller),self.addr(request),self.addr(output))
         self.check_callbacks()
         return result
 
@@ -501,34 +532,84 @@ def check_table_cache(product, donor):
     print('PASS table qualification rejects a port configuration replaced during AUX')
 
 
-def check_live_table_qualification(product, donor):
+def check_native_table_retries(product, donor):
     replay = Replay(product, donor)
     high = (0x14,1,540000000)
     low = (0x0a,2,270000000)
+    explicit = (0x06,2,162000000)
+    initial = (8100,13500,27000)
+    lower_table = struct.pack('<8H',8100,13500,0,0,0,0,0,0)
     for extended in (None, 0):
         for fast in (False, True):
-            for request in (None, 0x06):
-                port = replay.prepare(SHARP,ext=extended)
+            for fail_first in (False, True):
+                port = replay.prepare(initial,ext=extended)
                 assert replay.probe(port) == 0 and replay.source(port) == high
-                assert replay.run_training(port,fast=fast) == 0 and replay.sink[SELECT]&7 == 7
-                replay.sink[0x10:0x20] = struct.pack('<8H',*DELL,0,0,0,0)
-                if request:
-                    assert replay.source(port,request) == (0x06,2,162000000)
-                replay.aux.clear()
-                result = replay.run_training(port,fast=fast)
-                if request:
-                    assert result == 0 and replay.sink[SELECT]&7 == 0, replay.aux
+                replay.sink[0x10:0x20] = lower_table
+                for attempt in range(2):
+                    replay.aux.clear()
+                    fail = fail_first and attempt == 0
+                    replay.fail = ('W',SELECT) if fail else None
+                    result = replay.do_link_training(port,0x06,2,fast=fast)
+                    assert result == (AUX_ERROR if fail else 0), (hex(result),replay.aux)
+                    assert replay.source_plan() == explicit and replay.baud() == 1620000
+                    assert replay.port[0x0f] == 0x0a and replay.port[0x115] == 1
+                    assert replay.sink[SELECT]&7 == (5 if fail else 0)
                     assert [op for op in replay.aux if op[0] == 'W'] == [
                         ('W',BANK_LANES,b'\x02'),('W',SELECT,b'\xa0')]
-                else:
-                    assert result == UNSUPPORTED and replay.aux == [('R',0x10,16)]
-                assert replay.port[0x0f] == 0, (extended,fast,request,replay.aux)
-                replay.aux.clear()
-                assert replay.probe(port) == 0 and replay.port[0x0f] == 0x0a
-                assert replay.aux == [('R',0x10,16)]
-                assert replay.source(port,0x0a if request else None) == low
-                assert replay.run_training(port,fast=fast) == 0 and replay.sink[SELECT]&7 == 3
+                    assert replay.native_calls == ([] if fail else [('fast' if fast else 'normal',0)])
+                    assert not any(op[0] == 'R' and op[1] in (0,0x2200,0x700) for op in replay.aux)
 
+            for probe in (False, True):
+                port = replay.prepare(initial,ext=extended)
+                assert replay.probe(port) == 0 and replay.source(port) == high
+                replay.sink[0x10:0x20] = lower_table
+                replay.aux.clear()
+                assert replay.run_training(port,fast=fast) == UNSUPPORTED
+                assert replay.aux == [('R',0x10,16)] and not replay.native_calls
+                assert replay.source_plan() == high and replay.port[0x0f] == 0x0a
+                replay.aux.clear()
+                if probe:
+                    assert replay.probe(port) == 0 and not replay.aux
+                assert replay.source(port) == low and replay.baud() == 2700000
+                assert replay.run_training(port,fast=fast) == 0 and replay.sink[SELECT]&7 == 1
+
+            for unusable in (0, 10800):
+                port = replay.prepare(initial,ext=extended)
+                assert replay.probe(port) == 0 and replay.source(port) == high
+                replay.sink[0x10:0x20] = struct.pack('<8H',unusable,0,0,0,0,0,0,0)
+                for _ in range(2):
+                    replay.aux.clear()
+                    assert replay.do_link_training(port,0x06,2,fast=fast) == UNSUPPORTED
+                    assert ('R',0x10,16) in replay.aux and not any(op[0] == 'W' for op in replay.aux)
+                    assert replay.port[0x0f] == 0 and replay.port[0x115] == 1
+                    assert replay.source_plan() == explicit and replay.baud() == 1620000
+                replay.sink[0x10:0x20] = lower_table
+                replay.aux.clear()
+                assert replay.do_link_training(port,0x06,2,fast=fast) == 0
+                assert [op for op in replay.aux if op[0] == 'W'] == [
+                    ('W',BANK_LANES,b'\x02'),('W',SELECT,b'\xa0')]
+                assert replay.port[0x0f] == 0x0a and replay.port[0x115] == 1
+                assert replay.source_plan() == explicit and replay.baud() == 1620000
+                assert replay.set_config(port,0) == 0
+                assert replay.source(port) == low and replay.baud() == 2700000
+                assert replay.run_training(port,fast=fast) == 0 and replay.sink[SELECT]&7 == 1
+
+            port = replay.prepare((),ext=extended)
+            assert replay.probe(port) == UNSUPPORTED
+            replay.sink[0x10:0x20] = lower_table
+            replay.aux.clear()
+            assert replay.do_link_training(port,0x06,2,fast=fast) == NOT_READY
+            assert not any(op[0] == 'W' for op in replay.aux)
+            assert replay.probe(port) == 0
+            assert replay.do_link_training(port,0x06,2,fast=fast) == 0
+            print(f'PASS native retraining, lower automatic plan and empty-table retry (extended={extended}, fast={fast})')
+
+
+def check_live_table_qualification(product, donor):
+    replay = Replay(product, donor)
+    high = (0x14,1,540000000)
+    for extended in (None, 0):
+        for fast in (False, True):
             port = replay.prepare(SHARP,ext=extended)
             assert replay.probe(port) == 0 and replay.source(port) == high
             replay.fail = ('R',0x10)
@@ -543,7 +624,7 @@ def check_live_table_qualification(product, donor):
             assert replay.run_training(port,fast=fast) == 0 and replay.sink[SELECT]&7 == 2
             replay.aux.clear()
             assert replay.probe(port) == 0 and replay.source(port) == high and not replay.aux
-            print(f'PASS table loss, explicit fallback, slot movement, and AUX retry (extended={extended}, fast={fast})')
+            print(f'PASS table slot movement and AUX retry (extended={extended}, fast={fast})')
 
 
 class ChangingQualificationReplay(Replay):
@@ -583,6 +664,10 @@ class ChangingQualificationReplay(Replay):
         self.change_at('path lookup')
         return super().lookup_path(port)
 
+    def leave_training(self, branch, result):
+        self.change_at('native continuation')
+        return super().leave_training(branch,result)
+
 
 def check_qualification_boundaries(product, donor):
     replay = ChangingQualificationReplay(product,donor,panel_mask=3)
@@ -595,8 +680,9 @@ def check_qualification_boundaries(product, donor):
                 replay.replacement_access = C.c_uint64(replay.access.value)
                 if not cold:
                     assert replay.probe(port) == 0 and replay.source(port) == (0x14,1,540000000)
-                    replay.sink[0x10:0x20] = struct.pack('<8H',*DELL,0,0,0,0)
+                    replay.sink[0x10:0x20] = bytes(16)
                     assert replay.run_training(port) == UNSUPPORTED
+                    assert replay.port[0x0f] == 0 and replay.port[0x115] == 1
                     replay.sink[0x10:0x20] = struct.pack('<8H',*SHARP)
                 replay.event = ((0x10,16),change)
                 assert replay.probe(port) == NOT_READY and replay.port[0x0f] == 0, (
@@ -744,11 +830,30 @@ def check_writer_qualification(product, donor):
             assert replay.event is None and replay.sink[SELECT]&7 == 5, replay.aux
             writes = [op for op in replay.aux if op[0] == 'W']
             assert writes == ([('W',BANK_LANES,b'\x81')] if stage == 'lane write' else []), replay.aux
+
+        port = replay.prepare((8100,13500),cap=0x40)
+        assert replay.probe(port) == 0 and replay.port[0x0f] == 0x0a
+        replay.sink[0x10:0x20] = struct.pack('<8H',8100,27000,0,0,0,0,0,0)
+        assert replay.do_link_training(port,0x06,2,fast=fast) == 0
+        assert replay.port[0x0f] == 0x06 and replay.sink[SELECT]&7 == 0
+
+        for change in ('owner','invalid','ceiling'):
+            port = replay.prepare((8100,13500,27000))
+            replay.replacement_config = bytearray(replay.config)
+            assert replay.probe(port) == 0 and replay.port[0x0f] == 0x14
+            replay.sink[0x10:0x20] = struct.pack('<8H',8100,13500,40500,0,0,0,0,0)
+            # The receiver accepted RBR, but the native continuation can
+            # change the owner, source ceiling or cache lifetime before exit.
+            replay.event = ('native continuation',change)
+            assert replay.do_link_training(port,0x06,2,fast=fast) == 0
+            assert replay.event is None and replay.sink[SELECT]&7 == 0
+            assert replay.port[0x0f] == 0x14, (change,replay.aux)
     print('PASS writer refuses a stale ceiling or owner and stops writes on native invalidation')
 
 
 def run_cases(product, donor):
     check_table_cache(product,donor)
+    check_native_table_retries(product,donor)
     check_live_table_qualification(product,donor)
     check_qualification_boundaries(product,donor)
     check_writer_qualification(product,donor)
@@ -818,6 +923,22 @@ def run_cases(product, donor):
     replay.run_training(port)
     assert len(replay.aux) == 1 and replay.aux[0][:2] == ('W',BANK_WIDTH), replay.aux
     print('PASS existing legacy eDP, extended legacy caps and external DP bypass')
+
+    # Native explicit HBR is usable before a capability probe, and a failed
+    # probe does not make a subsequent native HBR request table-dependent.
+    for failed_probe in (False, True):
+        port = replay.prepare((),legacy=0x0a)
+        if failed_probe:
+            replay.fail = ('R',0)
+            result = replay.probe(port)
+            assert result == AUX_ERROR, (hex(result),replay.aux)
+            replay.fail = None
+        replay.port[0x11] = 2 # Lane limit consumed by the native AGDC request.
+        replay.aux.clear()
+        assert replay.do_link_training(port,0x0a,2) == 0
+        assert replay.source_plan() == (0x0a,2,270000000) and replay.baud() == 2700000
+        assert [op for op in replay.aux if op[0] == 'W'] == [('W',BANK_WIDTH,b'\x0a\x02')]
+    print('PASS native explicit HBR before and after a failed probe')
 
     for table, opts in (((10800,12150),{}), ((8100,0,27000),{'cap':0x40}),
                         (SHARP,{'edp_revision':2})):

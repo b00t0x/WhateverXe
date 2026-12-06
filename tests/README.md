@@ -58,9 +58,15 @@ platform limit change or a replacement port configuration, rejection of a stale
 maximum when extended refresh fails after a configuration change, and
 first qualification, requalification and refresh rollback across AUX-time
 owner, transmitter ceiling or native validity changes. Both writers use
-the live slot, preserve an established maximum on a failed table read,
-and invalidate a missing maximum for the next probe even when the current
-explicit lower rate succeeds. Cached extended caps across a later AUX failure,
+the live slot and preserve an established maximum on a failed table read.
+The donor's `doLinkTraining` issues consecutive explicit RBR requests
+without a capability probe, with and without a selector write error on the
+first request. A live table that has lost HBR2 supplies the next automatic
+maximum after native training returns, while the current source clock and
+receiver writes use the current plan. Publication requires the same owner,
+ceiling and valid native caps. An empty or unrepresentable table clears the
+maximum and leaves a previously qualified panel eligible to retry an
+explicit native plan against a later live table. Cached extended caps across a later AUX failure,
 legacy eDP, external DP, AUX probe and training failures/retries and donor
 admission are covered. A native path refusal must leave the sink untouched.
 Fast-to-normal fallback tests late commit, reuse of the committed rate, and
