@@ -51,7 +51,16 @@ and [Sharp table](https://github.com/b00t0x/WhateverXe/issues/154) supply
 the slot and line-rate expectations. Rate admission, shifted slots, a lower
 explicit native request, the board's 3.24 Gbit/s mode, extended caps and
 recovery from base fallback, preservation of a usable base cache when
-refresh reads or table qualification fail, cached extended caps across a later AUX failure,
+refresh reads or table qualification fail, table-only cache hits without AUX
+traffic, requalification after native invalidation, rejection when the port
+configuration changes during qualification, requalification after a board or
+platform limit change or a replacement port configuration, rejection of a stale
+maximum when extended refresh fails after a configuration change, and
+first qualification, requalification and refresh rollback across AUX-time
+owner, transmitter ceiling or native validity changes. Both writers use
+the live slot, preserve an established maximum on a failed table read,
+and invalidate a missing maximum for the next probe even when the current
+explicit lower rate succeeds. Cached extended caps across a later AUX failure,
 legacy eDP, external DP, AUX probe and training failures/retries and donor
 admission are covered. A native path refusal must leave the sink untouched.
 Fast-to-normal fallback tests late commit, reuse of the committed rate, and

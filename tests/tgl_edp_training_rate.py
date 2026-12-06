@@ -41,6 +41,7 @@ BANK_LANES = 0x101
 SELECT = 0x115
 IO_ERROR = 0xe00002ca
 AUX_ERROR = 0xe00002d6
+NOT_READY = 0xe00002d8
 UNSUPPORTED = 0xe00002c7
 PHASE_ERROR = 0xe00002bc
 PTR, U32, U64 = C.c_void_p, C.c_uint32, C.c_uint64
@@ -426,7 +427,331 @@ def check_plan_changes(product, donor):
     print('PASS a changed native plan cannot authorize new receiver settings or training patterns')
 
 
+def check_table_cache(product, donor):
+    replay = Replay(product, donor)
+    plan = (0x14,1,540000000)
+    for extended in (None, 0):
+        port = replay.prepare(SHARP,alternate_reset=True,ext=extended)
+        assert replay.probe(port) == 0
+        assert (replay.port[0x115],replay.port[0x0f],replay.source(port)) == (1,0x14,plan)
+        replay.aux.clear()
+        replay.fail = ('R',0x10)
+        result = replay.probe(port)
+        observed = (result,replay.port[0x115],replay.port[0x0f],replay.source(port),replay.aux)
+        assert observed == (0,1,0x14,plan,[]), (extended,observed)
+
+        # Invalidation ends the qualification even on the same port object.
+        replay.port[0x115] = 0
+        assert replay.probe(port) == AUX_ERROR and ('R',0x10,16) in replay.aux
+        replay.fail = None
+        assert replay.probe(port) == 0 and replay.source(port) == plan
+
+        # HBR2 moved from slot 7 to slot 2 without changing the source plan.
+        replay.sink[0x10:0x20] = struct.pack('<8H',*SPARSE,*([0]*(8-len(SPARSE))))
+        replay.aux.clear()
+        assert replay.run_training(port,fast=extended is not None) == 0
+        assert replay.aux[0] == ('R',0x10,16) and replay.sink[SELECT]&7 == 2
+    print('PASS table-only cache hits preserve HBR2 without AUX; invalidation and both writers read the live table')
+
+    for change, plan in (('board',(0x0c,2,324000000)), ('platform',(0x0a,2,270000000)),
+                         ('config',(0x14,1,540000000))):
+        port = replay.prepare(SHARP,ext=0)
+        assert replay.probe(port) == 0 and replay.source(port) == (0x14,1,540000000)
+        if change == 'platform':
+            replay.platform[0xf8] = 0x40
+        else:
+            replacement = bytearray(replay.config)
+            replacement[0x15] = int(change == 'board')
+            put(replay.port,0x548,replay.addr(replacement))
+        replay.fail = ('R',0x10)
+        replay.aux.clear()
+        assert replay.probe(port) == AUX_ERROR and replay.port[0x0f] == 0
+        assert replay.aux == [('R',0x10,16)], replay.aux
+        replay.fail = None
+        assert replay.probe(port) == 0 and replay.source(port) == plan
+    print('PASS changed board, platform or configuration requires fresh table qualification')
+
+    port = replay.prepare(SHARP,ext=0,lanes=4,ext_lanes=2)
+    replay.fail = ('R',0x2200)
+    assert replay.probe(port) == 0 and replay.source(port) == (0x14,1,540000000)
+    replacement = bytearray(replay.config)
+    replacement[0x15] = 1
+    put(replay.port,0x548,replay.addr(replacement))
+    replay.fail = ('R',0x10)
+    replay.aux.clear()
+    assert replay.probe(port) == AUX_ERROR and replay.port[0x0f] == 0
+    assert ('R',0x2200,16) in replay.aux and ('R',0x10,16) in replay.aux
+    assert not any(op[0] == 'W' for op in replay.aux), replay.aux
+    replay.fail = None
+    assert replay.probe(port) == 0 and replay.port[0x11] == 2
+    assert replay.source(port) == (0x0c,2,324000000)
+    print('PASS failed extended refresh cannot restore a rate qualified for a different configuration')
+
+    class ChangedOwnerReplay(Replay):
+        def read_aux(self, port, reg, data, length):
+            result = super().read_aux(port,reg,data,length)
+            if reg == 0x10:
+                put(self.port,0x548,self.addr(self.replacement_config))
+            return result
+
+    changed = ChangedOwnerReplay(product, donor)
+    port = changed.prepare(SHARP,alternate_reset=False)
+    changed.replacement_config = bytearray(changed.config)
+    assert changed.probe(port) == NOT_READY and changed.port[0x0f] == 0, changed.aux
+    print('PASS table qualification rejects a port configuration replaced during AUX')
+
+
+def check_live_table_qualification(product, donor):
+    replay = Replay(product, donor)
+    high = (0x14,1,540000000)
+    low = (0x0a,2,270000000)
+    for extended in (None, 0):
+        for fast in (False, True):
+            for request in (None, 0x06):
+                port = replay.prepare(SHARP,ext=extended)
+                assert replay.probe(port) == 0 and replay.source(port) == high
+                assert replay.run_training(port,fast=fast) == 0 and replay.sink[SELECT]&7 == 7
+                replay.sink[0x10:0x20] = struct.pack('<8H',*DELL,0,0,0,0)
+                if request:
+                    assert replay.source(port,request) == (0x06,2,162000000)
+                replay.aux.clear()
+                result = replay.run_training(port,fast=fast)
+                if request:
+                    assert result == 0 and replay.sink[SELECT]&7 == 0, replay.aux
+                    assert [op for op in replay.aux if op[0] == 'W'] == [
+                        ('W',BANK_LANES,b'\x02'),('W',SELECT,b'\xa0')]
+                else:
+                    assert result == UNSUPPORTED and replay.aux == [('R',0x10,16)]
+                assert replay.port[0x0f] == 0, (extended,fast,request,replay.aux)
+                replay.aux.clear()
+                assert replay.probe(port) == 0 and replay.port[0x0f] == 0x0a
+                assert replay.aux == [('R',0x10,16)]
+                assert replay.source(port,0x0a if request else None) == low
+                assert replay.run_training(port,fast=fast) == 0 and replay.sink[SELECT]&7 == 3
+
+            port = replay.prepare(SHARP,ext=extended)
+            assert replay.probe(port) == 0 and replay.source(port) == high
+            replay.fail = ('R',0x10)
+            replay.aux.clear()
+            assert replay.run_training(port,fast=fast) == AUX_ERROR and replay.aux == [('R',0x10,16)]
+            replay.aux.clear()
+            assert replay.probe(port) == 0 and replay.source(port) == high and not replay.aux
+            replay.fail = None
+            assert replay.run_training(port,fast=fast) == 0 and replay.sink[SELECT]&7 == 7
+            replay.sink[0x10:0x20] = struct.pack('<8H',*SPARSE,0,0,0,0,0)
+            replay.aux.clear()
+            assert replay.run_training(port,fast=fast) == 0 and replay.sink[SELECT]&7 == 2
+            replay.aux.clear()
+            assert replay.probe(port) == 0 and replay.source(port) == high and not replay.aux
+            print(f'PASS table loss, explicit fallback, slot movement, and AUX retry (extended={extended}, fast={fast})')
+
+
+class ChangingQualificationReplay(Replay):
+    event = None
+
+    def change_at(self, stage):
+        if self.event and stage == self.event[0]:
+            _, change = self.event
+            self.event = None
+            if change == 'ceiling':
+                self.platform[0xf8] |= 0x40
+            elif change == 'invalid':
+                self.port[0x115] = 0
+            elif change == 'ddi':
+                put(self.replacement_config,0,1,'I')
+                put(self.port,0x548,self.addr(self.replacement_config))
+                put(self.port,0x120,1,'I')
+            elif change == 'access':
+                access = C.addressof(self.replacement_access)
+                put(self.port,0x578,access)
+                put(self.controller,0xc40,access)
+            else:
+                put(self.port,0x548,self.addr(self.replacement_config))
+
+    def read_aux(self, port, reg, data, length):
+        result = super().read_aux(port,reg,data,length)
+        self.change_at((reg,length))
+        return result
+
+    def write_aux(self, port, reg, data, length):
+        result = super().write_aux(port,reg,data,length)
+        if reg == BANK_LANES:
+            self.change_at('lane write')
+        return result
+
+    def lookup_path(self, port):
+        self.change_at('path lookup')
+        return super().lookup_path(port)
+
+
+def check_qualification_boundaries(product, donor):
+    replay = ChangingQualificationReplay(product,donor,panel_mask=3)
+    for extended in (None, 0):
+        for cold in (True, False):
+            for change in ('ceiling','invalid','owner','access'):
+                put(replay.controller,0xc40,C.addressof(replay.access))
+                port = replay.prepare(SHARP,ext=extended,alternate_reset=False)
+                replay.replacement_config = bytearray(replay.config)
+                replay.replacement_access = C.c_uint64(replay.access.value)
+                if not cold:
+                    assert replay.probe(port) == 0 and replay.source(port) == (0x14,1,540000000)
+                    replay.sink[0x10:0x20] = struct.pack('<8H',*DELL,0,0,0,0)
+                    assert replay.run_training(port) == UNSUPPORTED
+                    replay.sink[0x10:0x20] = struct.pack('<8H',*SHARP)
+                replay.event = ((0x10,16),change)
+                assert replay.probe(port) == NOT_READY and replay.port[0x0f] == 0, (
+                    extended,cold,change,replay.port[0x115],replay.aux)
+                assert replay.event is None
+                assert replay.probe(port) == 0
+                expected = (0x0a,2,270000000) if change == 'ceiling' else (0x14,1,540000000)
+                assert replay.source(port) == expected
+                print(f'PASS qualification interrupted by {change} (extended={extended}, cold={cold})')
+
+    put(replay.controller,0xc40,C.addressof(replay.access))
+    for ready in (False, True):
+        for change in ('ceiling','invalid','owner'):
+            port = replay.prepare(SHARP,ext=0,lanes=4,ext_lanes=2)
+            replay.replacement_config = bytearray(replay.config)
+            replay.fail = ('R',0x2200)
+            assert replay.probe(port) == 0 and replay.source(port) == (0x14,1,540000000)
+            if ready:
+                replay.fail = ('R',0x10)
+            replay.event = ((0x2200,16),change)
+            replay.aux.clear()
+            result = replay.probe(port)
+            if not ready and change != 'owner':
+                # The new ceiling or cold cache can qualify from a fresh read.
+                expected = 0x0a if change == 'ceiling' else 0x14
+                assert (result,replay.port[0x0f]) == (0,expected) and ('R',0x10,16) in replay.aux, replay.aux
+            else:
+                assert result != 0, (ready,change,replay.aux)
+                if change != 'owner':
+                    assert replay.port[0x0f] == 0, replay.aux
+            replay.fail = None
+            assert replay.probe(port) == 0
+            expected = (0x0a,2,270000000) if change == 'ceiling' else (0x14,1,540000000)
+            assert replay.source(port) == expected
+            print(f'PASS extended refresh with {change} (inputs ready={ready})')
+
+
+    for change in ('table','ceiling','invalid','owner'):
+        # A failed staged refresh must neither resurrect a disproved table
+        # maximum nor publish the speculative replacement for a changed owner.
+        port = replay.prepare(SHARP,ext=0,lanes=4,ext_lanes=2,alternate_reset=change == 'table')
+        replay.replacement_config = bytearray(replay.config)
+        replay.fail = ('R',0x2200)
+        assert replay.probe(port) == 0 and replay.source(port) == (0x14,1,540000000)
+        if change == 'table':
+            replay.sink[0x10:0x20] = struct.pack('<8H',*DELL,0,0,0,0)
+            replay.fail = ('R',0x90)
+        else:
+            replay.fail = ('R',0x10) if change == 'ceiling' else None
+            replay.event = ((0x10,16),change)
+        replay.aux.clear()
+        result = replay.probe(port)
+        assert result != 0 and replay.port[0x0f] == 0, (change,hex(result),replay.aux)
+        assert ('R',0x10,16) in replay.aux and not any(op[0] == 'W' for op in replay.aux)
+        if change == 'invalid':
+            assert replay.port[0x115] == 0
+        replay.fail = None
+        assert replay.probe(port) == 0
+        expected = (0x0a,2,270000000) if change in ('table','ceiling') else (0x14,1,540000000)
+        assert replay.source(port) == expected
+        print(f'PASS staged refresh cannot restore the old maximum after {change}')
+
+
+    for ext in (None, 0x14):
+        port = replay.prepare(SHARP,legacy=0x14,ext=ext)
+        replay.replacement_config = bytearray(replay.config)
+        if ext:
+            replay.fail = ('R',0x2200)
+            assert replay.probe(port) == 0
+            replay.fail = None
+        replay.event = ((0x90,1),'owner')
+        assert replay.probe(port) == 0 and replay.port[0x0f] == 0x14
+        assert replay.event is None
+    old_port, old_config = replay.port, replay.config
+    newer = replay.prepare(SHARP,legacy=0x14)
+    assert replay.probe(newer) == 0 and replay.source(newer) == (0x14,1,540000000)
+    replay.port, replay.config = old_port, old_config
+    replay.port[0x115] = 0
+    assert replay.source(port) == (0x14,1,540000000)
+    replay.aux.clear()
+    assert replay.run_training(port) == 0 and replay.aux == [('W',BANK_WIDTH,b'\x14\x81')]
+    print('PASS explicit-capability probes and unowned legacy training preserve native behavior')
+
+    for ext in (None, 0):
+        for change in ('owner','ddi'):
+            port = replay.prepare(SHARP,ext=ext)
+            replay.replacement_config = bytearray(replay.config)
+            if ext is not None:
+                replay.fail = ('R',0x2200)
+                assert replay.probe(port) == 0
+                replay.fail = None
+            replay.event = ((0x90,1),change)
+            assert replay.probe(port) == NOT_READY and replay.event is None
+            replay.aux.clear()
+            assert replay.run_training(port) == NOT_READY and not replay.aux
+            assert replay.probe(port) == 0 and ('R',0,16) in replay.aux
+            assert replay.source(port) == (0x14,1,540000000)
+            assert replay.run_training(port) == 0 and replay.sink[SELECT]&7 == 7
+    port = replay.prepare(SHARP)
+    assert replay.probe(port) == 0 and replay.source(port) == (0x14,1,540000000)
+    replay.replacement_config = bytearray(replay.config)
+    replay.event = ('before training','ddi')
+    replay.change_at('before training')
+    replay.aux.clear()
+    assert replay.run_training(port) == NOT_READY and not replay.aux
+    assert replay.probe(port) == 0 and ('R',0,16) in replay.aux
+    assert replay.source(port) == (0x14,1,540000000)
+    assert replay.run_training(port) == 0 and replay.sink[SELECT]&7 == 7
+    print('PASS config or DDI replacement retries through the table writer')
+
+    port = replay.prepare(SHARP)
+    assert replay.probe(port) == 0 and replay.source(port) == (0x14,1,540000000)
+    replay.replacement_access = C.c_uint64(replay.access.value)
+    replay.event = ('before training','access')
+    replay.change_at('before training')
+    replay.sink[0x700] = 2
+    replay.aux.clear()
+    assert replay.run_training(port) == NOT_READY and not replay.aux
+    assert replay.probe(port) == UNSUPPORTED and ('R',0x700,1) in replay.aux
+    assert replay.port[0x0f] == 0
+    print('PASS replacing AUX access requires the new receiver revision before table training')
+
+
+def check_writer_qualification(product, donor):
+    replay = ChangingQualificationReplay(product,donor)
+    for fast in (False, True):
+        port = replay.prepare(SHARP)
+        assert replay.probe(port) == 0 and replay.source(port) == (0x14,1,540000000)
+        replay.platform[0xf8] |= 0x40
+        replay.aux.clear()
+        assert replay.run_training(port,fast=fast) == UNSUPPORTED and not replay.aux
+        assert replay.probe(port) == 0 and replay.source(port) == (0x0a,2,270000000)
+        assert replay.run_training(port,fast=fast) == 0
+
+        for stage, change in (('before training','owner'), ('before training','invalid'),
+                              ('path lookup','owner'), ('lane write','invalid')):
+            port = replay.prepare(SHARP)
+            replay.replacement_config = bytearray(replay.config)
+            assert replay.probe(port) == 0 and replay.source(port) == (0x14,1,540000000)
+            replay.aux.clear()
+            replay.event = (stage,change)
+            if stage == 'before training':
+                replay.change_at(stage)
+            assert replay.run_training(port,fast=fast) == NOT_READY
+            assert replay.event is None and replay.sink[SELECT]&7 == 5, replay.aux
+            writes = [op for op in replay.aux if op[0] == 'W']
+            assert writes == ([('W',BANK_LANES,b'\x81')] if stage == 'lane write' else []), replay.aux
+    print('PASS writer refuses a stale ceiling or owner and stops writes on native invalidation')
+
+
 def run_cases(product, donor):
+    check_table_cache(product,donor)
+    check_live_table_qualification(product,donor)
+    check_qualification_boundaries(product,donor)
+    check_writer_qualification(product,donor)
     replay = Replay(product,donor)
     expect_link(replay,DELL,2700000,3,2,caps={'stale':0x14,'old_selector':0xa3})
     expect_link(replay,SHARP,5400000,7,1,fast=True,caps={'old_selector':0xa0})
