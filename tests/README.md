@@ -59,16 +59,23 @@ maximum when extended refresh fails after a configuration change, and
 first qualification, requalification and refresh rollback across AUX-time
 owner, transmitter ceiling or native validity changes. Both writers use
 the live slot and preserve an established maximum on a failed table read.
-The donor's `doLinkTraining` issues consecutive explicit RBR requests
-without a capability probe, with and without a selector write error on the
-first request. A live table that has lost HBR2 supplies the next automatic
-maximum after native training returns, while the current source clock and
-receiver writes use the current plan. Publication requires the same owner,
-ceiling and valid native caps. An empty or unrepresentable table clears the
-maximum and leaves a previously qualified panel eligible to retry an
-explicit native plan against a later live table. Cached extended caps across a later AUX failure,
-legacy eDP, external DP, AUX probe and training failures/retries and donor
-admission are covered. A native path refusal must leave the sink untouched.
+The donor's `doLinkTraining` issues consecutive explicit RBR requests without
+a capability probe, with and without a selector write error on the first
+request. It also retries RBR after a failed staged DSC read restores the
+same panel's base capabilities and retires an absent HBR2 maximum. A live
+change supplies the next automatic maximum after native training returns,
+while the current clock and receiver writes use the current plan. After a
+confirmed drop to HBR, a normal probe can recover restored HBR2 and keeps
+the qualified HBR on a transient table read failure. An explicit HBR2
+request can also train from the lower cached maximum. Publication requires
+the same owner, ceiling and valid native caps. An empty or unrepresentable
+table clears the maximum and leaves a previously qualified panel eligible
+to retry an explicit native plan against a later live table. A failed base
+read during a configuration replacement blocks training only with confirmed
+table ownership. Unknown and known legacy receivers still take native HBR.
+Cached extended caps across a later AUX failure, external DP, AUX probe and
+training failures/retries and donor admission are covered. A native path
+refusal must leave the sink untouched.
 Fast-to-normal fallback tests late commit, reuse of the committed rate, and
 termination before training patterns after a failed transaction. The legacy
 writer keeps the native continuation even on a raw AUX failure. The installer

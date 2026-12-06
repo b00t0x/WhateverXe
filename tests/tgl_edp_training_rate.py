@@ -569,7 +569,7 @@ def check_native_table_retries(product, donor):
                 assert replay.source_plan() == high and replay.port[0x0f] == 0x0a
                 replay.aux.clear()
                 if probe:
-                    assert replay.probe(port) == 0 and not replay.aux
+                    assert replay.probe(port) == 0 and replay.aux == [('R',0x10,16)]
                 assert replay.source(port) == low and replay.baud() == 2700000
                 assert replay.run_training(port,fast=fast) == 0 and replay.sink[SELECT]&7 == 1
 
@@ -603,6 +603,56 @@ def check_native_table_retries(product, donor):
             assert replay.probe(port) == 0
             assert replay.do_link_training(port,0x06,2,fast=fast) == 0
             print(f'PASS native retraining, lower automatic plan and empty-table retry (extended={extended}, fast={fast})')
+
+
+def check_table_maximum_recovery(product, donor):
+    replay = Replay(product,donor)
+    high = (0x14,1,540000000)
+    low = (0x0a,2,270000000)
+    initial = (8100,13500,27000)
+    higher_table = struct.pack('<8H',*initial,0,0,0,0,0)
+    lower_table = struct.pack('<8H',8100,13500,0,0,0,0,0,0)
+    for extended in (None, 0):
+        for fast in (False, True):
+            for recovery in ('probe','explicit','refresh fault'):
+                port = replay.prepare(initial,ext=extended)
+                assert replay.probe(port) == 0 and replay.source(port) == high
+                replay.sink[0x10:0x20] = lower_table
+                replay.aux.clear()
+                assert replay.run_training(port,fast=fast) == UNSUPPORTED
+                assert replay.aux == [('R',0x10,16)] and not replay.native_calls
+                assert replay.probe(port) == 0 and replay.source(port) == low
+                assert replay.run_training(port,fast=fast) == 0 and replay.sink[SELECT]&7 == 1
+
+                replay.sink[0x10:0x20] = higher_table
+                if recovery == 'refresh fault':
+                    replay.after_write = False
+                    replay.fail = ('R',0x10)
+                    replay.aux.clear()
+                    assert replay.probe(port) == 0 and replay.aux == [('R',0x10,16)]
+                    assert replay.port[0x0f] == 0x0a and replay.source(port) == low
+                    replay.fail = None
+                if recovery != 'explicit':
+                    replay.aux.clear()
+                    assert replay.probe(port) == 0
+                    assert replay.port[0x0f] == 0x14 and replay.source(port) == high
+                    assert replay.aux == [('R',0x10,16)]
+                replay.aux.clear()
+                assert replay.do_link_training(port,0x14,1,fast=fast) == 0
+                assert replay.source_plan() == high and replay.baud() == 5400000
+                assert replay.port[0x0f] == 0x14 and replay.sink[SELECT]&7 == 2
+                assert [op for op in replay.aux if op[0] == 'W'] == [
+                    ('W',BANK_LANES,b'\x01'),('W',SELECT,b'\xa2')]
+
+            # A live read while training the lower plan can discover a higher
+            # maximum. The next plan uses it while this write stays at HBR.
+            port = replay.prepare(initial[:2],ext=extended)
+            assert replay.probe(port) == 0 and replay.source(port) == low
+            replay.sink[0x10:0x20] = higher_table
+            assert replay.run_training(port,fast=fast) == 0
+            assert replay.source_plan() == low and replay.sink[SELECT]&7 == 1
+            assert replay.probe(port) == 0 and replay.source(port) == high
+            print(f'PASS live and probed HBR2 recovery, including a transient refresh fault (extended={extended}, fast={fast})')
 
 
 def check_live_table_qualification(product, donor):
@@ -667,6 +717,61 @@ class ChangingQualificationReplay(Replay):
     def leave_training(self, branch, result):
         self.change_at('native continuation')
         return super().leave_training(branch,result)
+
+
+def check_staged_table_retry(product, donor):
+    replay = Replay(product,donor)
+    for fast in (False, True):
+        port = replay.prepare(SHARP,ext=0,lanes=4,ext_lanes=2)
+        replay.fail = ('R',0x2200)
+        assert replay.probe(port) == 0 and replay.source(port) == (0x14,1,540000000)
+
+        replay.sink[0x10:0x20] = struct.pack('<8H',*DELL,0,0,0,0)
+        replay.fail = ('R',0x90)
+        replay.aux.clear()
+        assert replay.probe(port) == AUX_ERROR
+        assert ('R',0x10,16) in replay.aux and ('R',0x90,1) in replay.aux
+        assert (replay.port[0x0f],replay.port[0x11],replay.port[0x115]) == (0,4,1)
+        assert not any(op[0] == 'W' for op in replay.aux)
+
+        replay.aux.clear()
+        assert replay.do_link_training(port,0x06,2,fast=fast) == 0
+        assert replay.source_plan() == (0x06,2,162000000) and replay.baud() == 1620000
+        assert replay.port[0x0f] == 0x0a and replay.sink[SELECT]&7 == 0
+        assert replay.aux[0] == ('R',0x10,16)
+        assert not any(op[0] == 'R' and op[1] in (0,0x90,0x2200) for op in replay.aux)
+        assert [op for op in replay.aux if op[0] == 'W'] == [
+            ('W',BANK_LANES,b'\x02'),('W',SELECT,b'\xa0')]
+        assert replay.native_calls == [('fast' if fast else 'normal',0)]
+    print('PASS failed staged DSC read retires absent HBR2 and preserves direct native RBR retry')
+
+
+def check_canceled_probe_ownership(product, donor):
+    replay = ChangingQualificationReplay(product,donor)
+    for prior_probe, legacy in ((False,0x0a),(True,0x0a),(True,0)):
+        port = replay.prepare(SHARP if not legacy else (),legacy=legacy)
+        if prior_probe:
+            assert replay.probe(port) == 0
+            replay.port[0x115] = 0
+        replay.replacement_config = bytearray(replay.config)
+        replay.fail = ('R',0)
+        replay.event = ((0,16),'owner')
+        assert replay.probe(port) == AUX_ERROR and replay.event is None
+        replay.fail = None
+        replay.port[0x11] = 2 # Lane limit consumed by the native AGDC request.
+        replay.aux.clear()
+        status = replay.do_link_training(port,0x0a,2)
+        writes = [op for op in replay.aux if op[0] == 'W']
+        assert ('R',0x10,16) not in replay.aux
+        if legacy:
+            assert status == 0 and replay.source_plan() == (0x0a,2,270000000)
+            assert writes == [('W',BANK_WIDTH,b'\x0a\x02')]
+        else:
+            assert status == NOT_READY and not writes and not replay.native_calls
+            assert replay.set_config(port,0) == 0
+            assert replay.probe(port) == 0 and replay.source(port) == (0x14,1,540000000)
+            assert replay.run_training(port) == 0 and replay.sink[SELECT]&7 == 7
+    print('PASS config switch during failed base read cancels training only for confirmed table ownership')
 
 
 def check_qualification_boundaries(product, donor):
@@ -739,6 +844,11 @@ def check_qualification_boundaries(product, donor):
         assert ('R',0x10,16) in replay.aux and not any(op[0] == 'W' for op in replay.aux)
         if change == 'invalid':
             assert replay.port[0x115] == 0
+        if change != 'table':
+            replay.aux.clear()
+            assert replay.do_link_training(port,0x06,2) == NOT_READY and not replay.native_calls
+            assert not any(op[0] == 'W' for op in replay.aux)
+            assert replay.set_config(port,0) == 0
         replay.fail = None
         assert replay.probe(port) == 0
         expected = (0x0a,2,270000000) if change in ('table','ceiling') else (0x14,1,540000000)
@@ -853,6 +963,9 @@ def check_writer_qualification(product, donor):
 
 def run_cases(product, donor):
     check_table_cache(product,donor)
+    check_staged_table_retry(product,donor)
+    check_table_maximum_recovery(product,donor)
+    check_canceled_probe_ownership(product,donor)
     check_native_table_retries(product,donor)
     check_live_table_qualification(product,donor)
     check_qualification_boundaries(product,donor)
