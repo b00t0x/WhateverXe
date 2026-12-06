@@ -799,7 +799,8 @@ private:
 	unsigned tglTrainingPanel(void *port) const;
 	static uint32_t wrapTGLDPCDInfo(void *port);
 	static const uint8_t *stagedTGLTrainingCaps(void *port,uint32_t address,uint32_t length,uintptr_t caller);
-	static void captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uint32_t length,uintptr_t caller);
+	static bool rejectTGLRefreshWrite(void *port);
+	static void captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uint32_t length,uintptr_t caller,uint32_t result);
 	static EDPTrainingRate::WriteOutcome writeTGLTrainingRate(void *,void *,unsigned) asm("_wexTGLTrainingRateWrite");
 	static uint32_t programTGLPanelRate(void *port,const uint8_t *bytes);
 	static uint32_t sendTGLAUXWrite(void *port,uint32_t address,void *data,uint32_t length,void *caller);

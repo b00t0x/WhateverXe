@@ -24,7 +24,8 @@ struct XE {
  bool tglBootstrapAUXReady {};uintptr_t orgTGLReadAUX {},orgTGLWriteAUX {},orgTGLI2CAUX {};
  // This fixture exercises TC AUX nesting. The panel adapter is covered
  // with the original probe and training callers in tgl_edp_training_rate.
- static void captureTGLTrainingCaps(void*,uint32_t,const void*,uint32_t,uintptr_t) {}
+ static bool rejectTGLRefreshWrite(void*) {return false;}
+ static void captureTGLTrainingCaps(void*,uint32_t,const void*,uint32_t,uintptr_t,uint32_t) {}
  static const uint8_t *stagedTGLTrainingCaps(void*,uint32_t,uint32_t,uintptr_t) {return nullptr;}
  static uint32_t sendTGLAUXWrite(void*,uint32_t,void*,uint32_t,void*);
  static uint32_t wrapTGLReadAUX(void*,uint32_t,void*,uint32_t);

@@ -21221,6 +21221,7 @@ struct TGLPanelRateState {
     void *controller {}, *port {};
     TGLPanelCapabilities caps {};
     const TGLPanelProbeInput *refreshInput {};
+    uint32_t refreshError {};
     bool probing {}, training {}, committed {};
     TGLPanelLinkPlan plan {};
     uint32_t trainingError {};
@@ -21328,6 +21329,7 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
             }
             memcpy(previousNative,mem+NativePort::capsStart,sizeof(previousNative));
             nativeCapsValid = 0;
+            slot.refreshError = 0;
             slot.refreshInput = &input;
         }
     }
@@ -21344,6 +21346,8 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
     slot.refreshInput = nullptr;
     if (!samePanel())
         return result;
+    if (refreshing && !result)
+        result = slot.refreshError; // The native probe can ignore failed AUX reads.
     if (!result) {
         auto &caps = slot.caps;
         if (probing)
@@ -21378,15 +21382,34 @@ const uint8_t *XE::stagedTGLTrainingCaps(void *port,uint32_t address,uint32_t le
     return base ? slot->refreshInput->base : slot->refreshInput->extended;
 }
 
-void XE::captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uint32_t length,uintptr_t caller) {
+bool XE::rejectTGLRefreshWrite(void *port) {
+    const auto self = callbackXE;
+    if (!self->tglTrainingRateReady)
+        return false;
+    const auto slot = activeTGLPanelRate(port);
+    if (!slot || !slot->refreshInput || slot->controller != self->tglObservationController)
+        return false;
+    // An optional update to the capability cache must leave the receiver
+    // untouched. A later cold probe can run native power or branch setup.
+    if (!slot->refreshError)
+        slot->refreshError = uint32_t(kIOReturnNotReady);
+    return true;
+}
+
+void XE::captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uint32_t length,uintptr_t caller,uint32_t result) {
     auto self = callbackXE;
-    if (!self->tglTrainingRateReady || !data ||
+    if (!self->tglTrainingRateReady || (!result && (!data ||
         (caller != self->tglTrainingCapsCallers[0] && caller != self->tglTrainingCapsCallers[1] &&
-         caller != self->tglTrainingCapsCallers[2]))
+         caller != self->tglTrainingCapsCallers[2]))))
         return;
     auto slot = activeTGLPanelRate(port);
-    if (!slot || !slot->probing)
+    if (!slot || !slot->probing || slot->controller != self->tglObservationController)
         return;
+    if (result) {
+        if (slot->refreshInput && !slot->refreshError)
+            slot->refreshError = result;
+        return;
+    }
     const auto bytes = static_cast<const uint8_t *>(data);
     if (caller == self->tglTrainingCapsCallers[0] && address == EDPTrainingRate::receiverCaps && length == 16)
         slot->caps.base.capture(bytes);
@@ -21504,7 +21527,7 @@ uint32_t XE::wrapTGLReadAUX(void *port, uint32_t address, void *data, uint32_t l
 	auto caller = __builtin_return_address(0);
 	if (const auto staged = stagedTGLTrainingCaps(port,address,length,reinterpret_cast<uintptr_t>(caller))) {
 		memcpy(data,staged,length);
-		captureTGLTrainingCaps(port,address,data,length,reinterpret_cast<uintptr_t>(caller));
+		captureTGLTrainingCaps(port,address,data,length,reinterpret_cast<uintptr_t>(caller),0);
 		return 0;
 	}
 	tglDPCDRecord(port, address, data, length, false, false, 0, caller);
@@ -21512,8 +21535,7 @@ uint32_t XE::wrapTGLReadAUX(void *port, uint32_t address, void *data, uint32_t l
 		return FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, address, data, length);
 	});
 	tglDPCDRecord(port, address, data, length, false, true, r, caller);
-	if (!r)
-		captureTGLTrainingCaps(port,address,data,length,reinterpret_cast<uintptr_t>(caller));
+	captureTGLTrainingCaps(port,address,data,length,reinterpret_cast<uintptr_t>(caller),r);
 	return r;
 }
 
@@ -21522,6 +21544,8 @@ uint32_t XE::wrapTGLWriteAUX(void *port, uint32_t address, void *data, uint32_t 
 }
 
 uint32_t XE::sendTGLAUXWrite(void *port,uint32_t address,void *data,uint32_t length,void *caller) {
+	if (rejectTGLRefreshWrite(port))
+		return uint32_t(kIOReturnNotReady);
 	tglDPCDRecord(port, address, data, length, true, false, 0, caller);
 	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 1, port, [&] {
 		return FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX)(port, address, data, length);
