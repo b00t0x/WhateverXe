@@ -21400,8 +21400,8 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
             input.previousDscSupported = mem[NativePort::dscSupport];
             // The donor can raise even a nonzero explicit rate from the table.
             // Its board-rate override is independent of that optional read.
-            input.previousRateFromTable = previous.sink.tableOnly() ||
-                (!(config[0x15] & 1) && donorMax > previous.sink.maxLinkRate);
+            input.previousRateFromTable = usableFallback && (previous.sink.tableOnly() ||
+                (!(config[0x15] & 1) && donorMax > previous.sink.maxLinkRate));
             slot.refreshInput = &input;
         }
     }
@@ -21493,13 +21493,20 @@ void XE::captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uin
             const bool noDsc = self->tglRefreshDscLong && caller == self->tglRefreshDscLong &&
                 address == 0x60 && length == 16 && data && !(bytes[0] & 1) &&
                 !input->previousDscSupported && input->currentDscUnsupported;
-            const bool explicitRate = self->tglRefreshRateTable && caller == self->tglRefreshRateTable &&
-                address == EDPTrainingRate::supportedLinkRates && length == 16 && input->extended[1] &&
-                !input->previousRateFromTable;
-            // The D0 helper reports its final result to the native probe.
-            // Unchanged missing reads and verified unused detail can stay absent.
-            if (!d0Retry && !noDetails && !noDsc && !explicitRate &&
-                !input->previousFailures->contains(caller,address,length,result,data))
+            const bool rateTableRead = self->tglRefreshRateTable && caller == self->tglRefreshRateTable &&
+                address == EDPTrainingRate::supportedLinkRates && length == 16;
+            const bool revisionRead = caller == self->tglTrainingCapsCallers[2] &&
+                address == EDPTrainingRate::edpRevision && length == 1;
+            // An explicit rate skips WEX's own table qualification. A failure
+            // there can erase a working table-derived rate even if the same
+            // native error occurred before and WEX recovered it with a reread.
+            const bool lostTableInput = input->extended[1] && input->previousRateFromTable &&
+                (revisionRead || rateTableRead);
+            // The D0 helper reports its final result. WEX qualifies a table-only
+            // plan separately, and the native table is optional for explicit
+            // rates if the previous working plan did not depend on the table.
+            if (lostTableInput || (!d0Retry && !noDetails && !noDsc && !rateTableRead &&
+                !input->previousFailures->contains(caller,address,length,result,data)))
                 slot->refreshError = result;
         }
     }

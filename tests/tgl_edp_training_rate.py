@@ -596,6 +596,7 @@ def run_cases(product, donor):
             if (reg, length) == self.transient_fault:
                 self.transient_fault = None
                 self.aux.append(('R', reg, length))
+                C.memset(data, 0, length)
                 return AUX_ERROR
             if (reg, length) in self.late_faults:
                 self.aux.append(('R', reg, length))
@@ -678,6 +679,47 @@ def run_cases(product, donor):
     assert table_selected.probe(port) == 0 and table_selected.port[0x0f] == 0x0a
     assert table_selected.port[0x11] == 2
     print('PASS a missing rate table cannot drop an explicit rate previously raised by the table')
+
+    for fault in ((0x700, 1), (0x10, 16)):
+        recovered = RefreshAuxReplay(product, donor)
+        port = recovered.prepare(SHARP, legacy=0, ext=0x0a, lanes=4, ext_lanes=2)
+        recovered.late_faults = ((0x2200, 16),)
+        recovered.transient_fault = fault
+        assert recovered.probe(port) == 0 and recovered.source(port) == (0x14, 1, 540000000)
+        assert recovered.aux.count(('R', *fault)) == 2
+        prior_caps = bytes(recovered.port[0x0c:0x114])
+
+        recovered.late_faults = ()
+        recovered.transient_fault = fault
+        recovered.aux.clear()
+        assert recovered.probe(port) == 0 and ('R', *fault) in recovered.aux
+        assert bytes(recovered.port[0x0c:0x114]) == prior_caps
+        assert recovered.source(port) == (0x14, 1, 540000000)
+        assert recovered.probe(port) == 0 and recovered.port[0x11] == 2
+    print('PASS matching native failures preserve the old plan qualified by a successful WEX reread')
+
+    no_plan = RefreshAuxReplay(product, donor)
+    port = no_plan.prepare((), legacy=0, ext=0x0a, lanes=4, ext_lanes=2)
+    no_plan.late_faults = ((0x2200, 16),)
+    assert no_plan.probe(port) == UNSUPPORTED and no_plan.port[0x115] == 1
+    assert no_plan.source(port) == (0, 0, 0)
+    no_plan.late_faults = ((0x10, 16),)
+    no_plan.aux.clear()
+    assert no_plan.probe(port) == 0 and ('R', 0x10, 16) in no_plan.aux
+    assert no_plan.source(port) == (0x0a, 2, 270000000)
+    print('PASS a native cache with no usable rate admits a newly available explicit rate')
+
+    new_table = RefreshAuxReplay(product, donor)
+    port = new_table.prepare(DELL, legacy=0x14, ext=0, lanes=4, ext_lanes=2)
+    new_table.late_faults = ((0x2200, 16),)
+    assert new_table.probe(port) == 0 and new_table.source(port) == (0x14, 1, 540000000)
+    new_table.late_faults = ()
+    new_table.transient_fault = (0x10, 16)
+    new_table.aux.clear()
+    assert new_table.probe(port) == 0 and new_table.port[0x11] == 2
+    assert new_table.aux.count(('R', 0x10, 16)) == 2
+    assert new_table.source(port) == (0x0a, 2, 270000000)
+    print('PASS a new table-only plan requires a successful WEX rate-table read')
 
     for reg in (0,0x90):
         port = replay.prepare(DELL)
