@@ -21278,12 +21278,9 @@ struct TGLPanelTableRate {
     // A panel that qualified once can still train an explicit plan when
     // its current table supplies no automatic maximum.
     const uint8_t *config {};
-    uint8_t maximum {}, ceiling {};
+    // Only a successful table qualification updates the policy ceiling.
+    uint8_t maximum {}, qualifiedCeiling {};
     bool changed {};
-
-    bool matches(const uint8_t *owner,uint8_t limit) const {
-        return config == owner && ceiling == limit;
-    }
 };
 
 struct TGLPanelCapabilities {
@@ -21309,7 +21306,7 @@ struct TGLPanelRateState {
     TGLPanelCapabilities caps {};
     TGLPanelProbeInput *refreshInput {};
     uint32_t refreshError {};
-    bool probing {}, training {}, committed {};
+    bool probing {}, training {}, committed {}, trainingRateRemoved {};
     TGLPanelLinkPlan plan {};
     const uint8_t *trainingConfig {};
     const void *trainingAccess {};
@@ -21392,26 +21389,27 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
     const bool refresh = cached && slot.caps.base.extended && !slot.caps.extended.read;
     const auto sourceCeiling = [&] { return tglPanelSourceCeiling(controller,config); };
     auto &table = slot.caps.table;
-    const auto hasQualifiedRate = [&](uint8_t ceiling) {
-        return donorMax && donorMax == table.maximum && table.matches(config,ceiling) && slot.caps.access == access;
+    const auto hasQualifiedRate = [&] {
+        return donorMax && donorMax == table.maximum && table.config == config && slot.caps.access == access;
     };
     const auto previous = slot.caps;
-    const bool qualifiedFallback = refresh && hasQualifiedRate(sourceCeiling());
+    const bool qualifiedFallback = refresh && previous.sink.tableOnly() && hasQualifiedRate();
     const bool usableFallback = refresh && donorMax &&
         (!previous.sink.tableOnly() || qualifiedFallback);
     TGLPanelProbeInput input;
+    bool ceilingChanged = false;
     const auto tableRate = [&]() -> uint32_t {
         if (!slot.caps.sink.tableOnly())
             return 0;
         const auto ceiling = sourceCeiling();
         if (nativeCapsValid != 1)
             return uint32_t(kIOReturnNotReady);
-        const bool qualified = hasQualifiedRate(ceiling);
+        const bool qualified = hasQualifiedRate();
         // A stable table keeps the normal cache hit. Once its usable maximum
         // has moved, subsequent probes can detect another change.
-        if (qualified && !table.changed)
+        if (qualified && table.qualifiedCeiling == ceiling && !table.changed)
             return 0;
-        if (!table.matches(config,ceiling))
+        if (table.config != config)
             table = {};
         if (!qualified)
             donorMax = table.maximum = 0;
@@ -21422,7 +21420,8 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
                 cancelProbe();
             if (error || nativeCapsValid != 1)
                 return error ? error : uint32_t(kIOReturnNotReady);
-            if (sourceCeiling() != ceiling)
+            ceilingChanged = sourceCeiling() != ceiling;
+            if (ceilingChanged)
                 return uint32_t(kIOReturnNotReady);
             slot.caps.edpRevision = revision;
             slot.caps.edpRevisionKnown = true;
@@ -21435,22 +21434,29 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
         const auto read = wrapTGLReadAUX(port,supportedLinkRates,rates.bytes,sizeof(rates.bytes));
         if (!samePanel())
             cancelProbe();
-        if (nativeCapsValid != 1 || sourceCeiling() != ceiling) {
+        if (nativeCapsValid != 1) {
             donorMax = 0;
             table = {};
             return read ? read : uint32_t(kIOReturnNotReady);
         }
-        if (read)
-            return qualified ? 0 : read;
-        if (qualifiedFallback && rates.slotFor(previous.table.maximum) < 0)
-            input.previousRateRemoved = true;
+        if (!read && qualifiedFallback)
+            input.previousRateRemoved = rates.slotFor(previous.table.maximum) < 0;
+        const auto currentCeiling = sourceCeiling();
+        ceilingChanged = currentCeiling != ceiling;
+        if (read || ceilingChanged) {
+            if (donorMax > currentCeiling || (!read && rates.slotFor(donorMax) < 0))
+                donorMax = table.maximum = 0;
+            if (ceilingChanged)
+                return read ? read : uint32_t(kIOReturnNotReady);
+            return donorMax ? 0 : read;
+        }
         const auto rate = rates.highestCode(ceiling);
         table.changed |= table.config && table.maximum != rate;
         donorMax = table.maximum = rate;
         if (!rate)
             return uint32_t(kIOReturnUnsupported);
         table.config = config;
-        table.ceiling = ceiling;
+        table.qualifiedCeiling = ceiling;
         return 0;
     };
 
@@ -21523,7 +21529,7 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
     if (refreshing && (result || !slot.caps.extended.read || nativeCapsValid != 1 || !donorMax) &&
         samePanel() && validForRestore) {
         const bool restoreRate = usableFallback && (!previous.sink.tableOnly() ||
-            (!input.previousRateRemoved && previous.table.matches(config,sourceCeiling())));
+            (!input.previousRateRemoved && previous.table.maximum <= sourceCeiling()));
         // A later native read or the table qualification can still fail. Restore
         // the donor's whole capability cache and our input state for this owner.
         memcpy(mem+NativePort::capsStart,previousNative,sizeof(previousNative));
@@ -21531,13 +21537,13 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
         nativeCapsValid = 1;
         if (previous.sink.tableOnly() && !restoreRate) {
             donorMax = table.maximum = 0;
-            if (table.matches(config,sourceCeiling()))
+            if (table.config == config)
                 table.changed |= input.previousRateRemoved;
             else
                 table = {};
         }
-        result = restoreRate && donorMax ? 0 : (result ? result : uint32_t(kIOReturnNotReady));
-    } else if (refreshing && table.config && previous.table.matches(config,table.ceiling)) {
+        result = restoreRate && donorMax && !ceilingChanged ? 0 : (result ? result : uint32_t(kIOReturnNotReady));
+    } else if (refreshing && table.config && previous.table.config == config) {
         table.changed |= previous.table.changed || previous.table.maximum != table.maximum || input.previousRateRemoved;
     }
     if (probing && caps.sink.read && (nativeCapsValid == 1 || caps.sink.tableOnly()) && samePanel()) {
@@ -21604,8 +21610,7 @@ void XE::captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uin
         if (!result && rateTableRead && input->previousQualifiedTableRate) {
             EDPTrainingRate::RateTable rates;
             memcpy(rates.bytes,data,sizeof(rates.bytes));
-            if (rates.slotFor(input->previousQualifiedTableRate) < 0)
-                input->previousRateRemoved = true;
+            input->previousRateRemoved = rates.slotFor(input->previousQualifiedTableRate) < 0;
         }
         if (dscShort)
             input->currentDscUnsupported = !result && data && !(bytes[0] & 1);
@@ -21687,25 +21692,30 @@ uint32_t XE::trainTGLPanel(void *port,void *request) {
 
     slot.plan = TGLPanelLinkPlan::read(port);
     slot.trainingCeiling = tglPanelSourceCeiling(slot.controller,config);
-    if (!slot.caps.table.maximum && (slot.plan.maximum || slot.caps.table.ceiling != slot.trainingCeiling))
-        return uint32_t(kIOReturnNotReady);
     slot.trainingConfig = config;
     slot.trainingAccess = access;
     slot.training = true;
     slot.trainingError = 0;
     slot.nextTableRate = -1;
+    slot.trainingRateRemoved = false;
     const auto result = original(port,request);
     // Publish the live table result for the next plan, even if the receiver
-    // did not ACK this plan's selector. Native still owns the current clock.
+    // did not ACK this plan's selector. With a new ceiling, retire a disproved
+    // maximum and leave replacement to a stable qualification.
     auto &maximum = static_cast<uint8_t *>(port)[maxRateCode];
-    if (slot.nextTableRate >= 0 && maximum == slot.plan.maximum &&
+    if (maximum == slot.plan.maximum &&
         self->tglObservationController == slot.controller && self->tglTrainingPanel(port) == ddi &&
         field<const uint8_t *>(port,0x548) == config && field<const void *>(port,0x578) == access &&
-        field<uint8_t>(port,capsValid) == 1 && tglPanelSourceCeiling(slot.controller,config) == slot.trainingCeiling) {
+        field<uint8_t>(port,capsValid) == 1) {
         auto &table = slot.caps.table;
-        table.changed |= table.maximum != slot.nextTableRate;
-        maximum = table.maximum = static_cast<uint8_t>(slot.nextTableRate);
-        table.ceiling = slot.trainingCeiling;
+        const auto ceiling = tglPanelSourceCeiling(slot.controller,config);
+        if (slot.nextTableRate >= 0 && ceiling == slot.trainingCeiling) {
+            table.changed |= table.maximum != slot.nextTableRate;
+            maximum = table.maximum = static_cast<uint8_t>(slot.nextTableRate);
+            table.qualifiedCeiling = ceiling;
+        } else if (maximum > ceiling || slot.trainingRateRemoved) {
+            maximum = table.maximum = 0;
+        }
     }
     return slot.trainingError ? slot.trainingError : result;
 }
@@ -21719,11 +21729,16 @@ uint32_t XE::programTGLPanelRate(void *port,const uint8_t *bytes) {
     if (ddi >= arrsize(tglPanelRates) || active != &tglPanelRates[ddi])
         return uint32_t(kIOReturnNotReady);
     auto &slot = *active;
-    const auto validTraining = [&] {
+    const auto sameEndpoint = [&] {
         return self->tglObservationController == slot.controller && self->tglTrainingPanel(port) == ddi &&
             field<const uint8_t *>(port,0x548) == slot.trainingConfig &&
-            field<const void *>(port,0x578) == slot.trainingAccess && field<uint8_t>(port,NativePort::capsValid) == 1 &&
-            tglPanelSourceCeiling(slot.controller,slot.trainingConfig) == slot.trainingCeiling;
+            field<const void *>(port,0x578) == slot.trainingAccess && field<uint8_t>(port,NativePort::capsValid) == 1;
+    };
+    const auto validTraining = [&] {
+        if (sameEndpoint() && tglPanelSourceCeiling(slot.controller,slot.trainingConfig) == slot.trainingCeiling)
+            return true;
+        slot.nextTableRate = -1;
+        return false;
     };
     if (!validTraining())
         return uint32_t(kIOReturnNotReady);
@@ -21748,6 +21763,8 @@ uint32_t XE::programTGLPanelRate(void *port,const uint8_t *bytes) {
     RateTable rates;
     if (const auto error = wrapTGLReadAUX(port,supportedLinkRates,rates.bytes,sizeof(rates.bytes)))
         return error;
+    if (sameEndpoint())
+        slot.trainingRateRemoved = plan.maximum && rates.slotFor(plan.maximum) < 0;
     if (!validTraining())
         return uint32_t(kIOReturnNotReady);
     slot.nextTableRate = rates.highestCode(slot.trainingCeiling);

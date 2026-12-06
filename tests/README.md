@@ -70,7 +70,15 @@ the qualified HBR on a transient table read failure. An explicit HBR2
 request can also train from the lower cached maximum. Publication requires
 the same owner, ceiling and valid native caps. An empty or unrepresentable
 table clears the maximum and leaves a previously qualified panel eligible
-to retry an explicit native plan against a later live table. A failed base
+to retry an explicit native plan against a later live table. During extended
+capability reacquisition, one-shot and persistent `0x010` faults preserve
+an in-limit HBR ×2 automatic plan and allow a direct native HBR ×2 retry
+in both training paths once AUX recovers. The replay injects ceiling changes
+in both directions as source policy inputs. Warm and staged refresh failures
+keep later qualification pending, while a newly excluded or absent maximum
+is retired. An otherwise valid explicit rate can still train directly. A
+ceiling change while verifying the table or writing the receiver stops the
+affected attempt and permits a later retry on the same endpoint. A failed base
 read during a configuration replacement blocks training only with confirmed
 table ownership. Unknown and known legacy receivers still take native HBR.
 Cached extended caps across a later AUX failure, external DP, AUX probe and

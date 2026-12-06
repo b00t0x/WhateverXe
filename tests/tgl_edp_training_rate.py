@@ -679,6 +679,7 @@ def check_live_table_qualification(product, donor):
 
 class ChangingQualificationReplay(Replay):
     event = None
+    fail_table_read = 0
 
     def change_at(self, stage):
         if self.event and stage == self.event[0]:
@@ -700,6 +701,12 @@ class ChangingQualificationReplay(Replay):
                 put(self.port,0x548,self.addr(self.replacement_config))
 
     def read_aux(self, port, reg, data, length):
+        if (reg,length) == (0x10,16) and self.fail_table_read:
+            self.fail_table_read -= 1
+            if not self.fail_table_read:
+                self.aux.append(('R',reg,length))
+                C.memset(data,0,length)
+                return AUX_ERROR
         result = super().read_aux(port,reg,data,length)
         self.change_at((reg,length))
         return result
@@ -744,6 +751,104 @@ def check_staged_table_retry(product, donor):
             ('W',BANK_LANES,b'\x02'),('W',SELECT,b'\xa0')]
         assert replay.native_calls == [('fast' if fast else 'normal',0)]
     print('PASS failed staged DSC read retires absent HBR2 and preserves direct native RBR retry')
+
+
+def check_ceiling_refresh_retry(product, donor):
+    replay = ChangingQualificationReplay(product,donor)
+    hbr = (0x0a,2,270000000)
+    for change, table, old_cap, new_cap in (
+        ('same',SHARP,0x40,0x40), ('raised',SHARP,0x40,0), ('lowered',DELL,0,0x40),
+    ):
+        for fault in ('one-shot', 'persistent'):
+            for fast in (False,True):
+                port = replay.prepare(table,ext=0,cap=old_cap,lanes=4,ext_lanes=2)
+                replay.fail = ('R',0x2200)
+                assert replay.probe(port) == 0 and replay.source(port) == hbr
+                replay.platform[0xf8] = new_cap
+                replay.fail = ('R',0x10) if fault == 'persistent' else None
+                # Inject the one-shot at WEX qualification after the staged
+                # native decode has already observed the same receiver table.
+                replay.fail_table_read = 2 if fault == 'one-shot' else 0
+                replay.aux.clear()
+                assert replay.probe(port) == 0, (change,fault,replay.aux)
+                assert replay.aux.count(('R',0x10,16)) == 2 and not replay.fail_table_read
+                assert not any(op == 'W' for op,_,_ in replay.aux)
+                assert (replay.port[0x0f],replay.port[0x11],replay.port[0x115]) == (0x0a,4,1)
+                assert replay.source(port) == hbr and replay.baud() == 2700000
+
+                replay.fail = None
+                replay.aux.clear()
+                assert replay.do_link_training(port,0x0a,2,fast=fast) == 0, (change,fault,replay.aux)
+                assert replay.source_plan() == hbr and replay.baud() == 2700000
+                assert replay.native_calls == [('fast' if fast else 'normal',0)]
+                assert replay.aux[0] == ('R',0x10,16) and replay.aux.count(('R',SELECT,1)) == 2
+                assert not any(op == 'R' and reg in (0,0x2200) for op,reg,_ in replay.aux)
+                assert [op for op in replay.aux if op[0] == 'W'] == [
+                    ('W',BANK_LANES,b'\x02'),('W',SELECT,b'\xa3')]
+        print(f'PASS staged HBR x2 after a one-shot or persistent table fault and direct normal/fast retry ({change} ceiling)')
+
+
+def check_ceiling_requalification(product, donor):
+    replay = ChangingQualificationReplay(product,donor)
+    # The warm cache and a staged failure after observing the live table
+    # both preserve the old plan. A later probe must still discover HBR2.
+    for extended in (None,0):
+        port = replay.prepare(SHARP,ext=extended,cap=0x40,lanes=4,ext_lanes=2)
+        replay.fail = ('R',0x2200) if extended is not None else None
+        assert replay.probe(port) == 0 and replay.source(port) == (0x0a,2,270000000)
+        replay.platform[0xf8] = 0
+        replay.fail = ('R',0x10 if extended is None else 0x90)
+        for _ in range(2):
+            replay.aux.clear()
+            assert replay.probe(port) == 0 and replay.source(port) == (0x0a,2,270000000)
+            assert ('R',0x10,16) in replay.aux and not any(op == 'W' for op,_,_ in replay.aux)
+        replay.fail = None
+        replay.aux.clear()
+        assert replay.probe(port) == 0 and replay.source(port) == (0x14,1,540000000)
+        assert ('R',0x10,16) in replay.aux
+    print('PASS a retained HBR after warm or staged requalification failure leaves HBR2 discovery pending')
+
+    for staged, remove_hbr in ((False,False),(True,False),(True,True)):
+        for fast in (False,True):
+            port = replay.prepare(SHARP,ext=0 if staged else None,cap=0x40 if remove_hbr else 0,
+                                  lanes=4,ext_lanes=2)
+            replay.fail = ('R',0x2200) if staged else None
+            assert replay.probe(port) == 0 and replay.port[0x0f] == (0x0a if remove_hbr else 0x14)
+            replay.platform[0xf8] = 0 if remove_hbr else 0x40
+            if remove_hbr:
+                replay.sink[0x10:0x20] = struct.pack('<8H',8100,0,0,0,0,0,0,0)
+            replay.fail = ('R',0x90 if staged else 0x10)
+            replay.aux.clear()
+            assert replay.probe(port) == AUX_ERROR and replay.port[0x0f] == 0
+            assert replay.port[0x115] == 1 and ('R',0x10,16) in replay.aux
+            assert not any(op == 'W' for op,_,_ in replay.aux)
+
+            replay.fail = None
+            replay.aux.clear()
+            assert replay.do_link_training(port,0x0a if remove_hbr else 0x14,2,fast=fast) == UNSUPPORTED
+            assert not any(op == 'W' for op,_,_ in replay.aux) and not replay.native_calls
+            assert (('R',0x10,16) in replay.aux) == remove_hbr
+            replay.aux.clear()
+            assert replay.do_link_training(port,0x06,2,fast=fast) == 0
+            assert replay.source_plan() == (0x06,2,162000000) and replay.baud() == 1620000
+            assert not any(op == 'R' and reg in (0,0x2200) for op,reg,_ in replay.aux)
+            assert [op for op in replay.aux if op[0] == 'W'] == [
+                ('W',BANK_LANES,b'\x02'),('W',SELECT,b'\xa0')]
+            assert replay.port[0x0f] == (0x06 if remove_hbr else 0x0a)
+    print('PASS a ceiling-excluded or absent automatic rate is retired and a direct live RBR retry works')
+
+    port = replay.prepare(SHARP,cap=0x40)
+    assert replay.probe(port) == 0 and replay.source(port) == (0x0a,2,270000000)
+    replay.platform[0xf8] = 0
+    replay.event = ((0x10,16),'ceiling')
+    replay.aux.clear()
+    assert replay.probe(port) == NOT_READY and replay.aux == [('R',0x10,16)]
+    assert replay.port[0x0f] == 0x0a and replay.event is None
+    replay.aux.clear()
+    assert replay.do_link_training(port,0x0a,2) == 0
+    assert replay.source_plan() == (0x0a,2,270000000) and replay.sink[SELECT]&7 == 3
+    assert replay.aux[0] == ('R',0x10,16)
+    print('PASS a ceiling change during table verification preserves the in-limit plan for a direct retry')
 
 
 def check_canceled_probe_ownership(product, donor):
@@ -844,7 +949,14 @@ def check_qualification_boundaries(product, donor):
         assert ('R',0x10,16) in replay.aux and not any(op[0] == 'W' for op in replay.aux)
         if change == 'invalid':
             assert replay.port[0x115] == 0
-        if change != 'table':
+        if change == 'ceiling':
+            replay.fail = None
+            replay.aux.clear()
+            assert replay.do_link_training(port,0x06,2) == 0
+            assert replay.source_plan() == (0x06,2,162000000) and replay.sink[SELECT]&7 == 0
+            assert ('R',0x10,16) in replay.aux and ('R',0,16) not in replay.aux
+            assert replay.set_config(port,0) == 0
+        elif change != 'table':
             replay.aux.clear()
             assert replay.do_link_training(port,0x06,2) == NOT_READY and not replay.native_calls
             assert not any(op[0] == 'W' for op in replay.aux)
@@ -928,7 +1040,8 @@ def check_writer_qualification(product, donor):
         assert replay.run_training(port,fast=fast) == 0
 
         for stage, change in (('before training','owner'), ('before training','invalid'),
-                              ('path lookup','owner'), ('lane write','invalid')):
+                              ('path lookup','owner'), ('lane write','invalid'),
+                              ((0x10,16),'ceiling'), ('lane write','ceiling')):
             port = replay.prepare(SHARP)
             replay.replacement_config = bytearray(replay.config)
             assert replay.probe(port) == 0 and replay.source(port) == (0x14,1,540000000)
@@ -940,6 +1053,12 @@ def check_writer_qualification(product, donor):
             assert replay.event is None and replay.sink[SELECT]&7 == 5, replay.aux
             writes = [op for op in replay.aux if op[0] == 'W']
             assert writes == ([('W',BANK_LANES,b'\x81')] if stage == 'lane write' else []), replay.aux
+            if change == 'ceiling':
+                assert replay.port[0x0f] == 0 and replay.port[0x115] == 1
+                replay.aux.clear()
+                assert replay.do_link_training(port,0x0a,2,fast=fast) == 0
+                assert replay.source_plan() == (0x0a,2,270000000) and replay.sink[SELECT]&7 == 3
+                assert ('R',0x10,16) in replay.aux and ('R',0,16) not in replay.aux
 
         port = replay.prepare((8100,13500),cap=0x40)
         assert replay.probe(port) == 0 and replay.port[0x0f] == 0x0a
@@ -957,13 +1076,15 @@ def check_writer_qualification(product, donor):
             replay.event = ('native continuation',change)
             assert replay.do_link_training(port,0x06,2,fast=fast) == 0
             assert replay.event is None and replay.sink[SELECT]&7 == 0
-            assert replay.port[0x0f] == 0x14, (change,replay.aux)
+            assert replay.port[0x0f] == (0 if change == 'ceiling' else 0x14), (change,replay.aux)
     print('PASS writer refuses a stale ceiling or owner and stops writes on native invalidation')
 
 
 def run_cases(product, donor):
     check_table_cache(product,donor)
     check_staged_table_retry(product,donor)
+    check_ceiling_refresh_retry(product,donor)
+    check_ceiling_requalification(product,donor)
     check_table_maximum_recovery(product,donor)
     check_canceled_probe_ownership(product,donor)
     check_native_table_retries(product,donor)
