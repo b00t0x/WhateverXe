@@ -589,10 +589,10 @@ def run_cases(product, donor):
     print('PASS a native invalidation during AUX I/O cannot reinstate the old cache')
 
     class RefreshAuxReplay(Replay):
-        late_fault = None
+        late_faults = ()
 
         def read_aux(self, port, reg, data, length):
-            if (reg, length) == self.late_fault:
+            if (reg, length) in self.late_faults:
                 self.aux.append(('R', reg, length))
                 return AUX_ERROR
             return super().read_aux(port, reg, data, length)
@@ -601,11 +601,13 @@ def run_cases(product, donor):
         late = RefreshAuxReplay(product, donor)
         port = late.prepare(DELL, legacy=0x14, ext=0x0a, lanes=4, ext_lanes=2, cap=board)
         late.sink[0x60:0x62] = b'\x01\x21'
-        late.late_fault = (0x2200, 16)
+        late.late_faults = ((0x2200, 16),)
         assert late.probe(port) == 0 and late.port[0x115] == 1 and late.port[0x108] == 0x11
         expected = late.source(port)
         prior_caps = bytes(late.port[0x0c:0x114])
-        late.late_fault = fault
+        late.late_faults = (fault,) if fault else ()
+        if board:
+            late.sink[0x600] = 2  # D0 has not been observed for this refresh.
         late.aux.clear()
         assert late.probe(port) == 0 and late.port[0x115] == 1
         assert not any(op[0] == 'W' for op in late.aux), late.aux
@@ -613,11 +615,24 @@ def run_cases(product, donor):
         assert late.source(port) == expected
         if fault:
             assert ('R', *fault) in late.aux and ('R', 0x90, 1) in late.aux, late.aux
-            late.late_fault = None
-            assert late.probe(port) == 0 and late.port[0x0f] == 0x0a and late.port[0x11] == 2
+            late.late_faults = ()
         else:
             assert ('R', 0x600, 1) in late.aux
-    print('PASS speculative refresh preserves prior DSC bytes on an ignored read error and never issues native writes')
+            late.sink[0x600] = 1  # Native can now verify D0 without a write.
+        late.aux.clear()
+        assert late.probe(port) == 0 and late.port[0x0f] == 0x0a and late.port[0x11] == 2
+        assert not any(op[0] == 'W' for op in late.aux), late.aux
+    print('PASS speculative refresh preserves DSC on a new read error and does not rewrite verified D0')
+
+    optional = RefreshAuxReplay(product, donor)
+    port = optional.prepare(DELL, legacy=0x14, ext=0x0a, lanes=4, ext_lanes=2)
+    optional.late_faults = ((0x2200, 16), (0x2210, 1))
+    assert optional.probe(port) == 0 and optional.port[0x115] == 1 and optional.port[0x11] == 4
+    optional.late_faults = ((0x2210, 1), (0x2210, 4))
+    optional.aux.clear()
+    assert optional.probe(port) == 0 and optional.port[0x115] == 1 and optional.port[0x11] == 2, optional.aux
+    assert optional.port[0x0f] == 0x0a and ('R', 0x2210, 4) in optional.aux
+    print('PASS repeated unavailable reads and a missing extended detail with no native stores permit refresh')
 
     for reg in (0,0x90):
         port = replay.prepare(DELL)

@@ -21131,6 +21131,25 @@ bool XE::processTGLTrainingRate(KernelPatcher &patcher,size_t index,mach_vm_addr
     tglTrainingCapsCallers[0] = baseCall+5;
     tglTrainingCapsCallers[1] = extendedCapsCall.returnAddress(image,read);
     tglTrainingCapsCallers[2] = edpRevisionCall.returnAddress(image,read);
+
+    // The power helper ignores the write result and requires a successful
+    // readback of D0. The extended detail read explicitly skips its stores
+    // on error, so it can remain unavailable on the first successful refresh.
+    constexpr uint8_t d0Arg[] {0xbe,1,0,0,0};
+    constexpr uint8_t d0WriteArgs[] {0xbe,0,6,0,0,0x4c,0x89,0xfa,0xb9,1,0,0,0};
+    constexpr uint8_t d0AfterWrite[] {0xbf,1,0,0,0,0xe8};
+    constexpr uint8_t d0ReadArgs[] {0xbe,0,6,0,0,0x4c,0x89,0xe2,0xb9,1,0,0,0};
+    constexpr uint8_t d0ReadResult[] {0x85,0xc0,0x75,0x0d};
+    constexpr uint8_t d0Compare[] {0x44,0x38,0x75,0xd7,0x74,0x13};
+    tglRefreshD0Write = matches(0x1dec3,d0Arg,sizeof(d0Arg)) && calls(0x1dec8,image+0x1d8bc) &&
+        matches(0x1d8f2,d0WriteArgs,sizeof(d0WriteArgs)) && calls(0x1d8ff,write) &&
+        matches(0x1d904,d0AfterWrite,sizeof(d0AfterWrite)) && matches(0x1d911,d0ReadArgs,sizeof(d0ReadArgs)) &&
+        calls(0x1d91e,read) && matches(0x1d923,d0ReadResult,sizeof(d0ReadResult)) &&
+        matches(0x1d92e,d0Compare,sizeof(d0Compare)) ? image+0x1d904 : 0;
+    constexpr NativeCall detailsRead {0x1e99f, {0xbe,0x10,0x22,0,0,0xb9,4,0,0,0}};
+    constexpr uint8_t skipDetails[] {0x85,0xc0,0x75,0x2f};
+    tglRefreshOptionalRead = matches(0x1e9ae,skipDetails,sizeof(skipDetails)) ?
+        detailsRead.returnAddress(image,read) : 0;
     for (unsigned i=0; i<arrsize(trainingWrites); ++i)
         tglTrainingRateWriters[i] = trainingWrites[i].returnAddress(image,write);
     if (!tglTrainingCapsCallers[1] || !tglTrainingCapsCallers[2] ||
@@ -21206,14 +21225,48 @@ struct TGLPanelLinkPlan {
     }
 };
 
+struct TGLProbeFailures {
+    struct Read {
+        uintptr_t caller;
+        uint32_t address, length, result;
+        uint8_t bytes[16];
+    } reads[8] {};
+    unsigned count {};
+
+    void record(uintptr_t caller,uint32_t address,uint32_t length,uint32_t result,const void *data) {
+        if (!data || length > sizeof(Read::bytes) || count == arrsize(reads))
+            return;
+        auto &entry = reads[count++];
+        entry.caller = caller;
+        entry.address = address;
+        entry.length = length;
+        entry.result = result;
+        memcpy(entry.bytes,data,length);
+    }
+
+    bool contains(uintptr_t caller,uint32_t address,uint32_t length,uint32_t result,const void *data) const {
+        if (!data || length > sizeof(Read::bytes))
+            return false;
+        for (unsigned i=0; i<count; ++i) {
+            const auto &entry = reads[i];
+            if (entry.caller == caller && entry.address == address && entry.length == length &&
+                entry.result == result && !memcmp(entry.bytes,data,length))
+                return true;
+        }
+        return false;
+    }
+};
+
 struct TGLPanelCapabilities {
     EDPTrainingRate::Capabilities base {}, extended {}, sink {};
+    TGLProbeFailures failures {};
     uint8_t edpRevision {};
     bool edpRevisionKnown {};
 };
 
 struct TGLPanelProbeInput {
     uint8_t base[16] {}, extended[16] {};
+    const TGLProbeFailures *previousFailures {};
 };
 
 struct TGLPanelRateState {
@@ -21330,6 +21383,7 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
             memcpy(previousNative,mem+NativePort::capsStart,sizeof(previousNative));
             nativeCapsValid = 0;
             slot.refreshError = 0;
+            input.previousFailures = &previous.failures;
             slot.refreshInput = &input;
         }
     }
@@ -21382,16 +21436,18 @@ const uint8_t *XE::stagedTGLTrainingCaps(void *port,uint32_t address,uint32_t le
     return base ? slot->refreshInput->base : slot->refreshInput->extended;
 }
 
-bool XE::rejectTGLRefreshWrite(void *port) {
+bool XE::rejectTGLRefreshWrite(void *port,uint32_t address,const void *data,uint32_t length,uintptr_t caller) {
     const auto self = callbackXE;
     if (!self->tglTrainingRateReady)
         return false;
     const auto slot = activeTGLPanelRate(port);
     if (!slot || !slot->refreshInput || slot->controller != self->tglObservationController)
         return false;
-    // An optional update to the capability cache must leave the receiver
-    // untouched. A later cold probe can run native power or branch setup.
-    if (!slot->refreshError)
+    // Speculative refresh cannot write to the receiver. At the verified D0
+    // call only, native can still qualify power with a real matching readback.
+    const bool verifiedD0 = self->tglRefreshD0Write && caller == self->tglRefreshD0Write &&
+        address == 0x600 && data && length == 1 && *static_cast<const uint8_t *>(data) == 1;
+    if (!verifiedD0 && !slot->refreshError)
         slot->refreshError = uint32_t(kIOReturnNotReady);
     return true;
 }
@@ -21406,8 +21462,16 @@ void XE::captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uin
     if (!slot || !slot->probing || slot->controller != self->tglObservationController)
         return;
     if (result) {
-        if (slot->refreshInput && !slot->refreshError)
-            slot->refreshError = result;
+        if (const auto input = slot->refreshInput) {
+            // A previously missing read may stay missing if the native
+            // decoder receives the same failure and bytes for the same read.
+            const bool noPublication = self->tglRefreshOptionalRead && caller == self->tglRefreshOptionalRead &&
+                address == 0x2210 && length == 4;
+            if (!noPublication && !slot->refreshError &&
+                !input->previousFailures->contains(caller,address,length,result,data))
+                slot->refreshError = result;
+        }
+        slot->caps.failures.record(caller,address,length,result,data);
         return;
     }
     const auto bytes = static_cast<const uint8_t *>(data);
@@ -21544,7 +21608,7 @@ uint32_t XE::wrapTGLWriteAUX(void *port, uint32_t address, void *data, uint32_t 
 }
 
 uint32_t XE::sendTGLAUXWrite(void *port,uint32_t address,void *data,uint32_t length,void *caller) {
-	if (rejectTGLRefreshWrite(port))
+	if (rejectTGLRefreshWrite(port,address,data,length,reinterpret_cast<uintptr_t>(caller)))
 		return uint32_t(kIOReturnNotReady);
 	tglDPCDRecord(port, address, data, length, true, false, 0, caller);
 	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 1, port, [&] {
