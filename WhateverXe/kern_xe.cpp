@@ -21279,7 +21279,7 @@ struct TGLPanelCapabilities {
 struct TGLPanelProbeInput {
     uint8_t base[16] {}, extended[16] {};
     const TGLProbeFailures *previousFailures {};
-    bool previousDscSupported {}, currentDscUnsupported {};
+    bool previousDscSupported {}, currentDscUnsupported {}, previousRateFromTable {};
 };
 
 struct TGLPanelRateState {
@@ -21398,6 +21398,10 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
             slot.refreshError = 0;
             input.previousFailures = &previous.failures;
             input.previousDscSupported = mem[NativePort::dscSupport];
+            // The donor can raise even a nonzero explicit rate from the table.
+            // Its board-rate override is independent of that optional read.
+            input.previousRateFromTable = previous.sink.tableOnly() ||
+                (!(config[0x15] & 1) && donorMax > previous.sink.maxLinkRate);
             slot.refreshInput = &input;
         }
     }
@@ -21490,7 +21494,8 @@ void XE::captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uin
                 address == 0x60 && length == 16 && data && !(bytes[0] & 1) &&
                 !input->previousDscSupported && input->currentDscUnsupported;
             const bool explicitRate = self->tglRefreshRateTable && caller == self->tglRefreshRateTable &&
-                address == EDPTrainingRate::supportedLinkRates && length == 16 && input->extended[1];
+                address == EDPTrainingRate::supportedLinkRates && length == 16 && input->extended[1] &&
+                !input->previousRateFromTable;
             // The D0 helper reports its final result to the native probe.
             // Unchanged missing reads and verified unused detail can stay absent.
             if (!d0Retry && !noDetails && !noDsc && !explicitRate &&

@@ -666,6 +666,19 @@ def run_cases(product, donor):
     assert explicit.source(port) == (0x0a, 2, 270000000)
     print('PASS a missing rate table does not block a valid explicit extended rate')
 
+    table_selected = RefreshAuxReplay(product, donor)
+    port = table_selected.prepare(DELL, legacy=0x06, ext=0x06, lanes=4, ext_lanes=2)
+    table_selected.late_faults = ((0x2200, 16),)
+    assert table_selected.probe(port) == 0 and table_selected.port[0x0f] == 0x0a
+    established = table_selected.source(port)
+    table_selected.late_faults = ((0x10, 16),)
+    assert table_selected.probe(port) == 0 and table_selected.port[0x11] == 4
+    assert table_selected.source(port) == established
+    table_selected.late_faults = ()
+    assert table_selected.probe(port) == 0 and table_selected.port[0x0f] == 0x0a
+    assert table_selected.port[0x11] == 2
+    print('PASS a missing rate table cannot drop an explicit rate previously raised by the table')
+
     for reg in (0,0x90):
         port = replay.prepare(DELL)
         replay.fail = ('R',reg)
