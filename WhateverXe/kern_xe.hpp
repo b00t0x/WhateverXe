@@ -794,7 +794,8 @@ private:
 	mach_vm_address_t orgTGLReadAUX {}, orgTGLWriteAUX {}, orgTGLI2CAUX {};
 	mach_vm_address_t orgTGLDPCDInfo {};
 	uintptr_t tglTrainingCapsCallers[3] {}, tglTrainingRateWriters[2] {}, tglTrainingRateEnds[2] {};
-	uintptr_t tglRefreshD0Write {}, tglRefreshOptionalRead {};
+	uintptr_t tglRefreshD0Write {}, tglRefreshD0Read {}, tglRefreshOptionalRead {};
+	uintptr_t tglRefreshDscShort {}, tglRefreshDscLong {}, tglRefreshRateTable {};
 	bool tglTrainingRateReady {};
 	bool processTGLTrainingRate(KernelPatcher &,size_t,mach_vm_address_t,size_t);
 	unsigned tglTrainingPanel(void *port) const;

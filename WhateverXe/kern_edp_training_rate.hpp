@@ -20,6 +20,7 @@ constexpr unsigned rateSlots = 8;
 namespace NativePort {
 constexpr uint32_t capsStart = 0x0c;
 constexpr uint32_t capsSize = 0x108;
+constexpr uint32_t dscSupport = 0x105;
 constexpr uint32_t maxRateCode = 0x0f;
 constexpr uint32_t clockUsesPlan = 0x114;
 constexpr uint32_t capsValid = 0x115;

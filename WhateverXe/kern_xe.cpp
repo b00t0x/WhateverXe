@@ -21146,10 +21146,22 @@ bool XE::processTGLTrainingRate(KernelPatcher &patcher,size_t index,mach_vm_addr
         matches(0x1d904,d0AfterWrite,sizeof(d0AfterWrite)) && matches(0x1d911,d0ReadArgs,sizeof(d0ReadArgs)) &&
         calls(0x1d91e,read) && matches(0x1d923,d0ReadResult,sizeof(d0ReadResult)) &&
         matches(0x1d92e,d0Compare,sizeof(d0Compare)) ? image+0x1d904 : 0;
+    tglRefreshD0Read = tglRefreshD0Write ? image+0x1d923 : 0;
     constexpr NativeCall detailsRead {0x1e99f, {0xbe,0x10,0x22,0,0,0xb9,4,0,0,0}};
     constexpr uint8_t skipDetails[] {0x85,0xc0,0x75,0x2f};
     tglRefreshOptionalRead = matches(0x1e9ae,skipDetails,sizeof(skipDetails)) ?
         detailsRead.returnAddress(image,read) : 0;
+    constexpr NativeCall dscShort {0x1e9e8, {0xbe,0x60,0,0,0,0xb9,1,0,0,0}};
+    constexpr NativeCall dscLong {0x1ea28, {0xbe,0x60,0,0,0,0xb9,16,0,0,0}};
+    // On both reads the native decoder derives support from byte zero.
+    // With support clear the long read branches past all DSC detail stores.
+    constexpr uint8_t shortSupport[] {0x8a,0x4d,0xc0,0x80,0xe1,1,0x41,0x88,0x8f,0x05,0x01,0,0};
+    constexpr uint8_t longSupport[] {0x8a,0x45,0xc0,0x24,1,0x41,0x88,0x87,0x05,0x01,0,0,0x0f,0x84,0x95,0,0,0};
+    tglRefreshDscShort = matches(0x1ea02,shortSupport,sizeof(shortSupport)) ? dscShort.returnAddress(image,read) : 0;
+    tglRefreshDscLong = matches(0x1ea42,longSupport,sizeof(longSupport)) ? dscLong.returnAddress(image,read) : 0;
+    constexpr NativeCall ratesRead {0x1e057, {0xbe,0x10,0,0,0,0xb9,16,0,0,0}};
+    constexpr uint8_t skipRateTable[] {0x85,0xc0,0x75,0x70};
+    tglRefreshRateTable = matches(0x1e066,skipRateTable,sizeof(skipRateTable)) ? ratesRead.returnAddress(image,read) : 0;
     for (unsigned i=0; i<arrsize(trainingWrites); ++i)
         tglTrainingRateWriters[i] = trainingWrites[i].returnAddress(image,write);
     if (!tglTrainingCapsCallers[1] || !tglTrainingCapsCallers[2] ||
@@ -21267,13 +21279,14 @@ struct TGLPanelCapabilities {
 struct TGLPanelProbeInput {
     uint8_t base[16] {}, extended[16] {};
     const TGLProbeFailures *previousFailures {};
+    bool previousDscSupported {}, currentDscUnsupported {};
 };
 
 struct TGLPanelRateState {
     uintptr_t thread {};
     void *controller {}, *port {};
     TGLPanelCapabilities caps {};
-    const TGLPanelProbeInput *refreshInput {};
+    TGLPanelProbeInput *refreshInput {};
     uint32_t refreshError {};
     bool probing {}, training {}, committed {};
     TGLPanelLinkPlan plan {};
@@ -21384,6 +21397,7 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
             nativeCapsValid = 0;
             slot.refreshError = 0;
             input.previousFailures = &previous.failures;
+            input.previousDscSupported = mem[NativePort::dscSupport];
             slot.refreshInput = &input;
         }
     }
@@ -21454,27 +21468,40 @@ bool XE::rejectTGLRefreshWrite(void *port,uint32_t address,const void *data,uint
 
 void XE::captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uint32_t length,uintptr_t caller,uint32_t result) {
     auto self = callbackXE;
-    if (!self->tglTrainingRateReady || (!result && (!data ||
-        (caller != self->tglTrainingCapsCallers[0] && caller != self->tglTrainingCapsCallers[1] &&
-         caller != self->tglTrainingCapsCallers[2]))))
+    if (!self->tglTrainingRateReady)
+        return;
+    const bool dscShort = caller == self->tglRefreshDscShort && address == 0x60 && length == 1;
+    if (!result && (!data || (!dscShort && caller != self->tglTrainingCapsCallers[0] &&
+        caller != self->tglTrainingCapsCallers[1] && caller != self->tglTrainingCapsCallers[2])))
         return;
     auto slot = activeTGLPanelRate(port);
     if (!slot || !slot->probing || slot->controller != self->tglObservationController)
         return;
-    if (result) {
-        if (const auto input = slot->refreshInput) {
-            // A previously missing read may stay missing if the native
-            // decoder receives the same failure and bytes for the same read.
-            const bool noPublication = self->tglRefreshOptionalRead && caller == self->tglRefreshOptionalRead &&
+    const auto bytes = static_cast<const uint8_t *>(data);
+    if (const auto input = slot->refreshInput) {
+        if (dscShort)
+            input->currentDscUnsupported = !result && data && !(bytes[0] & 1);
+        if (result && !slot->refreshError) {
+            const bool d0Retry = self->tglRefreshD0Read && caller == self->tglRefreshD0Read &&
+                address == 0x600 && length == 1;
+            const bool noDetails = self->tglRefreshOptionalRead && caller == self->tglRefreshOptionalRead &&
                 address == 0x2210 && length == 4;
-            if (!noPublication && !slot->refreshError &&
+            const bool noDsc = self->tglRefreshDscLong && caller == self->tglRefreshDscLong &&
+                address == 0x60 && length == 16 && data && !(bytes[0] & 1) &&
+                !input->previousDscSupported && input->currentDscUnsupported;
+            const bool explicitRate = self->tglRefreshRateTable && caller == self->tglRefreshRateTable &&
+                address == EDPTrainingRate::supportedLinkRates && length == 16 && input->extended[1];
+            // The D0 helper reports its final result to the native probe.
+            // Unchanged missing reads and verified unused detail can stay absent.
+            if (!d0Retry && !noDetails && !noDsc && !explicitRate &&
                 !input->previousFailures->contains(caller,address,length,result,data))
                 slot->refreshError = result;
         }
+    }
+    if (result) {
         slot->caps.failures.record(caller,address,length,result,data);
         return;
     }
-    const auto bytes = static_cast<const uint8_t *>(data);
     if (caller == self->tglTrainingCapsCallers[0] && address == EDPTrainingRate::receiverCaps && length == 16)
         slot->caps.base.capture(bytes);
     if (caller == self->tglTrainingCapsCallers[1] && address == EDPTrainingRate::extendedReceiverCaps && length == 16)

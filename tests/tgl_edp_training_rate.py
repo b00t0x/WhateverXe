@@ -590,8 +590,13 @@ def run_cases(product, donor):
 
     class RefreshAuxReplay(Replay):
         late_faults = ()
+        transient_fault = None
 
         def read_aux(self, port, reg, data, length):
+            if (reg, length) == self.transient_fault:
+                self.transient_fault = None
+                self.aux.append(('R', reg, length))
+                return AUX_ERROR
             if (reg, length) in self.late_faults:
                 self.aux.append(('R', reg, length))
                 return AUX_ERROR
@@ -619,9 +624,12 @@ def run_cases(product, donor):
         else:
             assert ('R', 0x600, 1) in late.aux
             late.sink[0x600] = 1  # Native can now verify D0 without a write.
+            late.transient_fault = (0x600, 1)
         late.aux.clear()
         assert late.probe(port) == 0 and late.port[0x0f] == 0x0a and late.port[0x11] == 2
         assert not any(op[0] == 'W' for op in late.aux), late.aux
+        if board:
+            assert late.aux.count(('R', 0x600, 1)) == 2
     print('PASS speculative refresh preserves DSC on a new read error and does not rewrite verified D0')
 
     optional = RefreshAuxReplay(product, donor)
@@ -633,6 +641,30 @@ def run_cases(product, donor):
     assert optional.probe(port) == 0 and optional.port[0x115] == 1 and optional.port[0x11] == 2, optional.aux
     assert optional.port[0x0f] == 0x0a and ('R', 0x2210, 4) in optional.aux
     print('PASS repeated unavailable reads and a missing extended detail with no native stores permit refresh')
+
+    no_dsc = RefreshAuxReplay(product, donor)
+    port = no_dsc.prepare(DELL, legacy=0x14, ext=0x0a, lanes=4, ext_lanes=2)
+    no_dsc.sink[0] = 0x12
+    no_dsc.late_faults = ((0x2200, 16),)
+    assert no_dsc.probe(port) == 0 and no_dsc.port[0x105] == 0
+    assert ('R', 0x60, 16) not in no_dsc.aux
+    no_dsc.late_faults = ((0x60, 16),)
+    no_dsc.aux.clear()
+    assert no_dsc.probe(port) == 0 and no_dsc.port[0x105] == 0 and no_dsc.port[0x11] == 2, no_dsc.aux
+    assert ('R', 0x60, 1) in no_dsc.aux and ('R', 0x60, 16) in no_dsc.aux
+    assert no_dsc.source(port) == (0x0a, 2, 270000000)
+    print('PASS a missing DSC detail read can leave DSC unavailable when a fresh one-byte read confirms it')
+
+    explicit = RefreshAuxReplay(product, donor)
+    port = explicit.prepare(DELL, legacy=0x14, ext=0x0a, lanes=4, ext_lanes=2)
+    explicit.sink[13] = 0  # Only the extended block asks for a rate table.
+    explicit.late_faults = ((0x2200, 16),)
+    assert explicit.probe(port) == 0 and ('R', 0x10, 16) not in explicit.aux
+    explicit.late_faults = ((0x10, 16),)
+    explicit.aux.clear()
+    assert explicit.probe(port) == 0 and ('R', 0x10, 16) in explicit.aux
+    assert explicit.source(port) == (0x0a, 2, 270000000)
+    print('PASS a missing rate table does not block a valid explicit extended rate')
 
     for reg in (0,0x90):
         port = replay.prepare(DELL)
