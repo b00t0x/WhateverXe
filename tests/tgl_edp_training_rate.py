@@ -330,6 +330,23 @@ class Replay:
     def source_plan(self):
         return (get(self.port,0x128), get(self.port,0x124), get(self.port,0x140,'Q'))
 
+    def connection_max_rate(self, port):
+        framebuffer, path = bytearray(0x4b90), bytearray(0x3650)
+        put(framebuffer,0x1d0,self.addr(self.controller))
+        put(framebuffer,0x3fd8,0xffffffff,'I')
+        put(framebuffer,0x49e8,1,'I')
+        put(framebuffer,0x49f0,self.addr(path))
+        put(framebuffer,0x4a40,C.addressof(self.access))
+        put(path,0x32b0,self.addr(framebuffer))
+        put(path,0x3648,port)
+        info = bytearray(0x20)
+        get_attribute = self.native.function(
+            '__ZN21AppleIntelFramebuffer25getAttributeForConnectionEijPm',U32,PTR,U32,U32,PTR)
+        assert get_attribute(self.addr(framebuffer),0,int.from_bytes(b'dpta','big'),self.addr(info)) == 0
+        self.check_callbacks()
+        assert get(info,0,'H') == 0x102
+        return info[0x10]  # IOFBDPLinkConfig.maxBitRate
+
     def do_link_training(self, port, rate, lanes, *, fast=False):
         if self.do_train is None:
             native = self.native
@@ -1080,6 +1097,34 @@ def check_writer_qualification(product, donor):
     print('PASS writer refuses a stale ceiling or owner and stops writes on native invalidation')
 
 
+def check_published_automatic_rate(product, donor):
+    replay = ChangingQualificationReplay(product,donor)
+    for fast in (False,True):
+        for keep_hbr in (True,False):
+            port = replay.prepare((8100,13500,27000),stale=0)
+            assert replay.probe(port) == 0 and replay.connection_max_rate(port) == 0x14
+            replay.sink[0x10:0x20] = struct.pack('<8H',8100,13500,0,0,0,0,0,0)
+            assert replay.do_link_training(port,0x06,2,fast=fast) == 0
+            assert replay.source_plan() == (0x06,2,162000000)
+            assert replay.connection_max_rate(port) == 0x0a
+
+            replay.sink[0x10:0x20] = struct.pack('<8H',8100,13500 if keep_hbr else 0,0,0,0,0,0,0)
+            replay.event = ((0x10,16),'ceiling')
+            replay.aux.clear()
+            assert replay.do_link_training(port,0x06,2,fast=fast) == NOT_READY
+            assert replay.event is None and replay.aux.count(('R',0x10,16)) == 1, replay.aux
+            assert all(op == 'R' and reg not in (0,0x2200) for op,reg,_ in replay.aux), replay.aux
+            assert replay.connection_max_rate(port) == (0x0a if keep_hbr else 0)
+
+            if not keep_hbr:
+                assert replay.do_link_training(port,0x06,2,fast=fast) == 0
+                assert replay.connection_max_rate(port) == 0x06
+                continue
+            assert replay.set_config(port,0) == 0 and replay.source(port) == (0x0a,2,270000000)
+            assert replay.run_training(port,fast=fast) == 0 and replay.sink[SELECT]&7 == 1
+    print('PASS native link attribute sees the same published maximum as automatic planning between requests')
+
+
 def run_cases(product, donor):
     check_table_cache(product,donor)
     check_staged_table_retry(product,donor)
@@ -1091,6 +1136,7 @@ def run_cases(product, donor):
     check_live_table_qualification(product,donor)
     check_qualification_boundaries(product,donor)
     check_writer_qualification(product,donor)
+    check_published_automatic_rate(product,donor)
     replay = Replay(product,donor)
     expect_link(replay,DELL,2700000,3,2,caps={'stale':0x14,'old_selector':0xa3})
     expect_link(replay,SHARP,5400000,7,1,fast=True,caps={'old_selector':0xa0})

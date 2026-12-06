@@ -64,7 +64,12 @@ a capability probe, with and without a selector write error on the first
 request. It also retries RBR after a failed staged DSC read restores the
 same panel's base capabilities and retires an absent HBR2 maximum. A live
 change supplies the next automatic maximum after native training returns,
-while the current clock and receiver writes use the current plan. After a
+while the current clock and receiver writes use the current plan. Before
+any subsequent mode planning, the native `dpta` connection attribute
+reports that same maximum in `IOFBDPLinkConfig.maxBitRate`. The replay
+checks a lower rate after successful explicit training, preservation
+when a table recheck is interrupted, and retirement when the rate disappears.
+After a
 confirmed drop to HBR, a normal probe can recover restored HBR2 and keeps
 the qualified HBR on a transient table read failure. An explicit HBR2
 request can also train from the lower cached maximum. Publication requires
