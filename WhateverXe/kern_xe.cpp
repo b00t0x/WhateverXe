@@ -21497,15 +21497,15 @@ void XE::captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uin
                 address == EDPTrainingRate::supportedLinkRates && length == 16;
             const bool revisionRead = caller == self->tglTrainingCapsCallers[2] &&
                 address == EDPTrainingRate::edpRevision && length == 1;
-            // An explicit rate skips WEX's own table qualification. A failure
-            // there can erase a working table-derived rate even if the same
-            // native error occurred before and WEX recovered it with a reread.
-            const bool lostTableInput = input->extended[1] && input->previousRateFromTable &&
-                (revisionRead || rateTableRead);
-            // The D0 helper reports its final result. WEX qualifies a table-only
-            // plan separately, and the native table is optional for explicit
-            // rates if the previous working plan did not depend on the table.
-            if (lostTableInput || (!d0Retry && !noDetails && !noDsc && !rateTableRead &&
+            const bool tableInput = revisionRead || rateTableRead;
+            // WEX qualifies a table-only plan with its own revision and table.
+            // An explicit rate skips that qualification. Keep an established
+            // table-derived rate if either native table input is now missing.
+            const bool lostTableInput = tableInput && input->extended[1] && input->previousRateFromTable;
+            // The D0 helper and WEX's table qualification report their final
+            // result. The remaining reads either need data or have to match
+            // the failure already present in the working native cache.
+            if (lostTableInput || (!d0Retry && !noDetails && !noDsc && !tableInput &&
                 !input->previousFailures->contains(caller,address,length,result,data)))
                 slot->refreshError = result;
         }

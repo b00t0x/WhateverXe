@@ -656,16 +656,17 @@ def run_cases(product, donor):
     assert no_dsc.source(port) == (0x0a, 2, 270000000)
     print('PASS a missing DSC detail read can leave DSC unavailable when a fresh one-byte read confirms it')
 
-    explicit = RefreshAuxReplay(product, donor)
-    port = explicit.prepare(DELL, legacy=0x14, ext=0x0a, lanes=4, ext_lanes=2)
-    explicit.sink[13] = 0  # Only the extended block asks for a rate table.
-    explicit.late_faults = ((0x2200, 16),)
-    assert explicit.probe(port) == 0 and ('R', 0x10, 16) not in explicit.aux
-    explicit.late_faults = ((0x10, 16),)
-    explicit.aux.clear()
-    assert explicit.probe(port) == 0 and ('R', 0x10, 16) in explicit.aux
-    assert explicit.source(port) == (0x0a, 2, 270000000)
-    print('PASS a missing rate table does not block a valid explicit extended rate')
+    for fault in ((0x700, 1), (0x10, 16)):
+        explicit = RefreshAuxReplay(product, donor)
+        port = explicit.prepare(DELL, legacy=0x14, ext=0x0a, lanes=4, ext_lanes=2)
+        explicit.sink[13] = 0  # Only the extended block asks for a rate table.
+        explicit.late_faults = ((0x2200, 16),)
+        assert explicit.probe(port) == 0 and ('R', *fault) not in explicit.aux
+        explicit.late_faults = (fault,)
+        explicit.aux.clear()
+        assert explicit.probe(port) == 0 and ('R', *fault) in explicit.aux
+        assert explicit.source(port) == (0x0a, 2, 270000000)
+    print('PASS optional table inputs can be unavailable when neither explicit rate depends on them')
 
     table_selected = RefreshAuxReplay(product, donor)
     port = table_selected.prepare(DELL, legacy=0x06, ext=0x06, lanes=4, ext_lanes=2)
@@ -709,17 +710,26 @@ def run_cases(product, donor):
     assert no_plan.source(port) == (0x0a, 2, 270000000)
     print('PASS a native cache with no usable rate admits a newly available explicit rate')
 
-    new_table = RefreshAuxReplay(product, donor)
-    port = new_table.prepare(DELL, legacy=0x14, ext=0, lanes=4, ext_lanes=2)
-    new_table.late_faults = ((0x2200, 16),)
-    assert new_table.probe(port) == 0 and new_table.source(port) == (0x14, 1, 540000000)
-    new_table.late_faults = ()
-    new_table.transient_fault = (0x10, 16)
-    new_table.aux.clear()
-    assert new_table.probe(port) == 0 and new_table.port[0x11] == 2
-    assert new_table.aux.count(('R', 0x10, 16)) == 2
-    assert new_table.source(port) == (0x0a, 2, 270000000)
-    print('PASS a new table-only plan requires a successful WEX rate-table read')
+    for fault in ((0x700, 1), (0x10, 16)):
+        new_table = RefreshAuxReplay(product, donor)
+        port = new_table.prepare(DELL, legacy=0x14, ext=0, lanes=4, ext_lanes=2)
+        new_table.late_faults = ((0x2200, 16),)
+        assert new_table.probe(port) == 0 and new_table.source(port) == (0x14, 1, 540000000)
+        prior_caps = bytes(new_table.port[0x0c:0x114])
+
+        new_table.late_faults = (fault,)
+        new_table.aux.clear()
+        assert new_table.probe(port) == 0 and new_table.aux.count(('R', *fault)) == 2
+        assert bytes(new_table.port[0x0c:0x114]) == prior_caps
+        assert new_table.source(port) == (0x14, 1, 540000000)
+
+        new_table.late_faults = ()
+        new_table.transient_fault = fault
+        new_table.aux.clear()
+        assert new_table.probe(port) == 0 and new_table.port[0x11] == 2
+        assert new_table.aux.count(('R', *fault)) == 2
+        assert new_table.source(port) == (0x0a, 2, 270000000)
+    print('PASS a new table-only plan requires successful WEX revision and rate-table reads')
 
     for reg in (0,0x90):
         port = replay.prepare(DELL)
