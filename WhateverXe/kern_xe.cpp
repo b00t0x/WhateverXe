@@ -21077,6 +21077,9 @@ bool XE::processTGLTrainingRate(KernelPatcher &patcher,size_t index,mach_vm_addr
     constexpr uint8_t cacheStore[] {0x41,0x88,0x47,0x0f};
     constexpr uint8_t cacheTest[] {0x80,0xbf,0x15,0x01,0,0,0,0x74,0x2f};
     constexpr uint8_t cacheValidStore[] {0x41,0x0f,0x94,0x87,0x15,0x01,0,0};
+    // The cold probe clears exactly this capability block and the separate valid flag.
+    constexpr uint8_t cacheClear[] {0xc6,0x87,0x15,0x01,0,0,0,0x4c,0x8d,0x67,NativePort::capsStart,
+        0xbe,NativePort::capsSize & 0xff,NativePort::capsSize >> 8,0,0,0x4c,0x89,0xe7,0xe8};
     constexpr uint8_t setupFields[] {0x0f,0xb6,0x43,0x0f,0x89,0x83,0x28,0x01,0,0,
         0x0f,0xb6,0x43,0x11,0x89,0x83,0x24,0x01,0,0};
     constexpr uint8_t clockSourceBranch[] {0x41,0x80,0xbe,0x14,0x01,0,0,0,0x0f,0x84};
@@ -21114,6 +21117,7 @@ bool XE::processTGLTrainingRate(KernelPatcher &patcher,size_t index,mach_vm_addr
         !matches(0x1e230,cacheStore,sizeof(cacheStore)) ||
         !matches(0x1de47,cacheTest,sizeof(cacheTest)) ||
         !matches(0x1eb27,cacheValidStore,sizeof(cacheValidStore)) ||
+        !matches(0x1de82,cacheClear,sizeof(cacheClear)) ||
         !matches(0x1b686,setupFields,sizeof(setupFields)) ||
         !matches(0x6d514,clockSourceBranch,sizeof(clockSourceBranch)) ||
         XELPCall::relativeTarget(reinterpret_cast<const uint8_t *>(image+0x6d51e),image+0x6d522) != image+0x6d67a ||
@@ -21202,12 +21206,22 @@ struct TGLPanelLinkPlan {
     }
 };
 
+struct TGLPanelCapabilities {
+    EDPTrainingRate::Capabilities base {}, extended {}, sink {};
+    uint8_t edpRevision {};
+    bool edpRevisionKnown {};
+};
+
+struct TGLPanelProbeInput {
+    uint8_t base[16] {}, extended[16] {};
+};
+
 struct TGLPanelRateState {
     uintptr_t thread {};
     void *controller {}, *port {};
-    EDPTrainingRate::Capabilities base {}, extended {}, sink {};
-    uint8_t edpRevision {};
-    bool probing {}, edpRevisionKnown {}, training {}, committed {};
+    TGLPanelCapabilities caps {};
+    const TGLPanelProbeInput *refreshInput {};
+    bool probing {}, training {}, committed {};
     TGLPanelLinkPlan plan {};
     uint32_t trainingError {};
 } tglPanelRates[2];
@@ -21257,57 +21271,111 @@ uint32_t XE::wrapTGLDPCDInfo(void *port) {
     if (!scope)
         return uint32_t(kIOReturnBusy);
     auto controller = self->tglObservationController;
-    auto &nativeCapsValid = static_cast<uint8_t *>(port)[NativePort::capsValid];
-    const bool cacheOwned = nativeCapsValid == 1 && slot.port == port && slot.controller == controller;
-    // A successful base fallback can leave the donor cache marked valid even
-    // though the advertised extension failed. Let the next native probe
-    // rebuild the entire capability state, including its lane limit.
-    const bool refreshCaps = cacheOwned && slot.base.extended && !slot.extended.read;
-    if (refreshCaps)
-        nativeCapsValid = 0;
-    const bool cached = cacheOwned && !refreshCaps;
-    if (!cached) {
+    const auto config = field<const uint8_t *>(port,0x548);
+    const auto samePanel = [&] {
+        return self->tglObservationController == controller && self->tglTrainingPanel(port) == ddi &&
+            field<const uint8_t *>(port,0x548) == config;
+    };
+    auto mem = static_cast<uint8_t *>(port);
+    auto &nativeCapsValid = mem[NativePort::capsValid];
+    auto &donorMax = mem[NativePort::maxRateCode];
+    const bool cached = nativeCapsValid == 1 && slot.port == port && slot.controller == controller;
+    const bool refresh = cached && slot.caps.base.extended && !slot.caps.extended.read;
+    const auto tableRate = [&]() -> uint32_t {
+        if (!slot.caps.sink.tableOnly())
+            return 0;
+        // The native eDP table conversion rounds. Keep the donor's board
+        // limits and choose a representable rate that is present in the table.
+        const auto platform = field<const uint8_t *>(controller,0xd40);
+        const uint8_t sourceCeiling = (config[0x15] & 1) ? 0x0c : (platform[0xf8] & 0x40) ? 0x0a : 0x1e;
+        RateTable rates;
+        donorMax = 0;
+        if (!slot.caps.edpRevisionKnown) {
+            const auto error = wrapTGLReadAUX(port,edpRevision,&slot.caps.edpRevision,1);
+            if (error)
+                return error;
+            slot.caps.edpRevisionKnown = true;
+        }
+        if (slot.caps.edpRevision < 3 || slot.caps.edpRevision == 0xff || !validLanes(slot.caps.sink.maxLanes))
+            return uint32_t(kIOReturnUnsupported);
+        const auto read = wrapTGLReadAUX(port,supportedLinkRates,rates.bytes,sizeof(rates.bytes));
+        if (read)
+            return read;
+        if (!samePanel())
+            return uint32_t(kIOReturnNotReady);
+        donorMax = rates.highestCode(sourceCeiling);
+        return donorMax ? 0 : uint32_t(kIOReturnUnsupported);
+    };
+
+    TGLPanelProbeInput input;
+    uint8_t previousNative[NativePort::capsSize];
+    const auto previous = slot.caps;
+    const bool usableFallback = refresh && donorMax && (!previous.sink.tableOnly() || previous.edpRevisionKnown);
+    if (refresh) {
+        // Fetch the inputs while native consumers can still use the old cache.
+        // Feed exactly those reads to the native decoder on its cold path.
+        const bool inputsReady = !wrapTGLReadAUX(port,receiverCaps,input.base,sizeof(input.base)) &&
+            !wrapTGLReadAUX(port,extendedReceiverCaps,input.extended,sizeof(input.extended)) &&
+            ((input.base[14] | input.extended[14]) & 0x80);
+        if (!samePanel())
+            return original(port);
+        // A native invalidation during AUX I/O ends the old cache lifetime.
+        // In that case, let the normal cold probe own the refresh and errors.
+        if (nativeCapsValid == 1) {
+            if (!inputsReady) {
+                const auto result = original(port);
+                return result || usableFallback || !samePanel() ? result : tableRate();
+            }
+            memcpy(previousNative,mem+NativePort::capsStart,sizeof(previousNative));
+            nativeCapsValid = 0;
+            slot.refreshInput = &input;
+        }
+    }
+    const bool refreshing = slot.refreshInput != nullptr;
+    const bool probing = !cached || refresh;
+    if (probing) {
         slot.port = port;
         slot.controller = controller;
-        slot.edpRevision = 0;
-        slot.edpRevisionKnown = false;
-        slot.base = slot.extended = slot.sink = {};
+        slot.caps = {};
     }
-    slot.probing = !cached;
-    const auto result = original(port);
+    slot.probing = probing;
+    auto result = original(port);
     slot.probing = false;
-    if (result || self->tglTrainingPanel(port) != ddi || self->tglObservationController != controller)
+    slot.refreshInput = nullptr;
+    if (!samePanel())
         return result;
-    if (!cached)
-        slot.sink = slot.extended.read && (slot.base.extended || slot.extended.extended) ?
-            slot.extended : slot.base;
-    if (!slot.sink.tableOnly())
-        return result;
-
-    // Keep the donor's board rate limits, then cap at an exact table entry.
-    // The native eDP table conversion rounds and can leave an unusable code
-    // in this field even when MAX_LINK_RATE was zero.
-    const auto config = field<const uint8_t *>(port,0x548);
-    const auto platform = field<const uint8_t *>(controller,0xd40);
-    const uint8_t sourceCeiling = (config[0x15] & 1) ? 0x0c : (platform[0xf8] & 0x40) ? 0x0a : 0x1e;
-    RateTable rates;
-    auto &donorMax = static_cast<uint8_t *>(port)[NativePort::maxRateCode];
-    donorMax = 0;
-    // The donor can cache the capability block even when its 0x700 read
-    // failed. Retry that missing input independently of its cache.
-    if (!slot.edpRevisionKnown) {
-        const auto error = wrapTGLReadAUX(port,edpRevision,&slot.edpRevision,1);
-        if (error)
-            return error;
-        slot.edpRevisionKnown = true;
+    if (!result) {
+        auto &caps = slot.caps;
+        if (probing)
+            caps.sink = caps.extended.read && (caps.base.extended || caps.extended.extended) ?
+                caps.extended : caps.base;
+        result = tableRate();
     }
-    if (slot.edpRevision < 3 || slot.edpRevision == 0xff || !validLanes(slot.sink.maxLanes))
-        return uint32_t(kIOReturnUnsupported);
-    const auto read = wrapTGLReadAUX(port,supportedLinkRates,rates.bytes,sizeof(rates.bytes));
-    if (read)
-        return read;
-    donorMax = rates.highestCode(sourceCeiling);
-    return donorMax ? 0 : uint32_t(kIOReturnUnsupported);
+    if (refreshing && (result || !slot.caps.extended.read || nativeCapsValid != 1 || !donorMax) && samePanel()) {
+        // A later native read or the table qualification can still fail. Restore
+        // the donor's whole capability cache and our input state for this owner.
+        memcpy(mem+NativePort::capsStart,previousNative,sizeof(previousNative));
+        slot.caps = previous;
+        nativeCapsValid = 1;
+        if (usableFallback)
+            return 0;
+        return result ? result : uint32_t(kIOReturnNotReady);
+    }
+    return result;
+}
+
+const uint8_t *XE::stagedTGLTrainingCaps(void *port,uint32_t address,uint32_t length,uintptr_t caller) {
+    if (length != 16)
+        return nullptr;
+    const auto self = callbackXE;
+    const bool base = address == EDPTrainingRate::receiverCaps && caller == self->tglTrainingCapsCallers[0];
+    const bool extended = address == EDPTrainingRate::extendedReceiverCaps && caller == self->tglTrainingCapsCallers[1];
+    if (!self->tglTrainingRateReady || !(base || extended))
+        return nullptr;
+    const auto slot = activeTGLPanelRate(port);
+    if (!slot || !slot->refreshInput || slot->controller != self->tglObservationController)
+        return nullptr;
+    return base ? slot->refreshInput->base : slot->refreshInput->extended;
 }
 
 void XE::captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uint32_t length,uintptr_t caller) {
@@ -21321,12 +21389,12 @@ void XE::captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uin
         return;
     const auto bytes = static_cast<const uint8_t *>(data);
     if (caller == self->tglTrainingCapsCallers[0] && address == EDPTrainingRate::receiverCaps && length == 16)
-        slot->base.capture(bytes);
+        slot->caps.base.capture(bytes);
     if (caller == self->tglTrainingCapsCallers[1] && address == EDPTrainingRate::extendedReceiverCaps && length == 16)
-        slot->extended.capture(bytes);
+        slot->caps.extended.capture(bytes);
     if (caller == self->tglTrainingCapsCallers[2] && address == EDPTrainingRate::edpRevision && length == 1) {
-        slot->edpRevision = bytes[0];
-        slot->edpRevisionKnown = true;
+        slot->caps.edpRevision = bytes[0];
+        slot->caps.edpRevisionKnown = true;
     }
 }
 
@@ -21355,7 +21423,7 @@ uint32_t XE::trainTGLPanel(void *port,void *request) {
     if (!scope)
         return uint32_t(kIOReturnBusy);
     if (slot.port != port || slot.controller != self->tglObservationController ||
-        field<uint8_t>(port,EDPTrainingRate::NativePort::capsValid) != 1 || !slot.sink.tableOnly())
+        field<uint8_t>(port,EDPTrainingRate::NativePort::capsValid) != 1 || !slot.caps.sink.tableOnly())
         return original(port,request);
 
     slot.plan = TGLPanelLinkPlan::read(port);
@@ -21384,8 +21452,8 @@ uint32_t XE::programTGLPanelRate(void *port,const uint8_t *bytes) {
     const auto lanes = plan.lanes;
     if (!(TGLPanelLinkPlan::read(port) == plan))
         return uint32_t(kIOReturnIOError);
-    if (!slot.edpRevisionKnown || slot.edpRevision < 3 || slot.edpRevision == 0xff || !validLanes(lanes) ||
-        !validLanes(slot.sink.maxLanes) || lanes > slot.sink.maxLanes || plan.enhanced > 1 ||
+    if (!slot.caps.edpRevisionKnown || slot.caps.edpRevision < 3 || slot.caps.edpRevision == 0xff || !validLanes(lanes) ||
+        !validLanes(slot.caps.sink.maxLanes) || lanes > slot.caps.sink.maxLanes || plan.enhanced > 1 ||
         plan.rate > plan.maximum || plan.rate != plan.clock)
         return uint32_t(kIOReturnUnsupported);
     const auto laneByte = static_cast<uint8_t>(lanes | (plan.enhanced<<7));
@@ -21434,6 +21502,11 @@ uint32_t XE::programTGLPanelRate(void *port,const uint8_t *bytes) {
 
 uint32_t XE::wrapTGLReadAUX(void *port, uint32_t address, void *data, uint32_t length) {
 	auto caller = __builtin_return_address(0);
+	if (const auto staged = stagedTGLTrainingCaps(port,address,length,reinterpret_cast<uintptr_t>(caller))) {
+		memcpy(data,staged,length);
+		captureTGLTrainingCaps(port,address,data,length,reinterpret_cast<uintptr_t>(caller));
+		return 0;
+	}
 	tglDPCDRecord(port, address, data, length, false, false, 0, caller);
 	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 0, port, [&] {
 		return FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, address, data, length);

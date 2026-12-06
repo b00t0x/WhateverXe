@@ -50,7 +50,8 @@ table](https://github.com/b00t0x/WhateverXe/issues/21#issuecomment-6779684998)
 and [Sharp table](https://github.com/b00t0x/WhateverXe/issues/154) supply
 the slot and line-rate expectations. Rate admission, shifted slots, a lower
 explicit native request, the board's 3.24 Gbit/s mode, extended caps and
-recovery from base fallback, cached extended caps across a later AUX failure,
+recovery from base fallback, preservation of a usable base cache when
+refresh reads or table qualification fail, cached extended caps across a later AUX failure,
 legacy eDP, external DP, AUX probe and training failures/retries and donor
 admission are covered. A native path refusal must leave the sink untouched.
 Fast-to-normal fallback tests late commit, reuse of the committed rate, and

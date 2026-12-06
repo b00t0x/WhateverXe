@@ -18,6 +18,8 @@ constexpr unsigned rateSlots = 8;
 
 // The donor's per-port object fields are separate from DPCD addresses.
 namespace NativePort {
+constexpr uint32_t capsStart = 0x0c;
+constexpr uint32_t capsSize = 0x108;
 constexpr uint32_t maxRateCode = 0x0f;
 constexpr uint32_t clockUsesPlan = 0x114;
 constexpr uint32_t capsValid = 0x115;

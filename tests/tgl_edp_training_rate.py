@@ -541,6 +541,53 @@ def run_cases(product, donor):
             'known extended capabilities changed the receiver wire format',base,extended,replay.aux)
     print('PASS stale base fallback refreshes in both directions; verified extended caps survive a later AUX fault')
 
+    for base, extended, faults in (
+        (0x14, 0x14, (0, 0x2200, 0x90)),
+        (0x14, 0, (0x700, 0x10)),
+        (0, 0x14, (0, 0x90)),
+    ):
+        port = replay.prepare(DELL, legacy=base, ext=extended, lanes=4, ext_lanes=2,
+                              alternate_reset=False)
+        replay.fail = ('R', 0x2200)
+        assert replay.probe(port) == 0 and replay.port[0x115] == 1
+        fallback = replay.source(port)
+        old_cache = bytes(replay.port[0x0c:0x114])
+        for reg in faults:
+            replay.fail = ('R', reg)
+            replay.aux.clear()
+            assert replay.probe(port) == 0, ('working base lost on refresh failure', base, extended, reg, replay.aux)
+            assert replay.port[0x115] == 1 and bytes(replay.port[0x0c:0x114]) == old_cache
+            assert replay.source(port) == fallback
+            assert not any(op[0] == 'W' for op in replay.aux), ('refresh wrote to receiver', replay.aux)
+            if reg == 0:
+                assert replay.aux == [('R', 0, 16)], replay.aux
+            if reg == 0x2200:
+                assert replay.aux == [('R', 0, 16), ('R', 0x2200, 16)], replay.aux
+        replay.fail = None
+        replay.aux.clear()
+        assert replay.probe(port) == 0 and replay.port[0x11] == 2
+        assert replay.aux.count(('R', 0, 16)) == replay.aux.count(('R', 0x2200, 16)) == 1
+        assert replay.source(port) == ((0x14, 1, 540000000) if extended else (0x0a, 2, 270000000))
+    print('PASS failed refresh preserves the usable native cache and a successful retry updates the link plan')
+
+    class InvalidatedCacheReplay(Replay):
+        invalidate = False
+
+        def read_aux(self, port, reg, data, length):
+            if self.invalidate and reg == 0:
+                self.port[0x115] = 0
+                self.invalidate = False
+            return super().read_aux(port, reg, data, length)
+
+    invalidated = InvalidatedCacheReplay(product, donor)
+    port = invalidated.prepare(DELL, legacy=0x14, ext=0x14)
+    invalidated.fail = ('R', 0x2200)
+    assert invalidated.probe(port) == 0 and invalidated.port[0x115] == 1
+    invalidated.invalidate = True
+    invalidated.fail = ('R', 0x90)
+    assert invalidated.probe(port) == AUX_ERROR and invalidated.port[0x115] == 0
+    print('PASS a native invalidation during AUX I/O cannot reinstate the old cache')
+
     for reg in (0,0x90):
         port = replay.prepare(DELL)
         replay.fail = ('R',reg)

@@ -798,6 +798,7 @@ private:
 	bool processTGLTrainingRate(KernelPatcher &,size_t,mach_vm_address_t,size_t);
 	unsigned tglTrainingPanel(void *port) const;
 	static uint32_t wrapTGLDPCDInfo(void *port);
+	static const uint8_t *stagedTGLTrainingCaps(void *port,uint32_t address,uint32_t length,uintptr_t caller);
 	static void captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uint32_t length,uintptr_t caller);
 	static EDPTrainingRate::WriteOutcome writeTGLTrainingRate(void *,void *,unsigned) asm("_wexTGLTrainingRateWrite");
 	static uint32_t programTGLPanelRate(void *port,const uint8_t *bytes);
