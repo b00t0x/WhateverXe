@@ -49,9 +49,12 @@ void KernelPatcher::applyLookupPatch(const LookupPatch *) {
 }
 
 #ifndef FRAMEBUFFER_REPLAY_ROUTE_BLOCK
-mach_vm_address_t KernelPatcher::routeBlock(mach_vm_address_t, const uint8_t *, size_t, bool, bool) {
-    code = Error::Unsupported;
-    return 0;
+extern "C" bool fixtureWriteBlock(mach_vm_address_t,const uint8_t *,size_t);
+mach_vm_address_t KernelPatcher::routeBlock(mach_vm_address_t address, const uint8_t *bytes,
+                                           size_t size, bool, bool) {
+    const bool written = fixtureWriteBlock(address,bytes,size);
+    code = written ? Error::NoError : Error::Unsupported;
+    return written ? address : 0;
 }
 #endif
 

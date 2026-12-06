@@ -51,9 +51,13 @@ and [Sharp table](https://github.com/b00t0x/WhateverXe/issues/154) supply
 the slot and line-rate expectations. Rate admission, shifted slots, a lower
 explicit native request, the board's 3.24 Gbit/s mode, extended caps and
 recovery from base fallback, cached extended caps across a later AUX failure,
-legacy eDP, external DP, AUX probe and training failures/retries and an
-unqualified donor call target are covered. The installer also runs with the short route placement unavailable
-and with an unrelated profiling counter moved.
+legacy eDP, external DP, AUX probe and training failures/retries and donor
+admission are covered. A native path refusal must leave the sink untouched.
+Fast-to-normal fallback tests late commit, reuse of the committed rate, and
+termination before training patterns after a failed transaction. The legacy
+writer keeps the native continuation even on a raw AUX failure. The installer
+also runs with short route placement unavailable, a profiling counter moved,
+and one failed write-site patch.
 The end of the replay supplies the result after the native link setup write.
 MMIO, Lilu routing, AUX transport and physical training need separate
 observation. An optional `--baseline-source` argument to the standalone

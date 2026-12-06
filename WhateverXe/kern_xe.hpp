@@ -47,6 +47,7 @@ class IOInterruptEventSource;
 namespace Display13Clock { struct Readout; }
 namespace Display13WM { struct Latch; }
 namespace XELP { namespace DSI { struct Profile; } }
+namespace EDPTrainingRate { struct WriteOutcome; }
 
 class XE {
 public:
@@ -792,13 +793,15 @@ private:
 	mach_vm_address_t orgTGLLightUpDP {}, orgTGLDisableDisplay {}, orgTGLEnablePipe {};
 	mach_vm_address_t orgTGLReadAUX {}, orgTGLWriteAUX {}, orgTGLI2CAUX {};
 	mach_vm_address_t orgTGLDPCDInfo {};
-	uintptr_t tglTrainingCapsCallers[3] {}, tglTrainingRateWriters[2] {};
+	uintptr_t tglTrainingCapsCallers[3] {}, tglTrainingRateWriters[2] {}, tglTrainingRateEnds[2] {};
 	bool tglTrainingRateReady {};
 	bool processTGLTrainingRate(KernelPatcher &,size_t,mach_vm_address_t,size_t);
 	unsigned tglTrainingPanel(void *port) const;
 	static uint32_t wrapTGLDPCDInfo(void *port);
 	static void captureTGLTrainingCaps(void *port,uint32_t address,const void *data,uint32_t length,uintptr_t caller);
-	static bool committedTGLPanelRate(void *port,uintptr_t caller,uint32_t address,const void *data,uint32_t length,uint32_t &result);
+	static EDPTrainingRate::WriteOutcome writeTGLTrainingRate(void *,void *,unsigned) asm("_wexTGLTrainingRateWrite");
+	static uint32_t programTGLPanelRate(void *port,const uint8_t *bytes);
+	static uint32_t sendTGLAUXWrite(void *port,uint32_t address,void *data,uint32_t length,void *caller);
 	static uint32_t trainTGLPanel(void *port,void *request);
 
 	bool tglBootstrapAUXReady {};
