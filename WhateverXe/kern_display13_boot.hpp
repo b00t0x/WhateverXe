@@ -164,7 +164,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         // Never run the external stop sequence on a panel: only pipe A
         // can retain a panel, including when its physical port is B.
         const bool panel=(w.panel&(1U<<port))!=0;
-        if(panel && p!=0)return r;
+        if(panel && (p!=0 || !AlderLakeN::comboBootAUXReady(boot,port)))return r;
         const bool dp=((trans>>24)&7)==2;
         if(port>=3) {
             // Mode 4 electrical state alone cannot authorize a retained

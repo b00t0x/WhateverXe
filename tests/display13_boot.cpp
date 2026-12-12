@@ -409,7 +409,7 @@ static void panelAndExternalGOP() {
         for(unsigned i=0;i<control.writes.size();++i)
             assert(control.writes[i].offset==withPanel.writes[i].offset && control.writes[i].value==withPanel.writes[i].value);
     }
-    for(unsigned panel:{0U,1U})for(unsigned fault=0;fault<15;++fault) {
+    for(unsigned panel:{0U,1U})for(unsigned fault=0;fault<18;++fault) {
         IO io;
         const unsigned outputs[]={panel,1-panel,3};
         auto w=multiGOP(io,outputs,3,8);
@@ -429,6 +429,10 @@ static void panelAndExternalGOP() {
         io.regs[0x46010+4*pll]=0xCC000000;
         io.regs[0x164284+8*pll]=(0x4000U<<10)|0x151;
         io.regs[0x164288+8*pll]=(2U<<2)|(1U<<6);
+        // Power is indexed by physical DDI, even when the panel owns pipe A.
+        io.regs[0x45454]|=15;
+        const auto aux=fault==15?0U:fault==16?2U:fault==17?1U:3U;
+        io.regs[0x45444]|=(aux<<(2*panel))|(3U<<(2*(1-panel)));
         if(fault==11)io.regs[0x164280]|=1U<<(10+panel);
         if(fault==12)io.regs[0x46010+4*pll]&=~(1U<<30);
         if(fault==13)io.changeRegister=0x46010+4*pll;
@@ -439,12 +443,19 @@ static void panelAndExternalGOP() {
         }
         const auto before=io.regs;
         auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
-        if(!fault || fault==8 || fault==10) {
+        if(!fault || fault==8 || fault==10 || fault==17) {
             assert(r.status==Display13Boot::Status::Complete && r.after==1 && io.pteReads==memory.bytes/4096);
             for(auto reg:{0x60400U,0x60540U,0x64000U+panel*256,0x46140U,0x70180U,0xC7204U})
                 assert(io.regs.at(reg)==before.at(reg));
             for(auto write:io.writes)assert(write.offset<0xC7200 || write.offset>0xC8258);
-        } else if(fault==4 || fault>=13)assert(r.status==Display13Boot::Status::PeerChanged && io.writes.size()==2);
+            using namespace Display13Power;
+            NativeBridge bridge;
+            MainLinkAUX link;
+            assert(bridge.begin(io,panel,w.selected()).status==Status::Complete);
+            const auto source=AlderLakeN::readDisplay(io,true);
+            assert(AlderLakeN::holdDPBootAUX(io,source,bridge,link,panel,true).status==Status::Complete);
+            assert(link.bootPending && link.port==panel && link.lease.owner==&bridge.state);
+        } else if(fault==4 || fault==13 || fault==14)assert(r.status==Display13Boot::Status::PeerChanged && io.writes.size()==2);
         else assert(r.status!=Display13Boot::Status::Complete && io.writes.empty());
     }
     // A panel on a secondary pipe must not reach external teardown,

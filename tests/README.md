@@ -504,7 +504,10 @@ loss from a missing common operation and a changed boot selector.
 `display13_boot` compares ordered external-only writes with an idle panel
 present. It also models a retained eDP on either Combo port with external
 peers, including a TC link with Mode 3 ownership. Inject an invalid last
-pipe, changed PPS/PWM, invalid backing or a secondary panel. The MMIO
+pipe, changed PPS/PWM, invalid backing or a secondary panel. With the
+other Combo AUX on, a missing panel AUX status must leave all peers
+untouched. Run accepted links through NativeBridge and holdDPBootAUX
+with and without an inherited AUX request. The MMIO
 fixture models frame progress and hardware acknowledgements. Physical
 link survival and a subsequent lid-open are hardware checks.
 
@@ -512,8 +515,12 @@ link survival and a subsequent lid-open are hardware checks.
 request through the production add hook and the donor's path pool. It
 checks both the FB path list and pipe map with zero to three busy pipes.
 A simulated lid callback updates the cached state before allocation.
-The callback and plane programming are outside the native allocation
-check. Check physical HDMI before opening the lid as well as after it.
+Both allocator calls run through the production hooks. Exercise a
+pre-existing panel reservation and reuse of A after a panel on B or C,
+including the external training reservation and its adoption. Preserve
+native preference and reject stale, joined and mismatched panel owners.
+Panel activation, HDMI retirement, the lid callback and plane programming
+are modeled or outside the native allocation check. Check physical HDMI before opening the lid as well as after it.
 An unconditional retry can produce a black output while macOS reports
 the display online.
 

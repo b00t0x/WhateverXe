@@ -439,6 +439,8 @@ private:
     mach_vm_address_t orgDisplay13LidProbe {};
     void *display13OpeningThread {};
     static uint32_t wrapDisplay13LidProbe(IOService *fb);
+    static void *display13OptionalPanelFB(unsigned &ddi);
+    static bool display13PanelOnAlternatePipe();
     bool processFramebufferAGDC(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     bool processDisplay13TrialAGDC(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     static uint32_t wrapDisplay13TrialCommit(void *,void *,void *);
@@ -670,6 +672,7 @@ private:
 	static TGLTrainingLease *tglTrainingLeaseForDDI(uint32_t ddi);
 	static TGLTrainingLease *tglAdoptingLease(); // caller holds the pool lock
 	static bool tglLeaseFBReserved(void *fb, const TGLTrainingLease *except = nullptr);
+	static void *tglAllocateFreePath(); // caller holds the pool lock
 	static void *wrapTGLAllocatePathAny();
 	static void *wrapTGLAllocatePathFixed(uint32_t pipe);
 	static void wrapTGLControllerStop(void *controller, IOService *provider);

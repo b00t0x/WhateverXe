@@ -312,6 +312,12 @@ template<class IO> bool dpSourceUnchanged(IO &io,const DisplayReadout &r,unsigne
     }
     return true;
 }
+// A running Combo link requires powered AUX before the firmware owner
+// can be replaced. The request may belong to a different power agent.
+inline bool comboBootAUXReady(const DisplayReadout &boot,unsigned ddi) {
+    uint32_t aux=0;
+    return ddi<2 && value(boot,Display13Power::AUX,aux) && (aux&(1U<<(2*ddi)));
+}
 // The GOP is already driving DP. Keep its physical AUX domain on without
 // inventing a native transaction reference or claiming the firmware request.
 // Caller holds the display owner lock throughout both proof and acquisition.
@@ -321,8 +327,7 @@ template<class IO> Display13Power::Result holdDPBootAUX(IO &io,const DisplayRead
     if(ddi>=2 || boot.activePipes!=1 || !dpSource(boot,0,ddi,nullptr,panel) || !dpSourceUnchanged(io,boot,0,ddi,0,nullptr,panel) ||
        bridge.bootPort!=ddi || bridge.bootAdopted || !bridge.bootPGProtected || !bridge.bootDDIProtected ||
        !bridge.outputHeld(io,ddi,0) || link.owner || link.bootPending || link.lease.owner)return r;
-    uint32_t aux=0;
-    if(!value(boot,AUX,aux) || !(aux&(1U<<(2*ddi))))return r; // No active-link cold power-up.
+    if(!comboBootAUXReady(boot,ddi))return r;
     r=acquire(io,bridge.state,link.lease,auxDomain(ddi));
     if(r.status!=Status::Complete)return r;
     link.port=ddi;link.bootPending=true;

@@ -47,6 +47,7 @@ void tglAUXPublish() {}
 void tglDPCDPublish() {}
 struct XE {
  static bool display13RetirementHealthy(){return true;}
+ // PANEL_POLICY
  static bool retireDisplay13Controller(void*){return true;}
  bool adlsDisplaySelected=false;AlderLakeS::Wiring adlsWiring;
  // TC_WIRING_FIELDS

@@ -29,6 +29,8 @@ struct XE {
  uintptr_t orgTGLAddPath {},display13DPImage {},orgDisplay13LidProbe {};
  static void *wrapTGLAddPath(void*,uint32_t);
  static uint32_t wrapDisplay13LidProbe(IOService*);
+ static void *display13OptionalPanelFB(unsigned &);
+ static bool display13PanelOnAlternatePipe();
 """)+add+lid
 b=Path(sys.argv[1]).read_bytes();assert hashlib.sha256(b).hexdigest()=='c004fc1ac9ee4157e2e12736f40fa6639bde025a279326beeb9dd48c9b445731'
 # Symbols resolve pool globals and native boundary entries from the accepted donor.
@@ -54,7 +56,7 @@ extra=r'''
 uint8_t *image;void *nativePaths[4];unsigned linkCalls,clockStarts,clockStops;bool rejectPowerGet,rejectPowerPut,stoppedProof;
 bool clockProof(void*,void*){return stoppedProof;}
 void jump(unsigned off,uintptr_t target){image[off]=0x48;image[off+1]=0xb8;memcpy(image+off+2,&target,8);image[off+10]=0xff;image[off+11]=0xe0;}
-bool builtin;void *builtIn(){return builtin?ports[0].data():nullptr;}bool hpd(void*){return false;}
+bool hpd(void*){return false;}
 uint32_t dpcd(void*){return 0;}
 void setLink(void *p,void*){assert(p);}
 void setupClock(void*,void*){}
@@ -62,6 +64,11 @@ void enableClock(void*,void*,void*,void*){++clockStarts;}
 void stopClock(void*c,void*p,void*o){++clockStops;disableClocks(c,p,o);}
 void *poolAllocate(){auto p=reinterpret_cast<void*(*)()>(image+0x9188a)();
  if(p)for(unsigned i=0;i<3;++i)if(p==paths[i].data())used[i]=true;return p;}
+void *poolFixed(unsigned pipe){
+ auto p=reinterpret_cast<void*(*)(unsigned)>(image+0x91950)(pipe);
+ if(p)used[pipe]=true;
+ return p;
+}
 void *poolLookup(void*p){return reinterpret_cast<void*(*)(void*)>(image+0x91bca)(p);}
 uint32_t sinkTraining(void*p,void*out){
  ++linkCalls;auto path=poolLookup(p);assert(path); // r23 failed here, before sink/PHY training.
@@ -83,6 +90,7 @@ bool adapterPower(void*p,uint32_t pg,bool get){
 void init(unsigned ddi,unsigned pipe){
  setup();rejectPowerGet=rejectPowerPut=false;linkCalls=clockStarts=clockStops=0;
  obj.trainingLeaseDP13Mask=0x78;obj.trainingLeaseValidate=adapterValidate;obj.trainingLeasePower=adapterPower;
+ obj.orgTGLAllocatePathFixed=(uintptr_t)poolFixed;
  obj.orgTGLPathLookup=(uintptr_t)poolLookup;obj.orgTGLAllocatePathAny=(uintptr_t)poolAllocate;
  obj.orgTGLTrainingBegin=(uintptr_t)(image+0x6aae0);obj.orgTGLTraining=(uintptr_t)(image+0x6ab7e);obj.orgTGLTrainingEnd=(uintptr_t)(image+0x6ad06);
  for(unsigned i=0;i<3;++i){nativePaths[i]=paths[i].data();paths[i].at<uint32_t>(0x3644)=i==pipe?0:2;}
@@ -102,7 +110,18 @@ uint32_t probePanel(IOService *fb){
  return XE::wrapTGLAllocatePathResources(fb,panelIndex,0)?0:1;
 }
 void runPanelCase(unsigned panel,unsigned busy,unsigned guard,unsigned want){
- init(3,0);builtin=true;added=nullptr;panelIndex=panel;scenario=guard;
+ init(3,0);added=nullptr;
+ // Exercise native getBuiltInPort. Only the Combo pair is needed here.
+ static void *table[]={ports[0].data(),ports[1].data()};
+ static unsigned config[2][6];
+ for(unsigned i=0;i<2;++i){
+  config[i][0]=i;config[i][5]=i==panel?8:0;ports[i].at<void*>(0x548)=config[i];
+ }
+ *reinterpret_cast<void***>(image+0x138ac0)=table;
+ *reinterpret_cast<unsigned*>(image+0x138ab8)=2;
+ obj.trainingLeaseDP13Mask|=1U<<panel;
+ assert(reinterpret_cast<void*(*)()>(image+0x1b2e8)()==ports[panel].data());
+ panelIndex=panel;scenario=guard;
  obj.display13FramebufferRequested=guard!=1;
  obj.adlnTopologyController=ctl.data();
  obj.adlnOutputWiring.panel=1U<<panel;
@@ -119,13 +138,56 @@ void runPanelCase(unsigned panel,unsigned busy,unsigned guard,unsigned want){
    paths[i].at<uint32_t>(0x3644)=(busy&(1U<<i))?2:0;
    nativeMap[i]=(busy&(1U<<i))?fbs[1].data():nullptr;
  }
+ if(guard==8){
+  auto &lease=reserve(panel);
+  assert(lease.pipe==want && lease.prepared && !lease.adopted);
+ }
  auto fb=reinterpret_cast<IOService*>(fbs[0].data());
  if(guard==7)probePanel(fb);else XE::wrapDisplay13LidProbe(fb);
  assert(!obj.display13OpeningThread && !obj.tglAllocatingFB[panelIndex]);
+ if(guard==8)assert(!obj.tglTrainingLeases[panel].path && !pgRefs[want+2]);
  assert(added==(want<3?paths[want].data():nullptr));
  assert(fbs[0].at<uint32_t>(0x49e8)==(want<3));
  assert(fbs[0].at<void*>(0x49f0)==added);
  for(unsigned i=0;i<3;++i)assert(nativeMap[i]==(i==want?fbs[0].data():(busy&(1U<<i))?fbs[1].data():nullptr));
+}
+// Model commit of the panel and completed retirement of the boot HDMI.
+// Re-enter the donor through the actual ordinary and training pool callers.
+void reconnect(unsigned panel,unsigned alternate,bool keepTC,unsigned fault){
+ const unsigned other=3-alternate;
+ const unsigned occupied=1|(keepTC || alternate==2 ? 1U<<other:0);
+ runPanelCase(panel,occupied,0,alternate);
+ auto &active=paths[alternate];
+ active.at<uint32_t>(0x3644)=2;
+ active.at<void*>(0x3648)=ports[panel].data();
+ fbs[0].at<uint8_t>(0x1e7)=1;
+ fbs[0].at<uint32_t>(0x4a00)=1;
+ fbs[0].at<void*>(0x4a08)=active.data();
+ paths[0].at<uint32_t>(0x3644)=0;nativeMap[0]=nullptr;
+ paths[other].at<uint32_t>(0x3644)=keepTC?2:0;
+ nativeMap[other]=keepTC?fbs[2].data():nullptr;
+ if(fault==1)paths[0].at<uint32_t>(0x3644)=1; // still reserved
+ if(fault==2)active.at<void*>(0x3648)=ports[1-panel].data();
+ if(fault==3)active.at<uint32_t>(0x3644)=1;
+ if(fault==4)fbs[0].at<uint8_t>(0x1e9)=1;
+ if(fault==5)obj.display13Selection.optionalPanel=0;
+ if(fault==6)active.at<void*>(0x32b0)=fbs[1].data();
+ if(fault==7)fbs[0].at<uint8_t>(0x44de)=1;
+ if(fault==8)obj.tglLeasesStopping=true;
+ fbs[1].at<uint32_t>(0x1dc)=1;
+ added=nullptr;
+ const bool ok=XE::wrapTGLAllocatePathResources(fbs[1].data(),1-panel,0);
+ assert(ok==!fault && nativeMap[alternate]==fbs[0].data());
+ if(fault){assert(!added && !nativeMap[0]);return;}
+ const unsigned hdmi=keepTC?0:other;
+ assert(added==paths[hdmi].data() && nativeMap[hdmi]==fbs[1].data());
+ if(keepTC){assert(nativeMap[other]==fbs[2].data());return;}
+ auto &lease=reserve(3);
+ assert(lease.pipe==0 && lease.path==paths[0].data() && pgRefs[1]==1);
+ fbs[2].at<uint32_t>(0x1dc)=2;
+ assert(XE::wrapTGLAllocatePathResources(fbs[2].data(),3,0));
+ assert(!lease.path && nativeMap[0]==fbs[2].data() && added==paths[0].data());
+ assert(!pgRefs[1] && nativeMap[hdmi]==fbs[1].data());
 }
 int main(int argc,char**argv){
  std::ifstream input(argv[1],std::ios::binary);std::vector<char> b((std::istreambuf_iterator<char>(input)),{});
@@ -134,9 +196,18 @@ int main(int argc,char**argv){
  assert(image[0x6aba6]==0xe8);jump(0x300000,(uintptr_t)memcpy);
  int32_t copyCall=0x300000-0x6aba6-5;memcpy(image+0x6aba7,&copyCall,4);
  *reinterpret_cast<void***>(image+PATHS)=nativePaths;*reinterpret_cast<uint32_t*>(image+COUNT)=3;
- // Redirect just the call to the production add wrapper. Stop at its
+ // Redirect the call to the production add wrapper. Stop at its
  // return, before scaler, plane and link programming. Donor prologue saved
  // r15/r14/r12/rbx. The native return PC is a production admission input.
+ // Route both ordinary calls to the same hooks as the driver,
+ // leaving the original allocator entries available to the wrappers.
+ auto route=[&](unsigned site,unsigned original,unsigned stub,uintptr_t target){
+  int32_t rel;memcpy(&rel,image+site+1,4);
+  assert(image[site]==0xe8 && site+5+rel==original);
+  jump(stub,target);rel=stub-site-5;memcpy(image+site+1,&rel,4);
+ };
+ route(0x68e0b,0x9188a,0x300200,(uintptr_t)XE::wrapTGLAllocatePathAny);
+ route(0x68e3b,0x91950,0x300300,(uintptr_t)XE::wrapTGLAllocatePathFixed);
  jump(0x300100,(uintptr_t)XE::wrapTGLAddPath);
  int32_t call=0x300100-0x67a35;memcpy(image+0x67a31,&call,4);
  const uint8_t finish[]={0x5b,0x41,0x5c,0x41,0x5e,0x41,0x5f,0x5d,0xc3};
@@ -145,8 +216,13 @@ int main(int argc,char**argv){
  for(unsigned panel:{0U,1U}){
   runPanelCase(panel,0,0,0);runPanelCase(panel,1,0,1);runPanelCase(panel,3,0,2);runPanelCase(panel,7,0,3);
   for(unsigned guard=1;guard<=7;++guard)runPanelCase(panel,1,guard,3);
+  runPanelCase(panel,1,8,1);runPanelCase(panel,3,8,2);
+  for(unsigned alt:{1U,2U}){
+   for(unsigned fault=0;fault<=8;++fault)reconnect(panel,alt,true,fault);
+   reconnect(panel,alt,false,0);
+  }
  }
- builtin=false;
+ *reinterpret_cast<unsigned*>(image+0x138ab8)=0;
  for(unsigned ddi=3;ddi<7;++ddi)for(unsigned pipe=0;pipe<3;++pipe){
   init(ddi,pipe);uint32_t req[20]={ddi+1},out[20]={};req[4]=4U<<24;
   assert(!XE::wrapTGLTrainingBegin(ctl.data(),req));assert(!poolLookup(ports[ddi].data()));
@@ -200,7 +276,7 @@ int main(int argc,char**argv){
 }
 '''
 install=[]
-for symbol,fn in [('__ZN14AppleIntelPort14getPortByIndexEj','getPort'),('__ZN14AppleIntelPort14getBuiltInPortEv','builtIn'),('__ZN14AppleIntelPort8isHPDLowEv','hpd'),('__ZN14AppleIntelPort11getDPCDInfoEv','dpcd'),('__ZN14AppleIntelPort13setLinkConfigEP18AGDCDPLinkConfig_t','setLink'),('__ZN31AppleIntelFramebufferController11setupClocksEP14AppleIntelPort','setupClock'),('__ZN31AppleIntelFramebufferController12enableClocksEP14AppleIntelPortS1_P11ClockParams','enableClock'),('__ZN31AppleIntelFramebufferController13disableClocksEP14AppleIntelPortS1_','stopClock'),('__ZN14AppleIntelPort12linkTrainingEP18AGDCDPPortConfig_t','sinkTraining')]:
+for symbol,fn in [('__ZN14AppleIntelPort14getPortByIndexEj','getPort'),('__ZN14AppleIntelPort8isHPDLowEv','hpd'),('__ZN14AppleIntelPort11getDPCDInfoEv','dpcd'),('__ZN14AppleIntelPort13setLinkConfigEP18AGDCDPLinkConfig_t','setLink'),('__ZN31AppleIntelFramebufferController11setupClocksEP14AppleIntelPort','setupClock'),('__ZN31AppleIntelFramebufferController12enableClocksEP14AppleIntelPortS1_P11ClockParams','enableClock'),('__ZN31AppleIntelFramebufferController13disableClocksEP14AppleIntelPortS1_','stopClock'),('__ZN14AppleIntelPort12linkTrainingEP18AGDCDPPortConfig_t','sinkTraining')]:
  install.append(f'jump(0x{symbols[symbol]:x},(uintptr_t){fn});')
 extra=extra.replace('INSTALL','\n '.join(install)).replace('PIPEMAP',str(symbols['__ZN31AppleIntelFramebufferController12fPipeToFBMapE'])).replace('PATHS',str(symbols['__ZN21AppleIntelDisplayPath6fPathsE'])).replace('COUNT',str(symbols['__ZN21AppleIntelDisplayPath10fPathCountE']))
 with tempfile.TemporaryDirectory(prefix='display13-training-') as d:

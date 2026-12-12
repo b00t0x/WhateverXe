@@ -8814,6 +8814,39 @@ uint32_t XE::wrapDisplay13LidProbe(IOService *fb) {
     return result;
 }
 
+// The donor binds its built-in port to FB0. The physical DDI, FB index
+// and pipe are distinct. Only an optional (non-boot) panel can move here.
+void *XE::display13OptionalPanelFB(unsigned &ddi) {
+    using Display13FBMemory::field;
+    auto s=callbackXE;
+    const auto mask=s->display13Selection.optionalPanel;
+    if(!s->display13FramebufferRequested || !s->tglTrainingLeaseReady || s->tglLeasesStopping ||
+       (mask!=1 && mask!=2) || mask!=s->adlnOutputWiring.panel)return nullptr;
+    ddi=mask==1 ? 0 : 1;
+    auto ctl=s->adlnTopologyController;
+    auto fb=tglResourceFB(ctl,0);
+    if(!fb || field<void *>(fb,0x1D0)!=ctl || field<uint32_t>(fb,0x1DC) ||
+       field<uint8_t>(fb,0x44DE) || field<uint8_t>(fb,0x1E9))return nullptr;
+    return fb;
+}
+
+// Called under the donor pool lock. A training reservation, inactive FB
+// or stale assignment cannot relinquish the built-in reservation on A.
+bool XE::display13PanelOnAlternatePipe() {
+    using Display13FBMemory::field;
+    auto s=callbackXE;
+    unsigned ddi=0;
+    auto fb=display13OptionalPanelFB(ddi);
+    if(!fb || s->tglAllocatingFB[ddi] || !field<uint8_t>(fb,0x1E7) ||
+       field<uint32_t>(fb,0x49E8)!=1)return false;
+    auto port=reinterpret_cast<void *(*)(uint32_t)>(s->tglPortByDDI)(ddi);
+    auto path=port ? reinterpret_cast<void *(*)(void *)>(s->orgTGLPathLookup)(port) : nullptr;
+    if(!path || path!=field<void *>(fb,0x49F0) || field<void *>(path,0x32B0)!=fb ||
+       field<void *>(path,0x3648)!=port || field<uint32_t>(path,0x3644)!=2)return false;
+    const auto pipe=field<uint32_t>(path,0x3640);
+    return pipe==1 || pipe==2;
+}
+
 uint32_t XE::wrapDisplay13FBEnable(IOService *fb) {
     uint64_t r[16] {1,1};adlnFrontendSnapshot(fb,r);adlnPublishFrontend("Enable","Entry",r);
     const auto result=FunctionCast(wrapDisplay13FBEnable,callbackXE->orgDisplay13FBEnable)(fb);
@@ -10083,14 +10116,7 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 		}
 	}
 	if(pipe<3) {c.pipe[pipe].watermarkClockHz=0;c.pipe[pipe].wm[cursor ? 1 : 0]=p;}
-	if(p.status!=Display13WM::Status::Complete) {
-        if(!c.watermarkFaulted) {
-            auto root=IORegistryEntry::getRegistryRoot();
-            root->setProperty("WEXWMFailInput",inputs,sizeof(inputs));
-            root->setProperty("WEXWMFailBinding",bindingRecord,sizeof(bindingRecord));
-        }
-        adlnFault(c.watermarkFaulted,__LINE__);
-    }
+	if(p.status!=Display13WM::Status::Complete)adlnFault(c.watermarkFaulted,__LINE__);
 	record[0]=1;record[1]=cursor;record[2]=static_cast<uint32_t>(p.status);record[3]=p.width;record[4]=p.htotal;
 	record[5]=p.pixelHz;record[6]=p.allocation;record[7]=associated;
 	for(unsigned i=0;i<6;++i) {record[8+i]=p.normal[i].encoded();record[14+i]=p.normal[i].minimum;}
@@ -11383,10 +11409,10 @@ void XE::wrapAlderLakeNPowerInit(void *power,void *controller) {
                 Display13FBBootIO bootIO{map};boot=Display13TC::Boot::capture(bootIO,true,bootPort,0,dpBoot).valid();
             }
             if(boot && dpBoot) {
-                Display13FBBootIO bootIO{map};auto &source=c.displayScratch;AlderLakeN::readDisplay(bootIO,true,source);uint32_t aux=0;
+                Display13FBBootIO bootIO{map};auto &source=c.displayScratch;AlderLakeN::readDisplay(bootIO,true,source);
                 const auto tc=Display13TC::Boot::capture(bootIO,bootPort>=3,bootPort,0,true);
                 boot=AlderLakeN::dpSourceUnchanged(bootIO,source,0,bootPort,0,bootPort>=3?&tc:nullptr,(callbackXE->adlnOutputWiring.panel&(1U<<bootPort))!=0);
-                if(bootPort<2)boot=boot && AlderLakeN::value(source,Display13Power::AUX,aux) && (aux&(1U<<(2*bootPort)));
+                if(bootPort<2)boot=boot && AlderLakeN::comboBootAUXReady(source,bootPort);
             }
 			if(boot) {
                 result=c.bridge.begin(io,bootPort,callbackXE->adlnOutputWiring.selected());
@@ -19295,6 +19321,17 @@ void XE::tglObserveTrainingLease(const TGLTrainingLease &lease, uint32_t event, 
 	}
 }
 
+// c004fc1a skips A whenever a built-in port exists. Preserve its order,
+// then let its fixed allocator arbitrate A if the panel already owns B/C.
+// Neither joined allocations nor outstanding reservations bypass the pool.
+void *XE::tglAllocateFreePath() {
+    auto s=callbackXE;
+    auto path=FunctionCast(wrapTGLAllocatePathAny,s->orgTGLAllocatePathAny)();
+    if(!path && s->trainingLeaseValidate && display13PanelOnAlternatePipe())
+        path=FunctionCast(wrapTGLAllocatePathFixed,s->orgTGLAllocatePathFixed)(0);
+    return path;
+}
+
 uint32_t XE::tglPrepareTrainingLease(void *controller, TGLTrainingLease &lease) {
 	SYSLOG("igfx", "TGL330 prepare enter ddi=%u", lease.ddi);
 	auto s = callbackXE;
@@ -19344,7 +19381,7 @@ uint32_t XE::tglPrepareTrainingLease(void *controller, TGLTrainingLease &lease) 
 		}
 	}
 	if (!fb) { lease.busy = false; IORecursiveLockUnlock(s->tglPathPoolLock); return 5; }
-	auto path = static_cast<uint8_t *>(reinterpret_cast<void *(*)()>(s->orgTGLAllocatePathAny)());
+	auto path = static_cast<uint8_t *>(tglAllocateFreePath());
 	if (!path) { lease.busy = false; IORecursiveLockUnlock(s->tglPathPoolLock); return 6; }
 	const auto pipe = *reinterpret_cast<uint32_t *>(path + 0x3640);
 	if (pipe >= 3) {
@@ -19511,7 +19548,7 @@ void *XE::wrapTGLAllocatePathAny() {
 	if (lease && !lease->adopted) {
 		path = lease->path; lease->adopted = path != nullptr;
 	} else if (!s->tglLeasesStopping)
-		path = FunctionCast(wrapTGLAllocatePathAny, s->orgTGLAllocatePathAny)();
+		path = tglAllocateFreePath();
 	IORecursiveLockUnlock(s->tglPathPoolLock);
 	return path;
 }
@@ -20021,28 +20058,22 @@ void *XE::wrapTGLAddPath(void *fb, uint32_t pipe) {
 	auto s=callbackXE;
 	auto add=FunctionCast(wrapTGLAddPath, s->orgTGLAddPath);
 	auto path=add(fb,pipe);
-	// c004fc1a allocateDisplayPathResources asks for pipe A for a non-boot
-	// built-in FB0. An external GOP may still own it. A failed single-path
-	// add has not published a map or incremented the FB's path count.
-	// Retry only that panel allocation through the donor's free-path pool.
-	uint32_t panelPath[] {1,0,UINT32_MAX};
-	if(!path && !pipe && fb && s->display13FramebufferRequested && s->tglPathPoolLock &&
-	   s->tglTrainingLeaseReady && !s->tglLeasesStopping && !tglAdoptingLease() &&
-	   s->display13Selection.optionalPanel && s->display13Selection.optionalPanel==s->adlnOutputWiring.panel &&
-	   reinterpret_cast<uintptr_t>(caller)==s->display13DPImage+0x67a35) {
-		using Display13FBMemory::field;
-		const unsigned ddi=s->adlnOutputWiring.panel==1 ? 0 : 1;
-		if(__atomic_load_n(&s->display13OpeningThread,__ATOMIC_ACQUIRE)==current_thread() &&
-           s->tglAllocatingFB[ddi]==fb && s->adlnTopologyController && !field<uint8_t>(s->adlnTopologyController,0xe54) &&
-		   field<void *>(fb,0x1D0)==s->adlnTopologyController && !field<uint32_t>(fb,0x1DC) &&
-		   !field<uint8_t>(fb,0x44DE) && !field<uint8_t>(fb,0x1E9) && !field<uint32_t>(fb,0x49E8)) {
-			path=add(fb,0xFFFF);
-			panelPath[1]=1U<<ddi;
-			if(path)panelPath[2]=field<uint32_t>(path,0x3640);
-		}
-	}
-	if (s->tglPathPoolLock) IORecursiveLockUnlock(s->tglPathPoolLock);
-	if(panelPath[1])IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13PanelPath",panelPath,sizeof(panelPath));
+    // Only a failed single-path request from the opening FB0 may use
+    // the free pool. No map has been published at this donor return PC.
+    unsigned ddi=0;
+    if(!path && !pipe && fb && s->tglPathPoolLock &&
+       reinterpret_cast<uintptr_t>(caller)==s->display13DPImage+0x67a35 &&
+       __atomic_load_n(&s->display13OpeningThread,__ATOMIC_ACQUIRE)==current_thread() &&
+       display13OptionalPanelFB(ddi)==fb && s->tglAllocatingFB[ddi]==fb &&
+       !Display13FBMemory::field<uint8_t>(s->adlnTopologyController,0xe54) &&
+       !Display13FBMemory::field<uint32_t>(fb,0x49E8)) {
+        // The ordinary any-pipe hook adopts this port's existing lease
+        // before searching the pool. Never consume another port's lease.
+        auto lease=tglAdoptingLease();
+        if(!lease || (lease->ddi==ddi && !lease->adopted && lease->prepared))
+            path=add(fb,0xFFFF);
+    }
+    if(s->tglPathPoolLock)IORecursiveLockUnlock(s->tglPathPoolLock);
 	tglObserveResource(fb, path, 10, true, path ? 0 : 1, pipe, 0, caller);
 	return path;
 }
