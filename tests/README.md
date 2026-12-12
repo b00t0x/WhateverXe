@@ -512,7 +512,8 @@ persistently busy AUX or a live PLL on an unused port before HDMI shutdown.
 On an external-only board, simulate AUX completion during the former
 frame drain. Require the same writes as idle, no writes before completion,
 a bounded timeout and no AUX reads after power loss. Recheck
-the idle port after parking in case an AUX command has started.
+the idle port after the GGTT walk and again after parking in case an
+AUX command has started.
 A TC HDMI peer with DP transport still enabled must prevent all stops,
 even in the last slot. Retain the primary and exercise the DP shutdown sequence.
 Run accepted links through NativeBridge and holdDPBootAUX

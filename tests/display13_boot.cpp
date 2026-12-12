@@ -505,10 +505,18 @@ static void panelAndExternalGOP() {
     }
     // Exercise both sides of the first write. Port 3 is wired but not
     // driving a GOP. Its ownership is released only after HDMI stops.
-    enum class Condition {Idle, MissingRequest, ExtraWell, BusyAUX, LivePLL, Drift};
+    struct PanelIO : IO {
+        bool lateAUX{};
+        uint64_t readPTE(uint32_t reg) {
+            if(lateAUX && pteReads==128)regs[0x64310]=0x80000000;
+            return IO::readPTE(reg);
+        }
+    };
+    enum class Condition {Idle, MissingRequest, ExtraWell, BusyAUX, LivePLL, LateAUX, Drift};
     for(unsigned panel:{0U,1U})for(auto state:{Condition::Idle,Condition::MissingRequest,
-        Condition::ExtraWell,Condition::BusyAUX,Condition::LivePLL,Condition::Drift}) {
-        IO io;auto w=setupPanel(io,panel,2);
+        Condition::ExtraWell,Condition::BusyAUX,Condition::LivePLL,Condition::LateAUX,Condition::Drift}) {
+        PanelIO io;auto w=setupPanel(io,panel,2);
+        io.lateAUX=state==Condition::LateAUX;
         io.regs[0x64300]=0xC0;io.regs[0x161500]=0xC;
         io.regs[0x45444]|=3U<<6;
         if(state==Condition::MissingRequest)io.regs[0x45404]&=~2U;

@@ -163,18 +163,18 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
        !AlderLakeN::value(boot,0x45454,ddiPower) ||
        !AlderLakeN::value(boot,0x45444,auxPower) ||
        !AlderLakeN::value(boot,Display13TC::Clock::Gate,gate))return r;
+    const auto checkUnused=[&] {
+        if(io.read(0x45404)!=power || io.read(0x45454)!=ddiPower || io.read(0x45444)!=auxPower)
+            return Status::PeerChanged;
+        return unusedTC<TCPhase::Preflight>(io,boot,true,w,dsi).status;
+    };
     // Firmware AUX may finish during the old two-frame drain. Allow the
-    // same polling budget before any stop, shared by all unused ports.
-    // Recheck power before reading AUX and rescan from the first port.
-    // Capture live GOP witnesses only after the wait. Actual release
-    // still validates the fresh post-stop snapshot without waiting.
+    // same polling budget, shared by all unused ports. Wait only before
+    // collecting live GOP witnesses so none is held across a delay.
     for(unsigned poll=0;;++poll) {
-        if(io.read(0x45404)!=power || io.read(0x45454)!=ddiPower || io.read(0x45444)!=auxPower) {
-            r.status=Status::PeerChanged;return r;
-        }
-        const auto unused=unusedTC<TCPhase::Preflight>(io,boot,true,w,dsi);
-        if(unused.status==Status::Complete)break;
-        if(unused.status!=Status::AuxBusy){r.status=unused.status;return r;}
+        const auto status=checkUnused();
+        if(status==Status::Complete)break;
+        if(status!=Status::AuxBusy){r.status=status;return r;}
         if(poll==999){r.status=Status::Timeout;return r;}
         io.delay();
     }
@@ -297,6 +297,11 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     for(unsigned p=0;p<3;++p)if((active&(1U<<p)) && ports[p]>=3 && !tc[p].unchanged(io)) {
         r.status=Status::Readback;return r;
     }
+    // A successful wait grants no ownership. Unrouted TC state is
+    // outside the GOP snapshot and can change during the GGTT walk.
+    // Validate it alongside the live links without another wait.
+    const auto unused=checkUnused();
+    if(unused!=Status::Complete){r.status=unused;return r;}
     uint32_t parked=0,current=0,stoppingTC=0;
     const auto peer=[&] {
         // These are borrowed firmware requests. Keep them unchanged, including
