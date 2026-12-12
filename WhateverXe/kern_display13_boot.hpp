@@ -7,6 +7,7 @@
 #include "kern_xelp_gop_stop.hpp"
 #include "kern_display13_fb_irq.hpp"
 #include "kern_display13_fb_topology.hpp"
+#include "kern_display13_handoff.hpp"
 #include "kern_xelp_memory_layout.hpp"
 #include "kern_display13_tc_clock.hpp"
 namespace Display13Boot {
@@ -223,8 +224,20 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         for(unsigned i=0;i<memory.bytes/4096;++i)
             if(io.readPTE(0x800000+8*i)!=memory.pte(uint64_t(i)*4096))return r;
     }
+    Display13Handoff::ComboClock panelClock;
+    uint32_t reference=0;
+    const auto clock=[&]() -> Display13Handoff::ComboClock {
+        if(!io.readable(0x51004) || io.read(0x51004)!=reference)return {};
+        constexpr unsigned rates[]={24000,19200,38400};
+        const auto index=reference>>29;
+        if(index>=3 || !io.readable(0x46014) || !io.readable(0x164290))return {};
+        return Display13Handoff::comboClock(io,ports[0],rates[index],io.read(Display13TC::Clock::Gate));
+    };
     if(retainPanel) {
-        if(io.read(0x45404)!=power)return r;
+        if(io.read(0x45404)!=power || !io.readable(0x51004))return r;
+        reference=io.read(0x51004);
+        panelClock=clock();
+        if(!panelClock.symbolKHz)return r;
         for(unsigned i=0;i<regCount;++i)
             if(!io.readable(panelRegs[i]) || (saved[i]=io.read(panelRegs[i]))==UINT32_MAX)return r;
         // PP_ON, PP_SEQUENCE_NONE and POWER_TARGET_ON.
@@ -232,7 +245,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     }
     const auto panelStable=[&] {
         if(!retainPanel)return true;
-        if(io.read(0x45404)!=power)return false;
+        if(io.read(0x45404)!=power || !(clock()==panelClock))return false;
         for(unsigned i=0;i<regCount;++i)if(io.read(panelRegs[i])!=saved[i])return false;
         return true;
     };

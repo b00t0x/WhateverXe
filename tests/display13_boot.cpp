@@ -409,7 +409,7 @@ static void panelAndExternalGOP() {
         for(unsigned i=0;i<control.writes.size();++i)
             assert(control.writes[i].offset==withPanel.writes[i].offset && control.writes[i].value==withPanel.writes[i].value);
     }
-    for(unsigned panel:{0U,1U})for(unsigned fault=0;fault<11;++fault) {
+    for(unsigned panel:{0U,1U})for(unsigned fault=0;fault<15;++fault) {
         IO io;
         const unsigned outputs[]={panel,1-panel,3};
         auto w=multiGOP(io,outputs,3,8);
@@ -423,7 +423,17 @@ static void panelAndExternalGOP() {
         if(fault==5)io.regs[0x60404]=8; // No independent sync proof.
         if(fault==6)io.regs[0x62400]=io.regs[0x61400];
         if(fault==7)io.regs[0x72780]=0x80000000;
-        if(fault>=8) {
+        // Supply a live Combo PLL independently of the TC peer's clock.
+        const auto pll=1-panel;
+        io.regs[0x164280]=(io.regs[0x164280]&~0xC0FU)|(pll<<(2*panel))|(panel<<(2*(1-panel)));
+        io.regs[0x46010+4*pll]=0xCC000000;
+        io.regs[0x164284+8*pll]=(0x4000U<<10)|0x151;
+        io.regs[0x164288+8*pll]=(2U<<2)|(1U<<6);
+        if(fault==11)io.regs[0x164280]|=1U<<(10+panel);
+        if(fault==12)io.regs[0x46010+4*pll]&=~(1U<<30);
+        if(fault==13)io.changeRegister=0x46010+4*pll;
+        if(fault==14)io.changeRegister=0x164284+8*pll;
+        if(fault>=8 && fault<=10) {
             w.typeC=8;if(fault!=10)io.regs[0x161500]=0x1d;
             if(fault==9)io.regs[0x64300]&=~64U;
         }
@@ -434,7 +444,7 @@ static void panelAndExternalGOP() {
             for(auto reg:{0x60400U,0x60540U,0x64000U+panel*256,0x46140U,0x70180U,0xC7204U})
                 assert(io.regs.at(reg)==before.at(reg));
             for(auto write:io.writes)assert(write.offset<0xC7200 || write.offset>0xC8258);
-        } else if(fault==4)assert(r.status==Display13Boot::Status::PeerChanged && io.writes.size()==2);
+        } else if(fault==4 || fault>=13)assert(r.status==Display13Boot::Status::PeerChanged && io.writes.size()==2);
         else assert(r.status!=Display13Boot::Status::Complete && io.writes.empty());
     }
     // A panel on a secondary pipe must not reach external teardown,
