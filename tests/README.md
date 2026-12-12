@@ -520,7 +520,8 @@ buffer read before ownership release. With a
 busy last port, even the first secondary must remain untouched before
 the first write. Compare HDMI and fixed DP secondaries with a command
 that finishes during the normal frame drain against the idle write trace
-and the retained DP reserved-prefix certificate. A command still busy at
+and the retained DP reserved-prefix certificate. Include a command that
+spans two secondary drains in a three-GOP boot. A command still busy at
 clock shutdown must leave the TC gate and PHY ownership intact.
 With two TC peers, inject a command on the retiring DDI during each
 possible AUX read of the other DDI after PLL shutdown. A command on

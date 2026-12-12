@@ -178,19 +178,21 @@ struct Runtime : IO {
 // Compare the retained DP handoff and the entire write trace to idle.
 static void routedDrainAUX() {
     struct Drain : IO {
-        unsigned ticks {},finish {};
+        unsigned ticks {},start {},finish {};
         void delay() {
             IO::delay();++ticks;
-            if(ticks==1 && finish)regs[0x64410]=1U<<31;
+            if(ticks==start)regs[0x64410]=1U<<31;
             if(ticks==finish)regs[0x64410]=1U<<30;
         }
     };
-    const unsigned ports[]={5,4};
-    for(unsigned dpMask:{1U<<5,(1U<<5)|(1U<<4)}) {
+    // DDI 4 either drains alone or after Combo B. In the latter case
+    // its command spans the transition from the first drain to the next.
+    for(unsigned count:{2U,3U})for(unsigned dpMask:{1U<<5,(1U<<5)|(1U<<4)}) {
+        const unsigned ports[]={5,count==2?4U:1U,4};
         std::vector<AlderLakeN::Register> idle;
-        for(unsigned finish:{0U,2U,UINT32_MAX}) {
-            Drain io;io.finish=finish;
-            const auto w=multiGOP(io,ports,2,dpMask);
+        for(unsigned finish:{0U,count,UINT32_MAX}) {
+            Drain io;io.start=finish?count-1:0;io.finish=finish;
+            const auto w=multiGOP(io,ports,count,dpMask);
             const auto gate=io.regs[Display13TC::Clock::Gate];
             const auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
             const auto after=AlderLakeN::readDisplay(io,true);
@@ -202,7 +204,7 @@ static void routedDrainAUX() {
                 assert((io.regs[0x64400]&64) && io.regs[Display13TC::Clock::Gate]==gate);
                 continue;
             }
-            assert(io.ticks>=2 && r.status==Display13Boot::Status::Complete && r.after==1 && prefix);
+            assert(io.ticks>=count && r.status==Display13Boot::Status::Complete && r.after==1 && prefix);
             assert(!(io.regs[0x64400]&64));
             if(!finish)idle=io.writes;
             assert(idle.size()==io.writes.size());

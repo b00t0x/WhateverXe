@@ -361,9 +361,12 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         AlderLakeN::value(boot,0x70180+bank,plane);AlderLakeN::value(boot,0x7019C+bank,surface);
         AlderLakeN::value(boot,0x70008+bank,conf);AlderLakeN::value(boot,0x60400+bank,trans);buf=io.read(bufReg);
         r.stage=1;r.framesBefore=io.read(0x70040+bank);
-        // Stop B then C. Read the current AUX last before changing hardware.
-        for(unsigned q=2;q>=p;--q)if((active&(1U<<q)) && ports[q]>=3 &&
-            tcAUXStatus(io,tc[q].port,auxPower)!=Status::Complete){r.status=Status::PeerChanged;return r;}
+        // One preflight for the entire transaction, before the first write.
+        // Read the first target last. Once draining, only TCIO needs idle AUX.
+        if(!parked) {
+            for(unsigned q=2;q>=p;--q)if((active&(1U<<q)) && ports[q]>=3 &&
+                tcAUXStatus(io,tc[q].port,auxPower)!=Status::Complete){r.status=Status::PeerChanged;return r;}
+        }
         write(0x70180+bank,plane&~0x80000000U);write(0x7019C+bank,surface);
         if(!XELPGOP::poll(io,peer,[&](uint32_t v){return uint32_t(v-r.framesBefore)>=2 && uint32_t(v-r.framesBefore)<0x10000000U;},
             0x70040+bank,r.framesAfter,r.status,Status::PeerChanged,false))return r;
