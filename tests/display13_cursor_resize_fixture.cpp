@@ -78,7 +78,11 @@ struct XE {
  static bool dsiSharedWriterStopped(void*,unsigned){return false;}
  static void adlnWMSetup(OSObject*,OSObject*,bool);
 }state,*callbackXE=&state;
-uint64_t adjust(void*,void*,void*,bool,void*){return 135255000;}
+static bool expectCursor=true;
+uint64_t adjust(void*,void*,void*,bool cursor,void*){
+ assert(cursor==expectCursor);
+ return 135255000;
+}
 template<class T>void put(void *p,unsigned off,T v){memcpy((uint8_t*)p+off,&v,sizeof(v));}
 
 struct Display13FBClockIO{Map* m;};
@@ -209,7 +213,9 @@ static void concurrentLatch(){
   int guard=0;bindWriter(map,guard);
   put(plane,0x100,0x84000000U);put(plane,0x10c,0x07ff0028U);put(plane,0x11c,r[0x70190/4]);
   alignas(16) uint8_t scaler[0x58]={};put(scaler,0,0x58U);put(path,0x32c0,(void*)scaler);put(fb,0x4a00,1U);put(fb,0x4a08,(void*)path);
+  expectCursor=false;
   XE::adlnWMEnable((OSObject*)plane,false,false);
+  expectCursor=true;
   XE::adlnWMEnable((OSObject*)plane,false,true);
   assert(!c.watermarkFaulted&&c.pipe[0].wmPending==3);
   if(mode==5)assert(preparePrimary(io,s,40,2047,0)==Status::Complete);
