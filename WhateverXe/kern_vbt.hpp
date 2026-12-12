@@ -30,13 +30,14 @@ struct Ports {
     uint32_t checksum {};
     uint32_t isolatedTGLPanelAUX {}; // Direct Combo eDP AUX routes in a conflicting table.
     struct Panel {
-        bool valid {},lowSwing {},hobl {},inferred {};
+        bool valid {},lowSwing {},hobl {};
         uint32_t type {},ddi {PortCount};
         // BDB 27: five little-endian 100us delays per panel, including T12.
         uint16_t delays[5] {};
         // BDB 43 is optional and independent of the signal-policy facts.
         bool backlightValid {},pwmPresent {},activeLowPWM {};
         uint32_t backlightType {},controller {},pwmHz {};
+        bool inferred {}; // A complete miss, distinct from explicit profile 0.
     } panel;
     Port port[PortCount];
     bool valid() const {return status==Status::Valid;}

@@ -396,7 +396,16 @@ static void panelAndExternalGOP() {
         w.panel=1;
         auto replay=normalize(withPanel,AlderLakeN::readDisplay(withPanel,true),true,w,memory);
         assert(original.status==Display13Boot::Status::Complete && replay.status==original.status);
-        assert(!withPanel.pteReads && !withPanel.regs.count(0xC7200) && withPanel.writes.size()==control.writes.size());
+        assert(!control.pteReads && withPanel.pteReads==memory.bytes/4096 && !withPanel.regs.count(0xC7200));
+        assert(withPanel.writes.size()==control.writes.size());
+        IO bad;multiGOP(bad,outputs,2,fixedDP?8:0);bad.badPTE=0x800008;
+        auto rejected=normalize(bad,AlderLakeN::readDisplay(bad,true),true,w,memory);
+        assert(rejected.status==Display13Boot::Status::Topology && bad.writes.empty());
+        if(fixedDP && swap) {
+            IO alt;multiGOP(alt,outputs,2,8);w.typeC=8;
+            auto unowned=normalize(alt,AlderLakeN::readDisplay(alt,true),true,w,memory);
+            assert(unowned.status==Display13Boot::Status::Topology && alt.writes.empty());
+        }
         for(unsigned i=0;i<control.writes.size();++i)
             assert(control.writes[i].offset==withPanel.writes[i].offset && control.writes[i].value==withPanel.writes[i].value);
     }

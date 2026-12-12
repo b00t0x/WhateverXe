@@ -166,6 +166,9 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         if(panel && p!=0)return r;
         const bool dp=((trans>>24)&7)==2;
         if(port>=3) {
+            // Mode 4 electrical state alone cannot authorize a retained
+            // DP-alt connector: native start still requires DPAltBoot13.
+            if(w.panel && !p && (w.typeC&(1U<<port)))return r;
             const bool alt=dsi && (w.typeC&(1U<<port));
             if(alt && !dp)return r;
             tc[p]=Display13TC::Boot::capture(io,true,port,p,dp && !alt,alt ? 3 : 4);
@@ -210,18 +213,22 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     const uint32_t panelRegs[]={0xC7200,0xC7204,0xC7208,0xC720C,0xC8250,0xC8254,0xC8258};
     constexpr unsigned regCount=sizeof(panelRegs)/sizeof(panelRegs[0]);
     uint32_t saved[regCount] {};
-    if(retainPanel) {
-        uint32_t surface=0;
-        uint32_t chicken=0,arb=0;
+    // All newly admitted boards need valid backing on the retained
+    // surface, including an external primary with the panel inactive.
+    if(w.panel) {
+        uint32_t surface=0,chicken=0,arb=0;
         if((power&5)!=5 || io.read(0x45404)!=power ||
            !AlderLakeN::value(boot,0x42084,chicken) || !AlderLakeN::value(boot,0x70028,arb) ||
            !AlderLakeN::value(boot,0x7019C,surface) || !memory.range(surface,AlderLakeN::ScanoutBytes,true))return r;
+        for(unsigned i=0;i<memory.bytes/4096;++i)
+            if(io.readPTE(0x800000+8*i)!=memory.pte(uint64_t(i)*4096))return r;
+    }
+    if(retainPanel) {
+        if(io.read(0x45404)!=power)return r;
         for(unsigned i=0;i<regCount;++i)
             if(!io.readable(panelRegs[i]) || (saved[i]=io.read(panelRegs[i]))==UINT32_MAX)return r;
         // PP_ON, PP_SEQUENCE_NONE and POWER_TARGET_ON.
         if((saved[0]&0xB0000000U)!=0x80000000U || !(saved[1]&1))return r;
-        for(unsigned i=0;i<memory.bytes/4096;++i)
-            if(io.readPTE(0x800000+8*i)!=memory.pte(uint64_t(i)*4096))return r;
     }
     const auto panelStable=[&] {
         if(!retainPanel)return true;
