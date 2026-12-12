@@ -87,4 +87,31 @@ struct Display13OutputWiring {
         return true;
     }
 };
+
+// Only the panel not driving the retained firmware surface may be omitted.
+// Preserve the original mask independently of the platform exported to Apple.
+struct Display13BootSelection {
+    uint32_t retained {UINT32_MAX},optionalPanel {};
+    Display13OutputWiring select(const Display13OutputWiring &board,unsigned ddi) {
+        retained=UINT32_MAX;optionalPanel=0;
+        auto boot=board;
+        if(board.panel && board.described() && ddi<7 && (board.selected()&(1U<<ddi))) {
+            retained=ddi;
+            if(!(board.panel&(1U<<ddi))) {
+                optionalPanel=board.panel;
+                boot.panel=0;
+            }
+        }
+        return boot;
+    }
+    bool externalOnly(Display13OutputWiring &w) const {
+        if(!optionalPanel || retained>=7 || w.panel!=optionalPanel ||
+           !((w.dp|w.hdmi)&(1U<<retained)))return false;
+        w.panel=0;
+        return true;
+    }
+    bool singleExternal(Display13OutputWiring &w) const {
+        return retained<7 && (w.hdmi|w.dp)==(1U<<retained) && externalOnly(w);
+    }
+};
 #endif

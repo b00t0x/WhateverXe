@@ -130,7 +130,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     if(!admitted || &boot==&scratch.after)return r;
     r.status=Status::Topology;
     const auto active=boot.activePipes;
-    if(w.panel || !memory.valid || !Display13FBTopology::multiOutputWiring(w) || boot.status!=AlderLakeN::ReadoutStatus::Complete ||
+    if((dsi && w.panel) || !memory.valid || !Display13FBTopology::multiOutputWiring(w) || boot.status!=AlderLakeN::ReadoutStatus::Complete ||
        (dsi ? (w.dsi!=1 || !active || (active&1) || dsi->identity.pipe!=0 || !XELP::DSI::sourceUnchanged(io,*dsi))
             : (w.dsi || !(active&1) || active==1)) || (active&~7U) || (active&~boot.poweredPipes))return r;
     uint32_t ports[3] {},clocks[3] {},transport[3] {},used=0,dpPipes=0;
@@ -145,7 +145,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     for(unsigned p=0;p<3;++p)if(boot.poweredPipes&(1U<<p)) {
         const auto bank=p*0x1000;uint32_t v=0;
         if(!AlderLakeN::value(boot,0x70080+bank,v) || (v&63))return r;
-        for(unsigned n=((active&(1U<<p)) || (dsi && !p)) ? 1 : 0;n<(dsi ? 7U : 5U);++n)
+        for(unsigned n=((active&(1U<<p)) || (dsi && !p)) ? 1 : 0;n<((dsi || w.panel) ? 7U : 5U);++n)
             if(!AlderLakeN::value(boot,0x70180+bank+n*0x100,v) || (v&0x80000000))return r;
         for(unsigned d=0;d<3;++d) {
             const auto reg=Display13FBIRQ::DSBControl(p,d);
@@ -159,11 +159,22 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         if(!AlderLakeN::value(boot,0x70180+bank,ctl) || !AlderLakeN::value(boot,0x60400+bank,trans))return r;
         const auto port=Display13FBTopology::bootDDI(w,trans,true);
         if(port>=7 || (used&(1U<<port)) || (dsi && (port<3 || !(w.typeC&(1U<<port)))))return r;
+        // A board can describe eDP while every live GOP is external.
+        // Never run the external stop sequence on a panel: only pipe A
+        // can retain a panel, including when its physical port is B.
+        const bool panel=(w.panel&(1U<<port))!=0;
+        if(panel && p!=0)return r;
         const bool dp=((trans>>24)&7)==2;
         if(port>=3) {
             const bool alt=dsi && (w.typeC&(1U<<port));
             if(alt && !dp)return r;
             tc[p]=Display13TC::Boot::capture(io,true,port,p,dp && !alt,alt ? 3 : 4);
+            // A TC capability bit alone does not establish the live mode.
+            // Reuse the owned Mode 3 stop path only for a secondary DP
+            // peer; never infer Mode 3 adoption on pipe A.
+            if(w.panel && p && dp && (w.typeC&(1U<<port)) &&
+               !tc[p].valid())
+                tc[p]=Display13TC::Boot::capture(io,true,port,p,false,3);
             if(!tc[p].valid() || tc[p].power!=power || tc[p].ddiPower!=ddiPower)return r;
             // A powered AUX controller must be idle before its PHY can be
             // returned. An unpowered controller cannot have an active command.
@@ -172,7 +183,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
                (!io.readable(aux) || (io.read(aux)&0x80000000U)))return r;
         }
         if(dp) {
-            if(!AlderLakeN::dpSource(boot,p,port,port>=3?&tc[p]:nullptr))return r;
+            if(!AlderLakeN::dpSource(boot,p,port,port>=3?&tc[p]:nullptr,panel))return r;
             dpPipes|=1U<<p;AlderLakeN::value(boot,0x60540+bank,transport[p]);
         }
         ports[p]=port;used|=1U<<port;
@@ -191,6 +202,34 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         clocks[p]=io.read(clock);
         if(clocks[p]==UINT32_MAX || (clocks[p]>>28)!=port+(port>=3?3:1))return r;
     }
+    // The ordinary peer check protects the primary pipe, Combo buffer,
+    // clocks and the borrowed DDI/AUX power requests. For a retained eDP
+    // also require a steady PPS0, backlight and valid GGTT before parking
+    // any peer. There is no need to touch PPS for an external primary.
+    const bool retainPanel=!dsi && (w.panel&(1U<<ports[0]));
+    const uint32_t panelRegs[]={0xC7200,0xC7204,0xC7208,0xC720C,0xC8250,0xC8254,0xC8258};
+    constexpr unsigned regCount=sizeof(panelRegs)/sizeof(panelRegs[0]);
+    uint32_t saved[regCount] {};
+    if(retainPanel) {
+        uint32_t surface=0;
+        uint32_t chicken=0,arb=0;
+        if((power&5)!=5 || io.read(0x45404)!=power ||
+           !AlderLakeN::value(boot,0x42084,chicken) || !AlderLakeN::value(boot,0x70028,arb) ||
+           !AlderLakeN::value(boot,0x7019C,surface) || !memory.range(surface,AlderLakeN::ScanoutBytes,true))return r;
+        for(unsigned i=0;i<regCount;++i)
+            if(!io.readable(panelRegs[i]) || (saved[i]=io.read(panelRegs[i]))==UINT32_MAX)return r;
+        // PP_ON, PP_SEQUENCE_NONE and POWER_TARGET_ON.
+        if((saved[0]&0xB0000000U)!=0x80000000U || !(saved[1]&1))return r;
+        for(unsigned i=0;i<memory.bytes/4096;++i)
+            if(io.readPTE(0x800000+8*i)!=memory.pte(uint64_t(i)*4096))return r;
+    }
+    const auto panelStable=[&] {
+        if(!retainPanel)return true;
+        if(io.read(0x45404)!=power)return false;
+        for(unsigned i=0;i<regCount;++i)if(io.read(panelRegs[i])!=saved[i])return false;
+        return true;
+    };
+    if(!panelStable()){r.status=Status::Readback;return r;}
     for(unsigned i=0;i<boot.count;++i) {
         const auto pair=boot.registers[i];
         if(pair.offset==0x70040 || pair.offset==0x71040 || pair.offset==0x72040)continue;
@@ -204,7 +243,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         // These are borrowed firmware requests. Keep them unchanged, including
         // the stopped output's requests; native leases own subsequent changes.
         if(io.read(0x45404)!=power || io.read(0x45454)!=ddiPower || io.read(0x45444)!=auxPower ||
-           (dsi && !XELP::DSI::sourceUnchanged(io,*dsi)))return false;
+           !panelStable() || (dsi && !XELP::DSI::sourceUnchanged(io,*dsi)))return false;
         for(unsigned p=0;p<3;++p)if((active&(1U<<p)) && !(parked&(1U<<p)) && p!=current)
             if(io.read(0x46140+4*p)!=clocks[p])return false;
         for(unsigned i=0;i<boot.count;++i) {

@@ -373,6 +373,7 @@ private:
     static uint32_t wrapDSIValidateDetailed(IOService *,void *,uint64_t);
     static bool wrapDSIValidateSource(IOService *,void *);
     static bool wrapDSIScalerSupport(void *,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t,uint32_t,bool);
+    Display13BootSelection display13Selection;
 	Display13OutputWiring adlnOutputWiring;
  mach_vm_address_t adlnComboPLLFractionCaller {};
 	uint64_t adlnPlatform[0x1C0/8] {};

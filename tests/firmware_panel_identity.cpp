@@ -35,6 +35,9 @@ int main(){
   auto miss=f;miss.op[0x1c0c]^=1;miss.edidChecksum();
   auto fallback=parseInput(miss);
   assert(fallback.panel.valid && fallback.panel.type==0 && fallback.panel.pwmHz==200);
+  assert(fallback.panel.inferred);
+  auto zero=miss;zero.vbt[f.options]=0;
+  const auto stated=parseInput(zero);assert(stated.panel.valid && !stated.panel.inferred && stated.panel.type==0);
   auto outputs=display13Fixed(fallback,0x7b,Family::AlderLakeP);
   assert(outputs.panel==1 && outputs.hdmi==2 && outputs.ddc[1]==2);
   // Equal leading profiles must not advance the fallback index.

@@ -386,7 +386,60 @@ static void dsiMirror() {
         io.pteReads=0;assert(boot.clipped && XELP::DSI::verifyBootPrefix(io,boot,io.memory));
     }
 }
+static void panelAndExternalGOP() {
+    for(bool swap:{false,true})for(bool fixedDP:{false,true}) {
+        const unsigned outputs[]={swap?3U:1U,swap?1U:3U};
+        IO control,withPanel;
+        auto w=multiGOP(control,outputs,2,fixedDP?8:0);
+        withPanel=control;
+        auto original=normalize(control,AlderLakeN::readDisplay(control,true),true,w,memory);
+        w.panel=1;
+        auto replay=normalize(withPanel,AlderLakeN::readDisplay(withPanel,true),true,w,memory);
+        assert(original.status==Display13Boot::Status::Complete && replay.status==original.status);
+        assert(!withPanel.pteReads && !withPanel.regs.count(0xC7200) && withPanel.writes.size()==control.writes.size());
+        for(unsigned i=0;i<control.writes.size();++i)
+            assert(control.writes[i].offset==withPanel.writes[i].offset && control.writes[i].value==withPanel.writes[i].value);
+    }
+    for(unsigned panel:{0U,1U})for(unsigned fault=0;fault<11;++fault) {
+        IO io;
+        const unsigned outputs[]={panel,1-panel,3};
+        auto w=multiGOP(io,outputs,3,8);
+        w.panel=1U<<panel;w.hdmi&=~w.panel;w.ddc[panel]=0;
+        dp(io,0,panel,4,true);io.regs[0x60540]|=64; // eDP alternate scrambler reset
+        io.regs[0xC7200]=0x80000008;io.regs[0xC7204]=5;
+        if(fault==1)io.regs[0xC7200]|=1U<<28;
+        if(fault==2)io.badPTE=0x800008;
+        if(fault==3)io.regs[0x62400]=0xffffffff;
+        if(fault==4)io.changeRegister=0xC8254;
+        if(fault==5)io.regs[0x60404]=8; // No independent sync proof.
+        if(fault==6)io.regs[0x62400]=io.regs[0x61400];
+        if(fault==7)io.regs[0x72780]=0x80000000;
+        if(fault>=8) {
+            w.typeC=8;if(fault!=10)io.regs[0x161500]=0x1d;
+            if(fault==9)io.regs[0x64300]&=~64U;
+        }
+        const auto before=io.regs;
+        auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        if(!fault || fault==8 || fault==10) {
+            assert(r.status==Display13Boot::Status::Complete && r.after==1 && io.pteReads==memory.bytes/4096);
+            for(auto reg:{0x60400U,0x60540U,0x64000U+panel*256,0x46140U,0x70180U,0xC7204U})
+                assert(io.regs.at(reg)==before.at(reg));
+            for(auto write:io.writes)assert(write.offset<0xC7200 || write.offset>0xC8258);
+        } else if(fault==4)assert(r.status==Display13Boot::Status::PeerChanged && io.writes.size()==2);
+        else assert(r.status!=Display13Boot::Status::Complete && io.writes.empty());
+    }
+    // A panel on a secondary pipe must not reach external teardown,
+    // even when its transport bits also describe ordinary SST.
+    for(unsigned last:{1U,2U}) {
+        IO io;const unsigned outputs[]={1,last==1?0U:3U,0};
+        auto w=multiGOP(io,outputs,last+1,0);w.panel=1;w.hdmi&=~1U;w.ddc[0]=0;
+        dp(io,last,0,4,true);
+        auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        assert(r.status==Display13Boot::Status::Topology && io.writes.empty());
+    }
+}
 int main() {
+    panelAndExternalGOP();
     dsiMirror();
     // Repeated normalizations must reset old witnesses and read a fresh final
     // snapshot. Aliasing that storage with the live input must fail before IO.

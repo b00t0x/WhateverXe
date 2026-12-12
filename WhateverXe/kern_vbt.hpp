@@ -30,7 +30,7 @@ struct Ports {
     uint32_t checksum {};
     uint32_t isolatedTGLPanelAUX {}; // Direct Combo eDP AUX routes in a conflicting table.
     struct Panel {
-        bool valid {},lowSwing {},hobl {};
+        bool valid {},lowSwing {},hobl {},inferred {};
         uint32_t type {},ddi {PortCount};
         // BDB 27: five little-endian 100us delays per panel, including T12.
         uint16_t delays[5] {};
@@ -146,7 +146,7 @@ inline bool samePanelFacts(const Ports::Panel &a,const Ports::Panel &b) {
 }
 // Optional panel facts must never weaken General Definitions admission or
 // make an unrelated malformed firmware tail reject usable connector facts.
-inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,const uint8_t *identity,uint16_t handle) {
+inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,const uint8_t *identity,uint16_t handle,Family family) {
     const uint8_t *options=nullptr,*edp=nullptr,*power=nullptr,*backlight=nullptr;
     size_t optionsSize=0,edpSize=0,powerSize=0,backlightSize=0,ptrSize=0,dataSize=0;
     const uint8_t *ptr=nullptr,*data=nullptr;bool identityDuplicate=false;
@@ -202,7 +202,12 @@ inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,c
         if(found && !samePanelFacts(ports.panel,p)) {
             // i915's last resort is profile zero. On a miss the loop
             // starts at zero; retain that first profile on disagreement.
-            if(!complete || matches)ports.panel={};
+            // Display12 consumes panel.valid during early controller
+            // admission. Never add inferred requirements to that path.
+            const auto adapter=displayAdapter(family);
+            if(complete && !matches && (adapter==DisplayAdapter::ADLP || adapter==DisplayAdapter::ADLN))
+                ports.panel.inferred=true;
+            else ports.panel={};
             return;
         }
         if(!found)ports.panel=p;
@@ -300,7 +305,7 @@ inline Ports parse(const void *data,size_t length,Family family,const uint8_t *i
         r.status=Status::Conflict;
         return r;
     }
-    r.status=Status::Valid;panelFacts(b,bh,bs,r,identity,panelHandle);return r;
+    r.status=Status::Valid;panelFacts(b,bh,bs,r,identity,panelHandle,family);return r;
 }
 // OpRegion acquisition descriptor, kept pure for malformed/overflow testing.
 struct Region {uint64_t address {};uint32_t bytes {},inlineBytes {};bool valid {};};

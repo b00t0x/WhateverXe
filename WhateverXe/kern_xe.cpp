@@ -4217,6 +4217,25 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         pci->setProperty("WEXDisplay13TCBootPorts",bootTC,sizeof(bootTC));
     }
 
+    // Check the same aperture prerequisites before parking an external
+    // peer of an eDP source and again before native admission.
+    const auto memoryAvailable=[&] {
+        auto optionProperty=pci->getProperty("IOMemoryDescriptorOptions");
+        auto opts=OSDynamicCast(OSNumber,optionProperty);
+        const uint64_t mapperOptions=opts ? opts->unsigned64BitValue() : 0;
+        const auto systemMapper=reinterpret_cast<uintptr_t>(IOMapper::gSystem);
+        const bool physicalOptions=(opts && (mapperOptions&kIOMemoryMapperNone)) ||
+            ((!optionProperty || opts) && !mapperOptions && !systemMapper);
+        uint64_t mapperAdmission[] {1,mapperOptions,systemMapper,physicalOptions};
+        IORegistryEntry::getRegistryRoot()->setProperty("N97NativeMapperAdmission",mapperAdmission,sizeof(mapperAdmission));
+        auto aperture=pci->getDeviceMemoryWithRegister(0x18);
+        const bool memoryReady=
+            aperture && aperture->getLength()==0x10000000 && page_size==4096 &&
+            physicalOptions && (pci->configRead16(4)&6)==6 &&
+            checkKernelArgument("-allow3d") && checkKernelArgument("-disablegfxfirmware") &&
+            !checkKernelArgument("-wex-adln-scanout") && !checkKernelArgument("-wex-adln-gpu");
+        return memoryReady;
+    };
     bool mirrorPrepared=false,mirrorFailed=false;
     if(displayRequested && linearTest && board.dsi && result.activePipes) {
         auto parked=Display13Boot::normalizeDSIMirror(io,result,barReady && reservationReady && xelpMemoryMatches(pci),
@@ -4230,18 +4249,14 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         XELP::DSI::captureBoot(io,result,dsiProfile,xelpMemory,barReady && reservationReady && !mirrorFailed,dsiBoot,mirrorPrepared);
 	bool bootstrapReady=!board.dsi || dsiBoot.usable();
 	if(!board.dsi && displayRequested && linearTest && (result.activePipes&(result.activePipes-1))) {
-		auto parked=Display13Boot::normalize(io,result,barReady && Display13FBTopology::multiOutputWiring(board) && xelpMemoryMatches(pci),board,xelpMemory,snapshot->normalize);
+		const bool canPark=barReady && Display13FBTopology::multiOutputWiring(board) && xelpMemoryMatches(pci) &&
+            (!board.panel || (reservationReady && memoryAvailable()));
+        auto parked=Display13Boot::normalize(io,result,canPark,board,xelpMemory,snapshot->normalize);
 		pci->setProperty("N97DualGOPNormalize",&parked,sizeof(parked));
 		AlderLakeN::readDisplay(io,barReady,result);
 		pci->setProperty("N97DualGOPAfter",&result,sizeof(result));
 		bootstrapReady=parked.status==Display13Boot::Status::Complete;
 	}
-    if(displayRequested && linearTest && bootstrapReady && Display13FBTopology::multiOutputWiring(board)) {
-        auto unused=Display13Boot::releaseUnusedTC(io,result,barReady && xelpMemoryMatches(pci),board,
-            board.dsi ? &dsiBoot.source : nullptr);
-        pci->setProperty("WEXDisplay13UnusedTC",&unused,sizeof(unused));
-        bootstrapReady=unused.status==Display13Boot::Status::Complete;
-    }
 	if(displayRequested && bootstrapReady) {
 		uint32_t trans=UINT32_MAX;
         if(board.dsi)bootDDI=0;
@@ -4249,12 +4264,22 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 			result.status==AlderLakeN::ReadoutStatus::Complete,result.poweredPipes,result.activePipes,trans,true);
 		connector[5]=bootDDI;pci->setProperty("N97NativeBootConnector",connector,sizeof(connector));
 	}
+    // With an external GOP the panel is a future path. Do not add TC
+    // cleanup or change Combo-only linear setup solely for that path.
+    if(board.panel && bootDDI>=7)bootstrapReady=false;
+    const auto handoff=display13Selection.select(board,bootDDI);
+    if(displayRequested && linearTest && bootstrapReady && Display13FBTopology::multiOutputWiring(handoff)) {
+        auto unused=Display13Boot::releaseUnusedTC(io,result,barReady && xelpMemoryMatches(pci),handoff,
+            board.dsi ? &dsiBoot.source : nullptr);
+        pci->setProperty("WEXDisplay13UnusedTC",&unused,sizeof(unused));
+        bootstrapReady=unused.status==Display13Boot::Status::Complete;
+    }
 	pci->setProperty("N97DisplayReadoutStatus", static_cast<uint32_t>(result.status), 32);
 	SYSLOG("igfx", "AlderLakeN Display13 readout status=%u powered=%x active=%x hdmiB=%x; donor blocked",
 		static_cast<uint32_t>(result.status), result.poweredPipes, result.activePipes, result.hdmiBPipes);
 	// Mobile and TC configurations adopt a validated firmware surface at
 	// controller start. Preserve the established ADL-N Combo bootstrap.
-	if (linearTest && !Display13FBTopology::deferredBootPrepare(board,adlpDisplaySelected)) {
+	if (linearTest && bootstrapReady && !Display13FBTopology::deferredBootPrepare(handoff,adlpDisplaySelected)) {
         auto tc=Display13TC::Boot::capture(io,barReady && bootDDI>=3 && xelpMemoryMatches(pci),bootDDI,0);
         if(bootDDI>=3)pci->setProperty("WEXDisplay13TCBoot",&tc,sizeof(tc));
 		auto linear=AlderLakeN::reinitializeLinear(io,result,barReady && xelpMemoryMatches(pci),bootDDI,
@@ -4377,14 +4402,6 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 	}
     if(displayRequested) {
         AlderLakeN::readDisplay(io,barReady,result);
-        auto optionProperty=pci->getProperty("IOMemoryDescriptorOptions");
-        auto opts=OSDynamicCast(OSNumber,optionProperty);
-        const uint64_t mapperOptions=opts ? opts->unsigned64BitValue() : 0;
-        const auto systemMapper=reinterpret_cast<uintptr_t>(IOMapper::gSystem);
-        const bool physicalOptions=(opts && (mapperOptions&kIOMemoryMapperNone)) ||
-            ((!optionProperty || opts) && !mapperOptions && !systemMapper);
-        uint64_t mapperAdmission[] {1,mapperOptions,systemMapper,physicalOptions};
-        IORegistryEntry::getRegistryRoot()->setProperty("N97NativeMapperAdmission",mapperAdmission,sizeof(mapperAdmission));
         const bool dp=bootDDI<7 && (board.links()&(1U<<bootDDI));
         const auto protocol=bootDDI<2 && (board.panel&(1U<<bootDDI)) ? AlderLakeN::GOPProtocol::EDP :
             dp?AlderLakeN::GOPProtocol::DP:AlderLakeN::GOPProtocol::TMDS;
@@ -4398,16 +4415,10 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
             Display13Boot::reservedPrefix(io,result,bootstrapReady,bootDDI,xelpMemory,
                 bootDDI>=3 ? &tc : nullptr,protocol);
         if(board.dsi)pci->setProperty("WEXDSIBootPrefix",&dsiBoot,sizeof(dsiBoot));
-        auto aperture=pci->getDeviceMemoryWithRegister(0x18);
-        const bool memoryReady=
-            aperture && aperture->getLength()==0x10000000 && page_size==4096 &&
-            physicalOptions && (pci->configRead16(4)&6)==6 &&
-            checkKernelArgument("-allow3d") && checkKernelArgument("-disablegfxfirmware") &&
-            !checkKernelArgument("-wex-adln-scanout") && !checkKernelArgument("-wex-adln-gpu");
         // FB can adopt its boot memory without initializing a render engine.
         // Keep the stricter GT certificate for every accelerator consumer.
-        display13BootReady=prefix && memoryReady;
-        if(display13BootReady && !Display13FBTopology::deferredBootPrepare(board,adlpDisplaySelected))display13PreparedDDI=bootDDI;
+        display13BootReady=prefix && memoryAvailable();
+        if(display13BootReady && !Display13FBTopology::deferredBootPrepare(handoff,adlpDisplaySelected))display13PreparedDDI=bootDDI;
         adlnNativeReady=renderReady && display13BootReady;
         pci->setProperty("WEXDisplay13BootReady",display13BootReady);
         pci->setProperty("N97NativePreflight",adlnNativeReady);
@@ -5719,7 +5730,11 @@ bool XE::processDisplay13Framebuffer(KernelPatcher &patcher,size_t index,mach_vm
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBIRQHooksReady",display13FBIRQReady);
 	display13FBABIReady=framebufferDonorCommonReady;
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBCommonABIReady",display13FBABIReady);
-	display13FBLifecycleHooksReady=processDisplay13FramebufferLifecycle(patcher,index,address,size);
+	// An external singleton needs no path retirement hooks. Decide before
+    // patching their native loop, never after a failed partial installation.
+    if(!adlnScanoutDisableFB || !adlnWorkLoopInGate || !adlnWorkLoopTryClose || !adlnWorkLoopOpen)
+        display13Selection.singleExternal(adlnOutputWiring);
+    display13FBLifecycleHooksReady=processDisplay13FramebufferLifecycle(patcher,index,address,size);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBLifecycleHooksReady",display13FBLifecycleHooksReady);
 	display13FBOutputHooksReady=processDisplay13FramebufferOutput(patcher,index,address,size);
     if(display13FBOutputHooksReady && (!adlnOutputWiring.dsi || adlnOutputWiring.links())) {
@@ -5846,7 +5861,8 @@ bool XE::processDisplay13Retirement(KernelPatcher &patcher,size_t index,mach_vm_
        memcmp(reinterpret_cast<void *>(f),freeEntry,sizeof(freeEntry)) ||
        memcmp(reinterpret_cast<void *>(a),allocateEntry,sizeof(allocateEntry)) ||
        memcmp(reinterpret_cast<void *>(address+Loop),Before,sizeof(Before)) ||
-       memcmp(reinterpret_cast<void *>(address+ReleaseCall),ReleaseBefore,sizeof(ReleaseBefore)))return false;
+       memcmp(reinterpret_cast<void *>(address+ReleaseCall),ReleaseBefore,sizeof(ReleaseBefore)))
+        return display13Selection.singleExternal(adlnOutputWiring);
     uint8_t after[sizeof(Before)];patch(after,reinterpret_cast<uintptr_t>(retireDisplay13Paths));
     const struct {uint32_t offset;const uint8_t *before,*after;size_t bytes;} changes[]={
         {Loop,Before,after,sizeof(Before)},
@@ -8836,7 +8852,8 @@ bool XE::prepareDisplay13BootScanout(IOPCIDevice *pci) {
     uint32_t trans=UINT32_MAX;AlderLakeN::value(boot,0x60400,trans);
     const auto ddi=Display13FBTopology::bootstrapDDI(adlnOutputWiring,
         boot.status==AlderLakeN::ReadoutStatus::Complete,boot.poweredPipes,boot.activePipes,trans,true);
-    if(!display13PortReady(ddi,true)) {map->release();return false;}
+    if((display13Selection.retained!=UINT32_MAX && ddi!=display13Selection.retained) ||
+       !display13PortReady(ddi,true)) {map->release();return false;}
     const bool dp=(adlnOutputWiring.links()&(1U<<ddi))!=0;
     auto tc=Display13TC::Boot::capture(io,mapped && ddi>=3,ddi,0,dp);
     if(ddi>=3 && ddi<7)pci->setProperty("WEXDisplay13TCBoot",&tc,sizeof(tc));
@@ -8859,7 +8876,7 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
     const auto &bootWiring=s->adlnOutputWiring;
     if(!Display13FBTopology::supportedWiring(board,s->xeProfile.display==XELP::Display::XeLPD,checkKernelArgument("-wex-dsi-adopt")) ||
        board.hdmi!=bootWiring.hdmi || board.dp!=bootWiring.dp || board.typeC!=bootWiring.typeC ||
-       board.panel!=bootWiring.panel || board.dsi!=bootWiring.dsi || memcmp(board.ddc,bootWiring.ddc,sizeof(board.ddc)))return false;
+       board.panel!=(bootWiring.panel|s->display13Selection.optionalPanel) || board.dsi!=bootWiring.dsi || memcmp(board.ddc,bootWiring.ddc,sizeof(board.ddc)))return false;
     if(board.dsi) {
         const bool disposal=s->dsiFreePlane && s->dsiFreeScaler && s->dsiDetachPath && s->dsiRemovePath && s->dsiPipeMap;
         const bool ready=s->display13DSIModeHooksReady && s->dsiNativeWriterHooksReady &&
@@ -8876,6 +8893,18 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
   SYSLOG("igfx","Display13 missing operation %s",XELP::DisplayContract::name(bit));
 	const bool dualReady=s->display13BootReady && s->adlnScanoutDisableFB && s->orgAlderLakeNSysMemAllocate && s->orgAlderLakeNSysMemFree &&
 		(!adlnFixedSysMemEnabled || display13FBSysMem.lock) && display13FBSysMem.retireLock && s->adlnWorkLoopInGate && s->adlnWorkLoopTryClose && s->adlnWorkLoopOpen;
+    // Do not suppress a missing controller operation or remove an active
+    // panel. A missing optional panel must not cost external hotplug paths.
+    if(s->display13Selection.optionalPanel && s->adlnOutputWiring.panel) {
+        if(!XELP::DisplayContract::display13Port(s->display13Available(),XELP::DisplayContract::Port13::Panel).ready())
+            s->display13Selection.externalOnly(s->adlnOutputWiring);
+        else if(!dualReady)s->display13Selection.singleExternal(s->adlnOutputWiring);
+    }
+    if(board.panel) {
+        uint32_t policy[]={1,board.selected(),s->display13Selection.retained,s->adlnOutputWiring.selected(),
+            s->display13Selection.optionalPanel,s->display13PreparedDDI};
+        that->setProperty("WEXDisplay13BootSelection",policy,sizeof(policy));
+    }
 	uint64_t dualPolicy[] {1,s->adlnOutputWiring.selected(),dualReady,s->display13BootReady,s->adlnScanoutDisableFB!=0,
 		s->orgAlderLakeNSysMemAllocate!=0,s->orgAlderLakeNSysMemFree!=0,display13FBSysMem.lock!=nullptr,display13FBSysMem.retireLock!=nullptr,adlnFixedSysMemEnabled};
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FramebufferDualPolicy",dualPolicy,sizeof(dualPolicy));
@@ -8901,7 +8930,10 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 		(provider->getProperty("AAPL,GfxYTile") || provider->setProperty("AAPL,GfxYTile",&enabled,sizeof(enabled)));
 	OSSafeReleaseNULL(yTiling);OSSafeReleaseNULL(mode);OSSafeReleaseNULL(features);
 	if(!featuresSelected)return false;
-    if(Display13FBTopology::deferredBootPrepare(board,s->adlpDisplaySelected) && !s->prepareDisplay13BootScanout(pci))return false;
+    if(Display13FBTopology::deferredBootPrepare(board,s->adlpDisplaySelected) &&
+       !(s->display13Selection.optionalPanel && s->display13PreparedDDI==s->display13Selection.retained &&
+         !s->adlpDisplaySelected && !(board.selected()&0x78)) &&
+       !s->prepareDisplay13BootScanout(pci))return false;
 	SYSLOG("igfx","Display13 native controller start enter offline=%u",display13Offline);
 	const auto started=FunctionCast(wrapDisplay13FramebufferStart,s->orgFramebufferStart)(that,provider);
 	SYSLOG("igfx","Display13 native controller start return=%u",started);
@@ -14472,6 +14504,8 @@ void XE::processDisplay13Panel(KernelPatcher &patcher,size_t index,mach_vm_addre
  if(memcmp(reinterpret_cast<void *>(address+Display13Panel::PeriodSite),Display13Panel::periodBefore,sizeof(Display13Panel::periodBefore)))return;
  for(const auto &patch:Display13Panel::lightPatches)
   if(memcmp(reinterpret_cast<void *>(address+patch.offset),patch.before,patch.size))return;
+ if(!display13FBPower.panelLock)display13FBPower.panelLock=IOLockAlloc();
+ if(!display13FBPower.panelLock)return;
  for(const auto &patch:Display13Panel::lightPatches) {
   patcher.routeBlock(address+patch.offset,patch.after,patch.size);
   const bool ok=patcher.getError()==KernelPatcher::Error::NoError &&
@@ -14486,8 +14520,6 @@ void XE::processDisplay13Panel(KernelPatcher &patcher,size_t index,mach_vm_addre
  const bool periodReady=patcher.getError()==KernelPatcher::Error::NoError &&
   !memcmp(reinterpret_cast<void *>(address+Display13Panel::PeriodSite),periodBridge,sizeof(periodBridge));
  patcher.clearError();if(!periodReady)return;
- if(!display13FBPower.panelLock)display13FBPower.panelLock=IOLockAlloc();
- if(!display13FBPower.panelLock)return;
  KernelPatcher::RouteRequest route(symbol,wrapDisplay13PanelPower,orgDisplay13PanelPower);
  display13PanelPowerReady=patcher.routeMultipleShort(index,&route,1,address,size);
  patcher.clearError();

@@ -103,10 +103,22 @@ void automaticPanel(){
   opregion=f.op;externalVBT=f.vbt;
   if(external){opregion[23]=2;PanelFixture::w32(opregion,0x58,0x14);PanelFixture::w32(opregion,0x3ba,0x200000);PanelFixture::w32(opregion,0x3c2,externalVBT.size());memset(opregion.data()+0x400,0,externalVBT.size());}
   XE x;IOPCIDevice pci;pci.asls=0x100000;x.xeProfile=XELP::identify(id,12);
-  x.xelpReadFirmware(&pci);assert(x.firmwarePorts.panel.type==(unmatched?0U:9U) && x.firmwarePorts.panel.valid);
+  x.xelpReadFirmware(&pci);
+  const bool display12=id==0x9a498086U || id==0x46808086U || id==0xa7808086U;
+  const bool inferred=unmatched && !display12;
+  assert(x.firmwarePorts.panel.valid==(!unmatched || inferred));
+  assert(x.firmwarePorts.panel.inferred==inferred);
+  if(!unmatched || inferred)assert(x.firmwarePorts.panel.type==(unmatched?0U:9U));
   // Reclaim both source mappings before consuming the copied facts.
   opregion.assign(8192,0);externalVBT.clear();pci.asls=0;x.xelpReadFirmware(&pci);
   const auto &v=x.firmwarePorts;assert(pci.reads==1);
+  if(unmatched && display12) {
+   assert(!v.panel.valid && !XELP::PanelPower::nativePPS0(v,x.xeProfile.family));
+   if(id==0x9a498086U)assert(v.hdmi(3).hdmi==2 && !TGLComboDP::fromFirmware(v,2));
+   else {const auto w=AlderLakeS::Wiring::fromFirmware(v);assert(!w.panel && w.hdmi==8);}
+   IOPCIDevice foreign;foreign.id=2;x.xelpReadFirmware(&foreign);assert(!x.firmwarePorts.panel.valid);
+   continue;
+  }
   const auto adapter=XELP::displayAdapter(x.xeProfile.family);
   if(adapter==XELP::DisplayAdapter::TGL) {
    assert(v.hdmi(3).hdmi==2 && XELP::PanelPower::nativePPS0(v,x.xeProfile.family));
