@@ -532,7 +532,11 @@ the display online.
 `display13_cursor_resize` runs cursor watermark enablement for each pipe
 and DBUF update mask. The native FB mutex, register writer and packet
 append are modeled. Require all nine writes and the surface trigger with
-only peers updating, and no writes during a same-pipe update.
+only peers updating, and no writes during a same-pipe update. Exercise
+primary and cursor flush through latch and retirement while a peer expands
+its primary. Advancing only the peer frame, withholding the live surface,
+changing the watermark or updating the target must prevent retirement.
+Clock, binding, frame progression and native flush are modeled.
 `display13_dbuf` checks that one frame ACK preserves a peer's pending
 allocation and power. Real overlapping callbacks require hardware evidence.
 
