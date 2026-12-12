@@ -436,6 +436,9 @@ private:
     mach_vm_address_t orgDisplay13GMBus {},orgDisplay13GMBusRead {},orgDisplay13GMBusWrite {},adlnGMBusFunction {};
     mach_vm_address_t orgDisplay13FBEnable {},orgAlderLakeNConnectionAttr {},orgAlderLakeNPortDDC {},orgDisplay13FBDDC {};
     static uint32_t wrapDisplay13FBEnable(IOService *fb);
+    mach_vm_address_t orgDisplay13LidProbe {};
+    void *display13OpeningThread {};
+    static uint32_t wrapDisplay13LidProbe(IOService *fb);
     bool processFramebufferAGDC(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     bool processDisplay13TrialAGDC(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     static uint32_t wrapDisplay13TrialCommit(void *,void *,void *);

@@ -7644,6 +7644,16 @@ bool XE::processDisplay13FramebufferOutput(KernelPatcher &patcher,size_t index,m
 	}
     // CPU-only request/result observation. The short trampoline ends before
     // the RIP-relative donor counter; no extra GMBUS2/INUSE read is added.
+    if(display13Selection.optionalPanel && adlnOutputWiring.panel) {
+        const uint8_t entry[]={0x55,0x48,0x89,0xe5,0x41,0x56,0x53};
+        const char *symbol="__ZN21AppleIntelFramebuffer15connectionProbeEv";
+        auto fn=patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size);patcher.clearError();
+        if(fn==address+0x2ddf0 && !memcmp(reinterpret_cast<void *>(fn),entry,sizeof(entry))) {
+            KernelPatcher::RouteRequest lid(symbol,wrapDisplay13LidProbe,orgDisplay13LidProbe);
+            const bool ok=patcher.routeMultipleShort(index,&lid,1,address,size);patcher.clearError();
+            IORegistryEntry::getRegistryRoot()->setProperty("WEXLidProbeReady",ok);
+        }
+    }
     adlnGMBusFunction=bus;
     KernelPatcher::RouteRequest routes[] {
         {"__ZN31AppleIntelFramebufferController16hwDoGMBusRequestEjjP12IOI2CRequest",wrapDisplay13GMBus,orgDisplay13GMBus},
@@ -8786,6 +8796,21 @@ uint32_t XE::wrapFramebufferAGDCCallback(IOService *controller,uint32_t event,un
        !Display13FBMemory::field<uintptr_t>(controller,0x1BF8)))return kIOReturnNotReady;
     const auto result=FunctionCast(wrapFramebufferAGDCCallback,callbackXE->orgFramebufferAGDCCallback)(controller,event,argument,value);
     if(!callbackXE->display13FramebufferRequested)tglTrace(7,event,true,event,value,result,argument);
+    return result;
+}
+
+uint32_t XE::wrapDisplay13LidProbe(IOService *fb) {
+    auto s=callbackXE;
+    using Display13FBMemory::field;
+    auto ctl=s->adlnTopologyController;
+    void *expected=nullptr;
+    const bool armed=s->display13Selection.optionalPanel && s->adlnOutputWiring.panel &&
+        fb && fb->getMetaClass()->getClassSize()>=0x4B90 && ctl && field<void *>(fb,0x1d0)==ctl &&
+        !field<uint32_t>(fb,0x1dc) && field<uint8_t>(ctl,0xe54)==1 && field<uint8_t>(ctl,0xe55)==1 &&
+        field<uint8_t>(ctl,0xe56)==1 && field<uint32_t>(ctl,0xd5c)>1 &&
+        __atomic_compare_exchange_n(&s->display13OpeningThread,&expected,current_thread(),false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+    const auto result=FunctionCast(wrapDisplay13LidProbe,s->orgDisplay13LidProbe)(fb);
+    if(armed)__atomic_store_n(&s->display13OpeningThread,nullptr,__ATOMIC_RELEASE);
     return result;
 }
 
@@ -10058,7 +10083,14 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 		}
 	}
 	if(pipe<3) {c.pipe[pipe].watermarkClockHz=0;c.pipe[pipe].wm[cursor ? 1 : 0]=p;}
-	if(p.status!=Display13WM::Status::Complete)adlnFault(c.watermarkFaulted,__LINE__);
+	if(p.status!=Display13WM::Status::Complete) {
+        if(!c.watermarkFaulted) {
+            auto root=IORegistryEntry::getRegistryRoot();
+            root->setProperty("WEXWMFailInput",inputs,sizeof(inputs));
+            root->setProperty("WEXWMFailBinding",bindingRecord,sizeof(bindingRecord));
+        }
+        adlnFault(c.watermarkFaulted,__LINE__);
+    }
 	record[0]=1;record[1]=cursor;record[2]=static_cast<uint32_t>(p.status);record[3]=p.width;record[4]=p.htotal;
 	record[5]=p.pixelHz;record[6]=p.allocation;record[7]=associated;
 	for(unsigned i=0;i<6;++i) {record[8+i]=p.normal[i].encoded();record[14+i]=p.normal[i].minimum;}
@@ -19986,8 +20018,31 @@ void *XE::wrapTGLAddPath(void *fb, uint32_t pipe) {
 	// in this donor are addDisplayPath. Recursive acquisition by the two ordinary
 	// allocator hooks lets the donor populate its own maps after lease adoption.
 	if (callbackXE->tglPathPoolLock) IORecursiveLockLock(callbackXE->tglPathPoolLock);
-	auto path = FunctionCast(wrapTGLAddPath, callbackXE->orgTGLAddPath)(fb, pipe);
-	if (callbackXE->tglPathPoolLock) IORecursiveLockUnlock(callbackXE->tglPathPoolLock);
+	auto s=callbackXE;
+	auto add=FunctionCast(wrapTGLAddPath, s->orgTGLAddPath);
+	auto path=add(fb,pipe);
+	// c004fc1a allocateDisplayPathResources asks for pipe A for a non-boot
+	// built-in FB0. An external GOP may still own it. A failed single-path
+	// add has not published a map or incremented the FB's path count.
+	// Retry only that panel allocation through the donor's free-path pool.
+	uint32_t panelPath[] {1,0,UINT32_MAX};
+	if(!path && !pipe && fb && s->display13FramebufferRequested && s->tglPathPoolLock &&
+	   s->tglTrainingLeaseReady && !s->tglLeasesStopping && !tglAdoptingLease() &&
+	   s->display13Selection.optionalPanel && s->display13Selection.optionalPanel==s->adlnOutputWiring.panel &&
+	   reinterpret_cast<uintptr_t>(caller)==s->display13DPImage+0x67a35) {
+		using Display13FBMemory::field;
+		const unsigned ddi=s->adlnOutputWiring.panel==1 ? 0 : 1;
+		if(__atomic_load_n(&s->display13OpeningThread,__ATOMIC_ACQUIRE)==current_thread() &&
+           s->tglAllocatingFB[ddi]==fb && s->adlnTopologyController && !field<uint8_t>(s->adlnTopologyController,0xe54) &&
+		   field<void *>(fb,0x1D0)==s->adlnTopologyController && !field<uint32_t>(fb,0x1DC) &&
+		   !field<uint8_t>(fb,0x44DE) && !field<uint8_t>(fb,0x1E9) && !field<uint32_t>(fb,0x49E8)) {
+			path=add(fb,0xFFFF);
+			panelPath[1]=1U<<ddi;
+			if(path)panelPath[2]=field<uint32_t>(path,0x3640);
+		}
+	}
+	if (s->tglPathPoolLock) IORecursiveLockUnlock(s->tglPathPoolLock);
+	if(panelPath[1])IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13PanelPath",panelPath,sizeof(panelPath));
 	tglObserveResource(fb, path, 10, true, path ? 0 : 1, pipe, 0, caller);
 	return path;
 }
