@@ -518,7 +518,10 @@ For a routed TC HDMI, fixed DP or Mode 3 DP secondary, start AUX during
 the GGTT walk, while draining frames, at PLL shutdown or at the final
 buffer read before ownership release. With a
 busy last port, even the first secondary must remain untouched before
-the first write. A command starting later must preserve PHY ownership.
+the first write. Compare HDMI and fixed DP secondaries with a command
+that finishes during the normal frame drain against the idle write trace
+and the retained DP reserved-prefix certificate. A command still busy at
+clock shutdown must leave the TC gate and PHY ownership intact.
 With two TC peers, inject a command on the retiring DDI during each
 possible AUX read of the other DDI after PLL shutdown. A command on
 a returned PHY must not block the next teardown. Also check the

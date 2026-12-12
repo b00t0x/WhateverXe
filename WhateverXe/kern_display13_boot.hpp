@@ -340,9 +340,10 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
             else if(io.read(tc[p].port.ready)!=tc[p].ready || io.read(tc[p].port.clock)!=tc[p].clock ||
                     io.read(tc[p].port.pll)!=tc[p].pll)return false;
         }
-        // TCIO checks the PHY/PLL writes itself once the pipe has stopped.
-        return current>=3 || ports[current]<3 || (stoppingTC&(1U<<current)) ||
-            tcAUXStatus(io,tc[current].port,auxPower)==Status::Complete;
+        // AUX can complete during the normal frame drain. It does not
+        // invalidate the scanout snapshot. TCIO checks it at each clock
+        // and ownership write after the consumers have stopped.
+        return true;
     };
     const auto write=[&](uint32_t reg,uint32_t value) {
         io.write(reg,value);++r.writes;

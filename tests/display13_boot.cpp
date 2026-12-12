@@ -174,7 +174,45 @@ struct Runtime : IO {
     void unlock(unsigned){assert(locked);locked=false;}
     void bankFault(){assert(false);}
 };
+// An AUX command can start and finish while a secondary plane drains.
+// Compare the retained DP handoff and the entire write trace to idle.
+static void routedDrainAUX() {
+    struct Drain : IO {
+        unsigned ticks {},finish {};
+        void delay() {
+            IO::delay();++ticks;
+            if(ticks==1 && finish)regs[0x64410]=1U<<31;
+            if(ticks==finish)regs[0x64410]=1U<<30;
+        }
+    };
+    const unsigned ports[]={5,4};
+    for(unsigned dpMask:{1U<<5,(1U<<5)|(1U<<4)}) {
+        std::vector<AlderLakeN::Register> idle;
+        for(unsigned finish:{0U,2U,UINT32_MAX}) {
+            Drain io;io.finish=finish;
+            const auto w=multiGOP(io,ports,2,dpMask);
+            const auto gate=io.regs[Display13TC::Clock::Gate];
+            const auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+            const auto after=AlderLakeN::readDisplay(io,true);
+            const auto tc=Display13TC::Boot::capture(io,true,5,0,true);
+            const bool prefix=Display13Boot::reservedPrefix(io,after,r.status==Display13Boot::Status::Complete,
+                5,memory,&tc,AlderLakeN::GOPProtocol::DP);
+            if(finish==UINT32_MAX) {
+                assert(r.status!=Display13Boot::Status::Complete && !prefix);
+                assert((io.regs[0x64400]&64) && io.regs[Display13TC::Clock::Gate]==gate);
+                continue;
+            }
+            assert(io.ticks>=2 && r.status==Display13Boot::Status::Complete && r.after==1 && prefix);
+            assert(!(io.regs[0x64400]&64));
+            if(!finish)idle=io.writes;
+            assert(idle.size()==io.writes.size());
+            for(unsigned i=0;i<idle.size();++i)
+                assert(idle[i].offset==io.writes[i].offset && idle[i].value==io.writes[i].value);
+        }
+    }
+}
 static void tcComposition() {
+    routedDrainAUX();
     struct Case {unsigned ports[3],count,dp;};
     const Case cases[]={{{5,3,0},2,1U<<5},{{3,5,0},2,1U<<5},
         {{0,4,0},2,0},{{6,1,0},2,1U<<6},{{1,6,0},2,1U<<6},
