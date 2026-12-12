@@ -285,7 +285,51 @@ static void scaledBoot() {
     assert(n.status==Display13Boot::Status::PeerChanged && drift.writes.size()==2);
     puts("PASS scaled multi-GOP: binding, full destination, primary preservation, secondary detach and drift rejection");
 }
+// The previously accepted external-only path may finish an AUX transaction
+// while a peer drains. Model progress on delay(), independently of writes.
+static void pendingUnusedAUX() {
+    struct Pending : IO {
+        unsigned ticks{},finish{},firstWrite{UINT32_MAX},powerLoss{},lostReads{};
+        void delay() {
+            IO::delay();++ticks;
+            if(ticks==finish)regs[0x64310]=1U<<30;
+            if(ticks==powerLoss)regs[0x45444]&=~(3U<<6);
+        }
+        uint32_t read(uint32_t reg) {
+            if(reg==0x64310 && !(regs[0x45444]&(1U<<6)))++lostReads;
+            return IO::read(reg);
+        }
+        void write(uint32_t reg,uint32_t v) {
+            if(writes.empty())firstWrite=ticks;
+            IO::write(reg,v);
+        }
+    };
+    const unsigned ports[]={5,4};
+    std::vector<AlderLakeN::Register> idle;
+    for(unsigned ticks:{0U,1U,2U,300U,UINT32_MAX})for(bool lose:{false,true}) {
+        Pending io;auto w=multiGOP(io,ports,2,1U<<5);
+        w.hdmi|=8;w.ddc[3]=9;
+        io.regs[0x64300]=0xC0;io.regs[0x161500]=0xC;
+        io.regs[0x45444]|=3U<<6;
+        if(lose || ticks)io.regs[0x64310]=0x80000000;
+        io.finish=ticks;io.powerLoss=lose?1:0;
+        auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        if(lose || ticks==UINT32_MAX) {
+            assert(r.status!=Display13Boot::Status::Complete && io.writes.empty() && !io.lostReads);
+            assert(io.ticks>0 && io.ticks<=1000);
+            continue;
+        }
+        assert(r.status==Display13Boot::Status::Complete && r.after==1 && io.firstWrite>=ticks);
+        auto u=Display13Boot::releaseUnusedTC(io,AlderLakeN::readDisplay(io,true),true,w);
+        assert(u.status==Display13Boot::Status::Complete && u.cleared==8);
+        if(!ticks)idle=io.writes;
+        assert(idle.size()==io.writes.size());
+        for(unsigned i=0;i<idle.size();++i)
+            assert(idle[i].offset==io.writes[i].offset && idle[i].value==io.writes[i].value);
+    }
+}
 static void unusedTCBoot() {
+    pendingUnusedAUX();
     const unsigned ports[] {5,4};
     const auto setup=[&](IO &io) {
         auto w=multiGOP(io,ports,2,1U<<5);w.hdmi|=1U<<3;w.ddc[3]=9;

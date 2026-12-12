@@ -10,6 +10,7 @@
 #include "kern_display13_handoff.hpp"
 #include "kern_xelp_memory_layout.hpp"
 #include "kern_display13_tc_clock.hpp"
+#include "kern_display13_tc_aux.hpp"
 namespace Display13Boot {
 // Certificate for the linear boot memory. Render qualification is
 // separate; callers must also qualify the physical owner, BAR and memory layout.
@@ -44,7 +45,7 @@ template<class IO> AlderLakeN::LinearResult prepareLinear(IO &io,const AlderLake
     if(!reservedPrefix(io,boot,true,ddi,memory,tc,protocol)){r.status=LinearStatus::StateChanged;return r;}
     return reinitializeLinear(io,boot,true,ddi,protocol,tc);
 }
-enum class Status : uint32_t {Unavailable,Complete,Topology,Readback,Timeout,PeerChanged};
+enum class Status : uint32_t {Unavailable,Complete,Topology,Readback,Timeout,PeerChanged,AuxBusy};
 struct Result {
     uint32_t version {1};Status status {Status::Unavailable};
     uint32_t stage {},writes {},before {},after {},lastReg {},expected {},observed {},framesBefore {},framesAfter {};
@@ -96,12 +97,20 @@ template<TCPhase phase,class IO> UnusedTCResult unusedTC(IO &io,const AlderLakeN
         if(!(r.buffer&64))continue;
         r.ready=io.read(port.ready);r.clock=io.read(port.clock);r.pll=io.read(port.pll);
         r.gate=io.read(Display13TC::Clock::Gate);
-        const auto aux=0x64310+0x100*(d-3);
         if((r.buffer&0x800000C0U)!=0xC0 || !(r.ready&4) ||
            !Display13TC::Port::modeMatches(r.ready,(w.typeC&(1U<<d))?3:4) ||
            r.clock==UINT32_MAX || (r.clock&0xF0000000U) || r.pll==UINT32_MAX || (r.pll&0xCC000000U) ||
-           r.gate==UINT32_MAX ||
-           ((auxPower&(1U<<(2*d))) && (!io.readable(aux) || (io.read(aux)&0x80000000U))))return r;
+           r.gate==UINT32_MAX)return r;
+        if(auxPower&(1U<<(2*d))) {
+            uint32_t aux=0;
+            if(!Display13TC::Aux::control(port.tc,aux) || !io.readable(aux))return r;
+            const auto command=io.read(aux);
+            if(command==UINT32_MAX)return r;
+            if(command&Display13TC::Aux::Busy) {
+                if(phase==TCPhase::Preflight)r.status=Status::AuxBusy;
+                return r;
+            }
+        }
         if(!stable() || io.read(port.buffer)!=r.buffer || io.read(port.ready)!=r.ready ||
            io.read(port.clock)!=r.clock || io.read(port.pll)!=r.pll) {r.status=Status::PeerChanged;return r;}
         if(phase==TCPhase::Preflight)continue;
@@ -154,6 +163,21 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
        !AlderLakeN::value(boot,0x45454,ddiPower) ||
        !AlderLakeN::value(boot,0x45444,auxPower) ||
        !AlderLakeN::value(boot,Display13TC::Clock::Gate,gate))return r;
+    // Firmware AUX may finish during the old two-frame drain. Allow the
+    // same polling budget before any stop, shared by all unused ports.
+    // Recheck power before reading AUX and rescan from the first port.
+    // Capture live GOP witnesses only after the wait. Actual release
+    // still validates the fresh post-stop snapshot without waiting.
+    for(unsigned poll=0;;++poll) {
+        if(io.read(0x45404)!=power || io.read(0x45454)!=ddiPower || io.read(0x45444)!=auxPower) {
+            r.status=Status::PeerChanged;return r;
+        }
+        const auto unused=unusedTC<TCPhase::Preflight>(io,boot,true,w,dsi);
+        if(unused.status==Status::Complete)break;
+        if(unused.status!=Status::AuxBusy){r.status=unused.status;return r;}
+        if(poll==999){r.status=Status::Timeout;return r;}
+        io.delay();
+    }
     // Every active firmware pipe must be a distinct selected linear GOP.
     // Pipe identity and physical DDI are independent. No foreign cursor/plane/DSB.
     for(unsigned p=0;p<3;++p)if(boot.poweredPipes&(1U<<p)) {
@@ -264,11 +288,6 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         for(unsigned i=0;i<regCount;++i)if(io.read(panelRegs[i])!=saved[i])return false;
         return true;
     };
-    // Routed ports are covered by the GOP witnesses above. Check every
-    // unrouted port before the first stop, then repeat against the fresh
-    // post-stop snapshot at release. No ownership is cached across phases.
-    auto unused=unusedTC<TCPhase::Preflight>(io,boot,true,w,dsi);
-    if(unused.status!=Status::Complete){r.status=unused.status;return r;}
     if(!panelStable()){r.status=Status::Readback;return r;}
     for(unsigned i=0;i<boot.count;++i) {
         const auto pair=boot.registers[i];
