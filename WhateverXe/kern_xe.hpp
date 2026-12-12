@@ -440,7 +440,9 @@ private:
     void *display13OpeningThread {};
     static uint32_t wrapDisplay13LidProbe(IOService *fb);
     static void *display13OptionalPanelFB(unsigned &ddi);
-    static bool display13PanelOnAlternatePipe();
+    bool processDisplay13PanelPaths(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+    static bool display13CanReusePipeA();
+    static uint32_t display13HasSinglePath();
     bool processFramebufferAGDC(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     bool processDisplay13TrialAGDC(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     static uint32_t wrapDisplay13TrialCommit(void *,void *,void *);

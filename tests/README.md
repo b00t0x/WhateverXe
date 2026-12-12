@@ -519,6 +519,11 @@ Both allocator calls run through the production hooks. Exercise a
 pre-existing panel reservation and reuse of A after a panel on B or C,
 including the external training reservation and its adoption. Preserve
 native preference and reject stale, joined and mismatched panel owners.
+Run the donor AGDC configuration test before allocation, including both
+single-path branches, a two-path request and a wide joined mode. Check
+the returned eligibility field, the native reservation and adoption.
+The fixture installs the production call replacements via local stubs
+and models port-index lookup. Lilu routing remains a hardware check.
 Panel activation, HDMI retirement, the lid callback and plane programming
 are modeled or outside the native allocation check. Check physical HDMI before opening the lid as well as after it.
 An unconditional retry can produce a black output while macOS reports

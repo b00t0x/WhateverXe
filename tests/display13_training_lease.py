@@ -20,6 +20,7 @@ lid=s[s.index('uint32_t XE::wrapDisplay13LidProbe('):s.index('uint32_t XE::wrapD
 f=f.replace('struct IOService {};','struct IOService { IOService *getMetaClass(){return this;} unsigned getClassSize(){return 0x4b90;} };')
 f=f.replace('struct XE {',"""
 #include "kern_display13_fb_memory.hpp"
+#include "kern_framebuffer_training_native.hpp"
 #include "kern_display13_output_wiring.hpp"
 struct XE {
  bool display13FramebufferRequested {};
@@ -30,8 +31,12 @@ struct XE {
  static void *wrapTGLAddPath(void*,uint32_t);
  static uint32_t wrapDisplay13LidProbe(IOService*);
  static void *display13OptionalPanelFB(unsigned &);
- static bool display13PanelOnAlternatePipe();
+ static bool display13CanReusePipeA();
+ static uint32_t display13HasSinglePath();
 """)+add+lid
+# Use the actual controller FB array for both AGDC and path ownership.
+f=f[:f.index('void *XE::tglResourceFB(')]+s[s.index('void *XE::tglResourceFB('):s.index('void XE::tglObserveResource(')]+f[f.index('void setup() {'):]
+f=f.replace('Raw<0xe60> ctl;', 'Raw<0x1c20> ctl;')
 b=Path(sys.argv[1]).read_bytes();assert hashlib.sha256(b).hexdigest()=='c004fc1ac9ee4157e2e12736f40fa6639bde025a279326beeb9dd48c9b445731'
 # Symbols resolve pool globals and native boundary entries from the accepted donor.
 pos=32;symbols={}
@@ -88,7 +93,10 @@ bool adapterPower(void*p,uint32_t pg,bool get){
  if(get)enablePG(p,pg);else disablePG(p,pg);return true;
 }
 void init(unsigned ddi,unsigned pipe){
- setup();rejectPowerGet=rejectPowerPut=false;linkCalls=clockStarts=clockStops=0;
+ setup();
+ ctl.at<unsigned>(0xd5c)=3;
+ for(unsigned i=0;i<3;++i)ctl.at<void*>(0xd60+8*i)=fbs[i].data();
+ rejectPowerGet=rejectPowerPut=false;linkCalls=clockStarts=clockStops=0;
  obj.trainingLeaseDP13Mask=0x78;obj.trainingLeaseValidate=adapterValidate;obj.trainingLeasePower=adapterPower;
  obj.orgTGLAllocatePathFixed=(uintptr_t)poolFixed;
  obj.orgTGLPathLookup=(uintptr_t)poolLookup;obj.orgTGLAllocatePathAny=(uintptr_t)poolAllocate;
@@ -111,15 +119,16 @@ uint32_t probePanel(IOService *fb){
 }
 void runPanelCase(unsigned panel,unsigned busy,unsigned guard,unsigned want){
  init(3,0);added=nullptr;
- // Exercise native getBuiltInPort. Only the Combo pair is needed here.
- static void *table[]={ports[0].data(),ports[1].data()};
+ // Native getBuiltInPort and getPortByDDI share the same table.
+ static void *table[]={ports[0].data(),ports[1].data(),ports[3].data()};
  static unsigned config[2][6];
  for(unsigned i=0;i<2;++i){
   config[i][0]=i;config[i][5]=i==panel?8:0;ports[i].at<void*>(0x548)=config[i];
  }
  *reinterpret_cast<void***>(image+0x138ac0)=table;
- *reinterpret_cast<unsigned*>(image+0x138ab8)=2;
+ *reinterpret_cast<unsigned*>(image+0x138ab8)=3;
  obj.trainingLeaseDP13Mask|=1U<<panel;
+ obj.tglPortByDDI=(uintptr_t)(image+0x1b1ea);
  assert(reinterpret_cast<void*(*)()>(image+0x1b2e8)()==ports[panel].data());
  panelIndex=panel;scenario=guard;
  obj.display13FramebufferRequested=guard!=1;
@@ -130,7 +139,7 @@ void runPanelCase(unsigned panel,unsigned busy,unsigned guard,unsigned want){
  obj.orgTGLAddPath=(uintptr_t)(image+0x68d3e);
  obj.orgTGLAllocatePathResources=(uintptr_t)allocatePanel;
  obj.orgDisplay13LidProbe=(uintptr_t)probePanel;
- ctl.at<uint8_t>(0xe55)=1;ctl.at<uint8_t>(0xe56)=1;ctl.at<uint32_t>(0xd5c)=3;
+ ctl.at<uint8_t>(0xe55)=1;ctl.at<uint8_t>(0xe56)=1;
  ctl.at<uint8_t>(0xe54)=guard!=4;
  fbs[0].at<uint8_t>(0x44de)=guard==6;
  if(guard==3)panelIndex=1-panel;
@@ -150,6 +159,15 @@ void runPanelCase(unsigned panel,unsigned busy,unsigned guard,unsigned want){
  assert(fbs[0].at<uint32_t>(0x49e8)==(want<3));
  assert(fbs[0].at<void*>(0x49f0)==added);
  for(unsigned i=0;i<3;++i)assert(nativeMap[i]==(i==want?fbs[0].data():(busy&(1U<<i))?fbs[1].data():nullptr));
+}
+// Native AGDC single-output request. The score is out[3], not the
+// function status. The two-path request must keep its own threshold.
+unsigned admitted(unsigned ddi,unsigned fb,unsigned flags=5,unsigned width=1920){
+ *reinterpret_cast<void**>(image+0x138ba8)=ctl.data();
+ unsigned req[260]={1},out[260]={};
+ req[4]=fb;req[5]=flags;req[0x48/4]=ddi+1;req[0x84/4]=width;
+ assert(!reinterpret_cast<unsigned(*)(void*,void*,void*)>(image+0x6b7dc)(ctl.data(),req,out));
+ return out[3];
 }
 // Model commit of the panel and completed retirement of the boot HDMI.
 // Re-enter the donor through the actual ordinary and training pool callers.
@@ -175,6 +193,12 @@ void reconnect(unsigned panel,unsigned alternate,bool keepTC,unsigned fault){
  if(fault==7)fbs[0].at<uint8_t>(0x44de)=1;
  if(fault==8)obj.tglLeasesStopping=true;
  fbs[1].at<uint32_t>(0x1dc)=1;
+ assert(!admitted(1-panel,1,2));
+ assert(admitted(1-panel,1)==unsigned(!fault));
+ ctl.at<uint8_t>(0x91a)=1;
+ assert(admitted(1-panel,1)==unsigned(!fault));
+ assert(!admitted(1-panel,1,5,7680));
+ ctl.at<uint8_t>(0x91a)=0;
  added=nullptr;
  const bool ok=XE::wrapTGLAllocatePathResources(fbs[1].data(),1-panel,0);
  assert(ok==!fault && nativeMap[alternate]==fbs[0].data());
@@ -182,7 +206,9 @@ void reconnect(unsigned panel,unsigned alternate,bool keepTC,unsigned fault){
  const unsigned hdmi=keepTC?0:other;
  assert(added==paths[hdmi].data() && nativeMap[hdmi]==fbs[1].data());
  if(keepTC){assert(nativeMap[other]==fbs[2].data());return;}
+ assert(admitted(3,2));
  auto &lease=reserve(3);
+ assert(!admitted(1-panel,1));
  assert(lease.pipe==0 && lease.path==paths[0].data() && pgRefs[1]==1);
  fbs[2].at<uint32_t>(0x1dc)=2;
  assert(XE::wrapTGLAllocatePathResources(fbs[2].data(),3,0));
@@ -206,6 +232,14 @@ int main(int argc,char**argv){
   assert(image[site]==0xe8 && site+5+rel==original);
   jump(stub,target);rel=stub-site-5;memcpy(image+site+1,&rel,4);
  };
+ FramebufferTrainingNative::SinglePathCalls calls;
+ jump(0x300400,(uintptr_t)XE::display13HasSinglePath);
+ auto base=(uintptr_t)image;
+ image[0x6b990]^=1;
+ assert(!calls.prepare(base,base+0x300400));
+ image[0x6b990]^=1;
+ assert(calls.prepare(base,base+0x300400));
+ for(auto &site:calls.sites)memcpy(image+site.offset,site.bytes,sizeof(site.bytes));
  route(0x68e0b,0x9188a,0x300200,(uintptr_t)XE::wrapTGLAllocatePathAny);
  route(0x68e3b,0x91950,0x300300,(uintptr_t)XE::wrapTGLAllocatePathFixed);
  jump(0x300100,(uintptr_t)XE::wrapTGLAddPath);

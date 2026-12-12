@@ -5751,7 +5751,11 @@ bool XE::processDisplay13Framebuffer(KernelPatcher &patcher,size_t index,mach_vm
     }
     if(adlnOutputWiring.panel)processDisplay13Panel(patcher,index,address,size);
     display13FBTCHooksReady=processDisplay13FramebufferTC(patcher,index,address,size);
-    processDisplay13Training(patcher,index,address,size);
+    if(processDisplay13Training(patcher,index,address,size) &&
+       display13Selection.optionalPanel && adlnOutputWiring.panel) {
+        const bool ready=processDisplay13PanelPaths(patcher,index,address,size);
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXLidProbeReady",ready);
+    }
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13TCHooksReady",display13FBTCHooksReady);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBOutputHooksReady",display13FBOutputHooksReady);
 	display13FBGTTHooksReady=processDisplay13FramebufferGTT(patcher,index,address,size);
@@ -7644,16 +7648,6 @@ bool XE::processDisplay13FramebufferOutput(KernelPatcher &patcher,size_t index,m
 	}
     // CPU-only request/result observation. The short trampoline ends before
     // the RIP-relative donor counter; no extra GMBUS2/INUSE read is added.
-    if(display13Selection.optionalPanel && adlnOutputWiring.panel) {
-        const uint8_t entry[]={0x55,0x48,0x89,0xe5,0x41,0x56,0x53};
-        const char *symbol="__ZN21AppleIntelFramebuffer15connectionProbeEv";
-        auto fn=patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size);patcher.clearError();
-        if(fn==address+0x2ddf0 && !memcmp(reinterpret_cast<void *>(fn),entry,sizeof(entry))) {
-            KernelPatcher::RouteRequest lid(symbol,wrapDisplay13LidProbe,orgDisplay13LidProbe);
-            const bool ok=patcher.routeMultipleShort(index,&lid,1,address,size);patcher.clearError();
-            IORegistryEntry::getRegistryRoot()->setProperty("WEXLidProbeReady",ok);
-        }
-    }
     adlnGMBusFunction=bus;
     KernelPatcher::RouteRequest routes[] {
         {"__ZN31AppleIntelFramebufferController16hwDoGMBusRequestEjjP12IOI2CRequest",wrapDisplay13GMBus,orgDisplay13GMBus},
@@ -8799,6 +8793,33 @@ uint32_t XE::wrapFramebufferAGDCCallback(IOService *controller,uint32_t event,un
     return result;
 }
 
+// Install only for an optional panel. Keep the two-path and joined
+// admission calls, the global path count and getBuiltInPort unchanged.
+bool XE::processDisplay13PanelPaths(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+    const auto resolve=[&](const char *name) {
+        const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,name,address,size);
+        patcher.clearError();return fn;
+    };
+    const char *probe="__ZN21AppleIntelFramebuffer15connectionProbeEv";
+    const uint8_t entry[]={0x55,0x48,0x89,0xe5,0x41,0x56,0x53};
+    if(size<=0x917D4 || resolve(probe)!=address+0x2DDF0 ||
+       memcmp(reinterpret_cast<void *>(address+0x2DDF0),entry,sizeof(entry)) ||
+       resolve("__ZN31AppleIntelFramebufferController28testResourceConfigurationSetEP30AGDCResourceConfigurationSet_tS1_")!=address+0x6B7DC ||
+       resolve("__ZN21AppleIntelDisplayPath16getFreePathCountEv")!=address+0x91672 ||
+       resolve("__ZN21AppleIntelDisplayPath13getPathByPipeEj")!=address+0x917C4)return false;
+    FramebufferTrainingNative::SinglePathCalls calls;
+    if(!calls.prepare(address,reinterpret_cast<uintptr_t>(display13HasSinglePath)))return false;
+    for(const auto &call:calls.sites) {
+        patcher.routeBlock(address+call.offset,call.bytes,sizeof(call.bytes));
+        const bool ok=patcher.getError()==KernelPatcher::Error::NoError &&
+            !memcmp(reinterpret_cast<void *>(address+call.offset),call.bytes,sizeof(call.bytes));
+        patcher.clearError();if(!ok)return false;
+    }
+    KernelPatcher::RouteRequest lid(probe,wrapDisplay13LidProbe,orgDisplay13LidProbe);
+    const bool ready=patcher.routeMultipleShort(index,&lid,1,address,size);
+    patcher.clearError();return ready;
+}
+
 uint32_t XE::wrapDisplay13LidProbe(IOService *fb) {
     auto s=callbackXE;
     using Display13FBMemory::field;
@@ -8832,7 +8853,7 @@ void *XE::display13OptionalPanelFB(unsigned &ddi) {
 
 // Called under the donor pool lock. A training reservation, inactive FB
 // or stale assignment cannot relinquish the built-in reservation on A.
-bool XE::display13PanelOnAlternatePipe() {
+bool XE::display13CanReusePipeA() {
     using Display13FBMemory::field;
     auto s=callbackXE;
     unsigned ddi=0;
@@ -8844,7 +8865,21 @@ bool XE::display13PanelOnAlternatePipe() {
     if(!path || path!=field<void *>(fb,0x49F0) || field<void *>(path,0x32B0)!=fb ||
        field<void *>(path,0x3648)!=port || field<uint32_t>(path,0x3644)!=2)return false;
     const auto pipe=field<uint32_t>(path,0x3640);
-    return pipe==1 || pipe==2;
+    if(pipe!=1 && pipe!=2)return false;
+    auto first=reinterpret_cast<void *(*)(unsigned)>(s->display13DPImage+0x917C4)(0);
+    return first && field<uint32_t>(first,0x3640)==0 && !field<uint32_t>(first,0x3644);
+}
+
+// The donor uses only zero/nonzero at these single-path call sites.
+// Predict eligibility under the same pool lock as allocation, without
+// reserving a path or changing the number of joinable paths.
+uint32_t XE::display13HasSinglePath() {
+    auto s=callbackXE;
+    IORecursiveLockLock(s->tglPathPoolLock);
+    auto count=reinterpret_cast<uint32_t (*)()>(s->display13DPImage+0x91672)();
+    if(!count && display13CanReusePipeA())count=1;
+    IORecursiveLockUnlock(s->tglPathPoolLock);
+    return count;
 }
 
 uint32_t XE::wrapDisplay13FBEnable(IOService *fb) {
@@ -19327,7 +19362,7 @@ void XE::tglObserveTrainingLease(const TGLTrainingLease &lease, uint32_t event, 
 void *XE::tglAllocateFreePath() {
     auto s=callbackXE;
     auto path=FunctionCast(wrapTGLAllocatePathAny,s->orgTGLAllocatePathAny)();
-    if(!path && s->trainingLeaseValidate && display13PanelOnAlternatePipe())
+    if(!path && s->trainingLeaseValidate && display13CanReusePipeA())
         path=FunctionCast(wrapTGLAllocatePathFixed,s->orgTGLAllocatePathFixed)(0);
     return path;
 }
