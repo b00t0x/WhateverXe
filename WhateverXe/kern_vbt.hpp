@@ -106,7 +106,8 @@ inline const uint8_t *panelEDID(const void *data,size_t size) {
 // Only identity is consumed here, never the firmware mode timing. Validate the
 // complete pointer layout, including the historical six-byte FP size hole.
 inline uint16_t panelMatches(const uint8_t *b,const uint8_t *ptr,size_t ptrSize,
-                             const uint8_t *data,size_t dataSize,const uint8_t *edid) {
+                             const uint8_t *data,size_t dataSize,const uint8_t *edid,bool &complete) {
+    complete=false;
     if(!edid || !data)return 0;
     size_t stride=66,fp=38;
     if(ptr) {
@@ -132,6 +133,7 @@ inline uint16_t panelMatches(const uint8_t *b,const uint8_t *ptr,size_t ptrSize,
         if(!memcmp(id,edid+8,10))exact|=1U<<n;
         else if(!memcmp(id,edid+8,8) && !u16(id+8))undated|=1U<<n;
     }
+    complete=true;
     return exact?exact:undated;
 }
 inline bool samePanelFacts(const Ports::Panel &a,const Ports::Panel &b) {
@@ -177,12 +179,12 @@ inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,c
     if(internal==PortCount)return;
     const auto requested=options[handle==0x80?1:0];
     if(requested>=16 && requested!=0xff)return;
-    // No blind profile-zero fallback. Missing identity is usable only if all
-    // profiles agree on every fact consumed by WEX. Ambiguous identity follows
-    // the same equivalence rule; UINT32_MAX reports that no index was selected.
-    uint16_t candidates=requested<16?uint16_t(1U<<requested):
-        identityDuplicate?0:panelMatches(b,ptr,ptrSize,data,dataSize,identity);
-    if(!candidates)candidates=0xffff;
+    // Only a complete PNP search can establish a miss. Keep the shared
+    // facts of equivalent profiles without claiming a particular index.
+    bool complete=false;
+    const uint16_t matches=requested<16?uint16_t(1U<<requested):
+        identityDuplicate?0:panelMatches(b,ptr,ptrSize,data,dataSize,identity,complete);
+    const uint16_t candidates=matches?matches:0xffff;
     bool found=false;unsigned count=0;
     for(unsigned type=0;type<16;++type)if(candidates&(1U<<type)) {
         Ports::Panel p;p.type=type;p.ddi=internal;
@@ -197,8 +199,14 @@ inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,c
             p.backlightType=backlight[113+type]&15;
             p.controller=backlight[113+type]>>4;p.backlightValid=true;
         }
-        if(found && !samePanelFacts(ports.panel,p)){ports.panel={};return;}
-        ports.panel=p;found=true;++count;
+        if(found && !samePanelFacts(ports.panel,p)) {
+            // i915's last resort is profile zero. On a miss the loop
+            // starts at zero; retain that first profile on disagreement.
+            if(!complete || matches)ports.panel={};
+            return;
+        }
+        if(!found)ports.panel=p;
+        found=true;++count;
     }
     if(count>1)ports.panel.type=UINT32_MAX;
 }

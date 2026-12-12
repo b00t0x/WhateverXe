@@ -30,6 +30,24 @@ int main(){
   auto wiring=display13Fixed(p,0x7b,Family::AlderLakeP);assert(wiring.panel==1 && wiring.hdmi==2 && wiring.ddc[1]==2);
   const uint32_t native[5]={};auto plan=PanelPower::select(p.panel,native,0,0,0);
   assert(plan.valid && plan.fields[0]==911 && plan.fields[1]==912 && plan.fields[2]==910 && plan.fields[3]==913 && plan.fields[4]==2);
+  // A complete lookup with no match can use profile 0. Missing or
+  // corrupt identity evidence must not turn into a successful lookup.
+  auto miss=f;miss.op[0x1c0c]^=1;miss.edidChecksum();
+  auto fallback=parseInput(miss);
+  assert(fallback.panel.valid && fallback.panel.type==0 && fallback.panel.pwmHz==200);
+  auto outputs=display13Fixed(fallback,0x7b,Family::AlderLakeP);
+  assert(outputs.panel==1 && outputs.hdmi==2 && outputs.ddc[1]==2);
+  // Equal leading profiles must not advance the fallback index.
+  auto prefix=miss;
+  for(unsigned n:{1U,2U}) {
+   memcpy(prefix.vbt.data()+f.edp+10*n,miss.vbt.data()+f.edp,10);
+   memcpy(prefix.vbt.data()+f.backlight+1+6*n,miss.vbt.data()+f.backlight+1,6);
+  }
+  auto first=parseInput(prefix);assert(first.panel.valid && first.panel.type==0);
+  auto duplicateData=miss;duplicateData.block(42,0);duplicateData.finish();
+  assert(!parseInput(duplicateData).panel.valid);
+  auto unsupported=miss;unsupported.vbt[f.backlight+113]=0x12;
+  assert(!display13Fixed(parseInput(unsupported),0x7b,Family::AlderLakeP).panel);
   // Explicit indices remain authoritative over an unrelated mailbox identity.
   auto explicitProfile=f;explicitProfile.vbt[f.options]=4;assert(parseInput(explicitProfile).panel.type==4);
   // LFP2 uses the second option byte, even with a single internal child.
@@ -48,6 +66,9 @@ int main(){
   // All-consumer equivalence is safe even when the index cannot be known.
   for(unsigned n=0;n<16;++n){memcpy(ambiguous.vbt.data()+f.edp+10*n,f.vbt.data()+f.edp+90,10);memcpy(ambiguous.vbt.data()+f.backlight+1+6*n,f.vbt.data()+f.backlight+55,6);}
   auto equivalent=parseInput(ambiguous);assert(equivalent.panel.valid && equivalent.panel.type==UINT32_MAX && equivalent.panel.pwmHz==209);
+  ambiguous.op=miss.op;
+  auto common=parseInput(ambiguous);
+  assert(common.panel.valid && common.panel.type==UINT32_MAX && common.panel.pwmHz==209);
   ambiguous.op[0x1c00]=0;assert(parseInput(ambiguous).panel.valid);
   for(unsigned off:{0U,8U,20U,126U,127U}){auto bad=f;bad.op[0x1c04+off]^=1;assert(!parseInput(bad).panel.valid && parseInput(bad).hdmi(3).hdmi==2);}
   for(unsigned blocks:{0U,2U,3U}){auto bad=f;bad.op[0x1c00]=blocks;assert(!parseInput(bad).panel.valid);}
