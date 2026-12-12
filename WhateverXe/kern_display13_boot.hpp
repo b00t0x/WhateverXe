@@ -126,6 +126,10 @@ template<class IO> UnusedTCResult releaseUnusedTC(IO &io,const AlderLakeN::Displ
     return unusedTC<TCPhase::Release>(io,boot,admitted,w,dsi);
 }
 
+// TC release requires an idle DP transport. stopBuffer clears Enable
+// only for a DP source, so TMDS must already satisfy this condition.
+inline bool tcTransportIdle(uint32_t control) {return !(control&0x80000000U);}
+
 // Caller-owned storage keeps snapshots and per-port witnesses off the nested
 // kernel bootstrap stack. The input remains live until the last peer check.
 struct NormalizeScratch {
@@ -176,6 +180,8 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         if(panel && (p!=0 || !AlderLakeN::comboBootAUXReady(boot,port)))return r;
         const bool dp=((trans>>24)&7)==2;
         if(port>=3) {
+            if(p && !dp && (!AlderLakeN::value(boot,0x60540+bank,transport[p]) ||
+                            !tcTransportIdle(transport[p])))return r;
             // Mode 4 electrical state alone cannot authorize a retained
             // DP-alt connector: native start still requires DPAltBoot13.
             if(w.panel && !p && (w.typeC&(1U<<port)))return r;
@@ -378,7 +384,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
                 bool quiescent(unsigned d) {
                     const auto bank=boot.pipe*0x1000;
                     return d==boot.port.ddi && !(read(0x70008+bank)&0xC0000000U) &&
-                        !(read(0x60400+bank)&0x80000000U) && !(read(0x60540+bank)&0x80000000U) &&
+                        !(read(0x60400+bank)&0x80000000U) && tcTransportIdle(read(0x60540+bank)) &&
                         !(read(0x46140+4*boot.pipe)&0xF0000000U) &&
                         (read(boot.port.buffer)&0x80000080U)==0x80;
                 }

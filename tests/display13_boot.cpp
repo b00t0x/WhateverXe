@@ -409,9 +409,9 @@ static void panelAndExternalGOP() {
         for(unsigned i=0;i<control.writes.size();++i)
             assert(control.writes[i].offset==withPanel.writes[i].offset && control.writes[i].value==withPanel.writes[i].value);
     }
-    const auto setupPanel=[](IO &io,unsigned panel,unsigned count) {
-        const unsigned outputs[]={panel,1-panel,3};
-        auto w=multiGOP(io,outputs,count,8);
+    const auto setupPanel=[](IO &io,unsigned panel,unsigned count,bool tcHDMI=false) {
+        const unsigned outputs[]={panel,tcHDMI && count==2 ? 3U : 1-panel,3};
+        auto w=multiGOP(io,outputs,count,tcHDMI?0:8);
         w.panel=1U<<panel;w.hdmi&=~w.panel;w.ddc[panel]=0;
         dp(io,0,panel,4,true);io.regs[0x60540]|=64; // eDP alternate scrambler reset
         io.regs[0xC7200]=0x80000008;io.regs[0xC7204]=5;
@@ -437,6 +437,28 @@ static void panelAndExternalGOP() {
         assert(AlderLakeN::holdDPBootAUX(io,source,bridge,link,panel,true).status==Status::Complete);
         assert(link.bootPending && link.port==panel && link.lease.owner==&bridge.state);
     };
+    // Releasing a secondary must not require the retained TC HDMI
+    // transport to be idle or change its control word.
+    {
+        IO io;const unsigned ports[]={3,1};
+        auto w=multiGOP(io,ports,2,0);
+        io.regs[0x60540]=0x80000300;
+        auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        assert(r.status==Display13Boot::Status::Complete && r.after==1 && io.regs[0x60540]==0x80000300);
+    }
+    // An enabled transport on the last TC HDMI peer cannot be retired
+    // by the TMDS sequence. Do not even start parking earlier peers.
+    for(unsigned panel:{0U,1U})for(unsigned count:{2U,3U})for(bool enabled:{false,true}) {
+        IO io;auto w=setupPanel(io,panel,count,true);
+        auto tp=0x60540+0x1000*(count-1);
+        io.regs[tp]=enabled?0x80000300U:0x300U;
+        auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        if(enabled)assert(r.status!=Display13Boot::Status::Complete && io.writes.empty());
+        else {
+            assert(r.status==Display13Boot::Status::Complete && r.after==1 && io.regs[tp]==0x300U);
+            adopt(io,panel,w);
+        }
+    }
     // Exercise both sides of the first write. Port 3 is wired but not
     // driving a GOP. Its ownership is released only after HDMI stops.
     enum class Condition {Idle, MissingRequest, ExtraWell, BusyAUX, LivePLL, Drift};
