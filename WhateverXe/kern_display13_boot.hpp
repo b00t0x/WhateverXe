@@ -46,6 +46,17 @@ template<class IO> AlderLakeN::LinearResult prepareLinear(IO &io,const AlderLake
     return reinitializeLinear(io,boot,true,ddi,protocol,tc);
 }
 enum class Status : uint32_t {Unavailable,Complete,Topology,Readback,Timeout,PeerChanged,AuxBusy};
+// The AUX command is live state, independent of the DDI buffer snapshot.
+// Use the physical AUX well, and never access an unpowered controller.
+template<class IO> Status tcAUXStatus(IO &io,const Display13TC::Port &port,uint32_t power) {
+    if(io.read(0x45444)!=power)return Status::PeerChanged;
+    if(!(power&(1U<<(2*port.ddi))))return Status::Complete;
+    uint32_t reg=0;
+    if(!Display13TC::Aux::control(port.tc,reg) || !io.readable(reg))return Status::Topology;
+    const auto command=io.read(reg);
+    if(command==UINT32_MAX)return Status::Topology;
+    return command&Display13TC::Aux::Busy ? Status::AuxBusy : Status::Complete;
+}
 struct Result {
     uint32_t version {1};Status status {Status::Unavailable};
     uint32_t stage {},writes {},before {},after {},lastReg {},expected {},observed {},framesBefore {},framesAfter {};
@@ -101,18 +112,13 @@ template<TCPhase phase,class IO> UnusedTCResult unusedTC(IO &io,const AlderLakeN
            !Display13TC::Port::modeMatches(r.ready,(w.typeC&(1U<<d))?3:4) ||
            r.clock==UINT32_MAX || (r.clock&0xF0000000U) || r.pll==UINT32_MAX || (r.pll&0xCC000000U) ||
            r.gate==UINT32_MAX)return r;
-        if(auxPower&(1U<<(2*d))) {
-            uint32_t aux=0;
-            if(!Display13TC::Aux::control(port.tc,aux) || !io.readable(aux))return r;
-            const auto command=io.read(aux);
-            if(command==UINT32_MAX)return r;
-            if(command&Display13TC::Aux::Busy) {
-                if(phase==TCPhase::Preflight)r.status=Status::AuxBusy;
-                return r;
-            }
-        }
         if(!stable() || io.read(port.buffer)!=r.buffer || io.read(port.ready)!=r.ready ||
            io.read(port.clock)!=r.clock || io.read(port.pll)!=r.pll) {r.status=Status::PeerChanged;return r;}
+        const auto aux=tcAUXStatus(io,port,auxPower);
+        if(aux!=Status::Complete) {
+            if(phase==TCPhase::Preflight)r.status=aux;
+            return r;
+        }
         if(phase==TCPhase::Preflight)continue;
         // Some firmware leaves only the unused mux gate open. With no
         // route, clock source, running PLL or buffer, close that gate before
@@ -121,6 +127,7 @@ template<TCPhase phase,class IO> UnusedTCResult unusedTC(IO &io,const AlderLakeN
         if(!(r.gate&bit)) {
             io.write(Display13TC::Clock::Gate,r.gate|bit);++r.writes;gated|=bit;
             if(io.read(Display13TC::Clock::Gate)!=(r.gate|bit) || !stable()) {r.status=Status::Readback;return r;}
+            if(tcAUXStatus(io,port,auxPower)!=Status::Complete){r.status=Status::PeerChanged;return r;}
         }
         io.write(port.buffer,r.buffer&~64U);++r.writes;
         if(io.read(port.buffer)!=(r.buffer&~64U) || !stable() || io.read(port.clock)!=r.clock ||
@@ -219,11 +226,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
                !tc[p].valid())
                 tc[p]=Display13TC::Boot::capture(io,true,port,p,false,3);
             if(!tc[p].valid() || tc[p].power!=power || tc[p].ddiPower!=ddiPower)return r;
-            // A powered AUX controller must be idle before its PHY can be
-            // returned. An unpowered controller cannot have an active command.
-            const auto aux=0x64310+0x100*(port-3);
-            if((auxPower&(1U<<(2*port))) &&
-               (!io.readable(aux) || (io.read(aux)&0x80000000U)))return r;
+            if(tcAUXStatus(io,tc[p].port,auxPower)!=Status::Complete)return r;
         }
         if(dp) {
             if(!AlderLakeN::dpSource(boot,p,port,port>=3?&tc[p]:nullptr,panel))return r;
@@ -303,6 +306,15 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     const auto unused=checkUnused();
     if(unused!=Status::Complete){r.status=unused;return r;}
     uint32_t parked=0,current=0,stoppingTC=0;
+    // Routed secondaries are deliberately absent from unusedTC. Recheck
+    // all pending stops after the GGTT walk, including the last pipe before
+    // touching the first. The same guard covers frame waits and TCIO writes
+    // through the ownership handoff. A retained primary is not being stopped.
+    const auto retiringIdle=[&] {
+        for(unsigned p=1;p<3;++p)if((active&~parked&(1U<<p)) && ports[p]>=3 &&
+            tcAUXStatus(io,tc[p].port,auxPower)!=Status::Complete)return false;
+        return true;
+    };
     const auto peer=[&] {
         // These are borrowed firmware requests. Keep them unchanged, including
         // the stopped output's requests; native leases own subsequent changes.
@@ -334,7 +346,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
             else if(io.read(tc[p].port.ready)!=tc[p].ready || io.read(tc[p].port.clock)!=tc[p].clock ||
                     io.read(tc[p].port.pll)!=tc[p].pll)return false;
         }
-        return true;
+        return retiringIdle();
     };
     const auto write=[&](uint32_t reg,uint32_t value) {
         io.write(reg,value);++r.writes;
@@ -352,6 +364,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         AlderLakeN::value(boot,0x70180+bank,plane);AlderLakeN::value(boot,0x7019C+bank,surface);
         AlderLakeN::value(boot,0x70008+bank,conf);AlderLakeN::value(boot,0x60400+bank,trans);buf=io.read(bufReg);
         r.stage=1;r.framesBefore=io.read(0x70040+bank);
+        if(!retiringIdle()){r.status=Status::PeerChanged;return r;}
         write(0x70180+bank,plane&~0x80000000U);write(0x7019C+bank,surface);
         if(!XELPGOP::poll(io,peer,[&](uint32_t v){return uint32_t(v-r.framesBefore)>=2 && uint32_t(v-r.framesBefore)<0x10000000U;},
             0x70040+bank,r.framesAfter,r.status,Status::PeerChanged,false))return r;

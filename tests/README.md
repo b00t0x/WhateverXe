@@ -514,6 +514,11 @@ frame drain. Require the same writes as idle, no writes before completion,
 a bounded timeout and no AUX reads after power loss. Recheck
 the idle port after the GGTT walk and again after parking in case an
 AUX command has started.
+For a routed TC HDMI, fixed DP or Mode 3 DP secondary, start AUX during
+the GGTT walk, while draining frames or as the PLL shuts down. With a
+busy last port, even the first secondary must remain untouched before
+the first write. A command starting later must preserve PHY ownership.
+Check the same handoff boundary when gating an unused TC port.
 A TC HDMI peer with DP transport still enabled must prevent all stops,
 even in the last slot. Retain the primary and exercise the DP shutdown sequence.
 Run accepted links through NativeBridge and holdDPBootAUX

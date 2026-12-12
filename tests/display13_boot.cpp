@@ -339,6 +339,24 @@ static void unusedTCBoot() {
         io.regs[0x45444]|=3U<<6;
         return w;
     };
+    // An unused TC port can also start an AUX command while the inherited
+    // clock gate closes. Do not clear PHY ownership after that transition.
+    struct GateIO : IO {
+        bool busyOnGate {};
+        void write(uint32_t reg,uint32_t v) {
+            IO::write(reg,v);
+            if(busyOnGate && reg==Display13TC::Clock::Gate)regs[0x64310]=1U<<31;
+        }
+    };
+    for(bool busy:{false,true}) {
+        GateIO t;auto wiring=setup(t);
+        t.regs[Display13TC::Clock::Gate]&=~Display13TC::Clock::gateBit(0);
+        t.busyOnGate=busy;
+        auto result=Display13Boot::releaseUnusedTC(t,AlderLakeN::readDisplay(t,true),true,wiring);
+        if(busy)assert(result.status!=Display13Boot::Status::Complete && !result.cleared &&
+                       (t.regs[0x64300]&64) && t.writes.size()==1);
+        else assert(result.status==Display13Boot::Status::Complete && result.cleared==8);
+    }
     IO io;auto w=setup(io);const auto before=io.regs;
     auto r=Display13Boot::releaseUnusedTC(io,AlderLakeN::readDisplay(io,true),true,w);
     assert(r.status==Display13Boot::Status::Complete && r.cleared==8 && r.writes==1 && io.regs[0x64300]==0x80);
@@ -501,6 +519,42 @@ static void panelAndExternalGOP() {
         else {
             assert(r.status==Display13Boot::Status::Complete && r.after==1 && io.regs[tp]==0x300U);
             adopt(io,panel,w);
+        }
+    }
+    // Firmware can start another AUX transaction after the link snapshot.
+    // The AUX engine belongs to the physical DDI, not the retiring pipe.
+    enum class Start {Idle, Walk, Drain, Clock};
+    struct Routed : IO {
+        Start start {};
+        void busy(Start at) {if(start==at)regs[0x64310]=1U<<31;}
+        uint64_t readPTE(uint32_t reg) {
+            if(pteReads==127)busy(Start::Walk);
+            return IO::readPTE(reg);
+        }
+        void delay() {IO::delay();busy(Start::Drain);}
+        void write(uint32_t reg,uint32_t v) {
+            IO::write(reg,v);
+            if(reg==0x46038)busy(Start::Clock);
+        }
+    };
+    for(unsigned panel:{0U,1U})for(unsigned count:{2U,3U})
+    for(unsigned mode:{0U,4U,3U})for(auto start:{Start::Idle,Start::Walk,Start::Drain,Start::Clock}) {
+        Routed io;io.start=start;
+        auto w=setupPanel(io,panel,count,true);
+        if(mode) {
+            w.hdmi&=~8U;w.ddc[3]=0;w.dp=8;
+            dp(io,count-1,3,4,true);io.regs[0x64300]|=64;
+            if(mode==3){w.typeC=8;io.regs[0x161500]=0x1d;}
+        }
+        const auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        if(start==Start::Idle) {
+            assert(r.status==Display13Boot::Status::Complete && r.after==1 && !(io.regs[0x64300]&64));
+            adopt(io,panel,w);
+        } else {
+            assert(io.regs[0x64310]>>31);
+            assert(r.status!=Display13Boot::Status::Complete && (io.regs[0x64300]&64));
+            if(start==Start::Walk)assert(io.writes.empty());
+            for(auto x:io.writes)if(x.offset==0x64300)assert(x.value&64);
         }
     }
     // Exercise both sides of the first write. Port 3 is wired but not
