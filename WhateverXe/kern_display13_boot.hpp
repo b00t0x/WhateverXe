@@ -57,12 +57,14 @@ struct UnusedTCResult {
     uint32_t version {1};Status status {Status::Unavailable};
     uint32_t cleared {},writes {},ddi {},buffer {},ready {},clock {},pll {},gate {};
 };
-template<class IO> UnusedTCResult releaseUnusedTC(IO &io,const AlderLakeN::DisplayReadout &boot,
-                                                bool admitted,const Display13HDMIWiring &w,const XELP::DSI::Readout *dsi=nullptr) {
+enum class TCPhase {Preflight,Release};
+template<TCPhase phase,class IO> UnusedTCResult unusedTC(IO &io,const AlderLakeN::DisplayReadout &boot,
+    bool admitted,const Display13HDMIWiring &w,const XELP::DSI::Readout *dsi) {
     UnusedTCResult r;
     if(!admitted)return r;
     r.status=Status::Topology;
-    if((w.dsi && !dsi) || boot.status!=AlderLakeN::ReadoutStatus::Complete || boot.activePipes!=(dsi?0U:1U) ||
+    if((w.dsi && !dsi) || boot.status!=AlderLakeN::ReadoutStatus::Complete ||
+       (phase==TCPhase::Release && boot.activePipes!=(dsi?0U:1U)) ||
        (dsi && (w.dsi!=1 || dsi->identity.pipe!=0 || !XELP::DSI::sourceUnchanged(io,*dsi))) ||
        !(boot.poweredPipes&1) || !Display13FBTopology::multiOutputWiring(w))return r;
     uint32_t power=0,auxPower=0;
@@ -102,6 +104,7 @@ template<class IO> UnusedTCResult releaseUnusedTC(IO &io,const AlderLakeN::Displ
            ((auxPower&(1U<<(2*d))) && (!io.readable(aux) || (io.read(aux)&0x80000000U))))return r;
         if(!stable() || io.read(port.buffer)!=r.buffer || io.read(port.ready)!=r.ready ||
            io.read(port.clock)!=r.clock || io.read(port.pll)!=r.pll) {r.status=Status::PeerChanged;return r;}
+        if(phase==TCPhase::Preflight)continue;
         // Some firmware leaves only the unused mux gate open. With no
         // route, clock source, running PLL or buffer, close that gate before
         // returning ownership. Preserve every peer selector/gate bit.
@@ -116,6 +119,11 @@ template<class IO> UnusedTCResult releaseUnusedTC(IO &io,const AlderLakeN::Displ
         r.cleared|=1U<<d;
     }
     r.status=Status::Complete;return r;
+}
+
+template<class IO> UnusedTCResult releaseUnusedTC(IO &io,const AlderLakeN::DisplayReadout &boot,
+    bool admitted,const Display13HDMIWiring &w,const XELP::DSI::Readout *dsi=nullptr) {
+    return unusedTC<TCPhase::Release>(io,boot,admitted,w,dsi);
 }
 
 // Caller-owned storage keeps snapshots and per-port witnesses off the nested
@@ -138,7 +146,8 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     auto &tc=scratch.tc;
     for(auto &port:tc)port={};
     uint32_t power=0,ddiPower=0,auxPower=0,gate=0;
-    if(!AlderLakeN::value(boot,0x45404,power) || !AlderLakeN::value(boot,0x45454,ddiPower) ||
+    if(!AlderLakeN::value(boot,0x45404,power) || !Display13FBIRQ::consumerWellsReady(power) ||
+       !AlderLakeN::value(boot,0x45454,ddiPower) ||
        !AlderLakeN::value(boot,0x45444,auxPower) ||
        !AlderLakeN::value(boot,Display13TC::Clock::Gate,gate))return r;
     // Every active firmware pipe must be a distinct selected linear GOP.
@@ -218,7 +227,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     // surface, including an external primary with the panel inactive.
     if(w.panel) {
         uint32_t surface=0,chicken=0,arb=0;
-        if((power&5)!=5 || io.read(0x45404)!=power ||
+        if(io.read(0x45404)!=power ||
            !AlderLakeN::value(boot,0x42084,chicken) || !AlderLakeN::value(boot,0x70028,arb) ||
            !AlderLakeN::value(boot,0x7019C,surface) || !memory.range(surface,AlderLakeN::ScanoutBytes,true))return r;
         for(unsigned i=0;i<memory.bytes/4096;++i)
@@ -249,6 +258,11 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         for(unsigned i=0;i<regCount;++i)if(io.read(panelRegs[i])!=saved[i])return false;
         return true;
     };
+    // Routed ports are covered by the GOP witnesses above. Check every
+    // unrouted port before the first stop, then repeat against the fresh
+    // post-stop snapshot at release. No ownership is cached across phases.
+    auto unused=unusedTC<TCPhase::Preflight>(io,boot,true,w,dsi);
+    if(unused.status!=Status::Complete){r.status=unused.status;return r;}
     if(!panelStable()){r.status=Status::Readback;return r;}
     for(unsigned i=0;i<boot.count;++i) {
         const auto pair=boot.registers[i];

@@ -506,7 +506,11 @@ present. It also models a retained eDP on either Combo port with external
 peers, including a TC link with Mode 3 ownership. Inject an invalid last
 pipe, changed PPS/PWM, invalid backing or a secondary panel. With the
 other Combo AUX on, a missing panel AUX status must leave all peers
-untouched. Run accepted links through NativeBridge and holdDPBootAUX
+untouched. Keep the write history from dual-GOP entry through idle TC
+release. Reject missing PW1 ownership, an unexpected fourth well, and
+busy AUX or a live PLL on an unused port before HDMI shutdown. Recheck
+the idle port after parking in case an AUX command has started.
+Run accepted links through NativeBridge and holdDPBootAUX
 with and without an inherited AUX request. The MMIO
 fixture models frame progress and hardware acknowledgements. Physical
 link survival and a subsequent lid-open are hardware checks.

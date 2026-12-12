@@ -409,20 +409,12 @@ static void panelAndExternalGOP() {
         for(unsigned i=0;i<control.writes.size();++i)
             assert(control.writes[i].offset==withPanel.writes[i].offset && control.writes[i].value==withPanel.writes[i].value);
     }
-    for(unsigned panel:{0U,1U})for(unsigned fault=0;fault<18;++fault) {
-        IO io;
+    const auto setupPanel=[](IO &io,unsigned panel,unsigned count) {
         const unsigned outputs[]={panel,1-panel,3};
-        auto w=multiGOP(io,outputs,3,8);
+        auto w=multiGOP(io,outputs,count,8);
         w.panel=1U<<panel;w.hdmi&=~w.panel;w.ddc[panel]=0;
         dp(io,0,panel,4,true);io.regs[0x60540]|=64; // eDP alternate scrambler reset
         io.regs[0xC7200]=0x80000008;io.regs[0xC7204]=5;
-        if(fault==1)io.regs[0xC7200]|=1U<<28;
-        if(fault==2)io.badPTE=0x800008;
-        if(fault==3)io.regs[0x62400]=0xffffffff;
-        if(fault==4)io.changeRegister=0xC8254;
-        if(fault==5)io.regs[0x60404]=8; // No independent sync proof.
-        if(fault==6)io.regs[0x62400]=io.regs[0x61400];
-        if(fault==7)io.regs[0x72780]=0x80000000;
         // Supply a live Combo PLL independently of the TC peer's clock.
         const auto pll=1-panel;
         io.regs[0x164280]=(io.regs[0x164280]&~0xC0FU)|(pll<<(2*panel))|(panel<<(2*(1-panel)));
@@ -431,8 +423,60 @@ static void panelAndExternalGOP() {
         io.regs[0x164288+8*pll]=(2U<<2)|(1U<<6);
         // Power is indexed by physical DDI, even when the panel owns pipe A.
         io.regs[0x45454]|=15;
-        const auto aux=fault==15?0U:fault==16?2U:fault==17?1U:3U;
-        io.regs[0x45444]|=(aux<<(2*panel))|(3U<<(2*(1-panel)));
+        io.regs[0x45444]|=15;
+        return w;
+    };
+    const auto adopt=[](IO &io,unsigned panel,const Display13OutputWiring &w) {
+        using namespace Display13Power;
+        const auto source=AlderLakeN::readDisplay(io,true);
+        io.pteReads=0;
+        assert(Display13Boot::reservedPrefix(io,source,true,panel,memory,nullptr,AlderLakeN::GOPProtocol::EDP));
+        NativeBridge bridge;
+        MainLinkAUX link;
+        assert(bridge.begin(io,panel,w.selected()).status==Status::Complete);
+        assert(AlderLakeN::holdDPBootAUX(io,source,bridge,link,panel,true).status==Status::Complete);
+        assert(link.bootPending && link.port==panel && link.lease.owner==&bridge.state);
+    };
+    // Exercise both sides of the first write. Port 3 is wired but not
+    // driving a GOP. Its ownership is released only after HDMI stops.
+    enum class Condition {Idle, MissingRequest, ExtraWell, BusyAUX, LivePLL, Drift};
+    for(unsigned panel:{0U,1U})for(auto state:{Condition::Idle,Condition::MissingRequest,
+        Condition::ExtraWell,Condition::BusyAUX,Condition::LivePLL,Condition::Drift}) {
+        IO io;auto w=setupPanel(io,panel,2);
+        io.regs[0x64300]=0xC0;io.regs[0x161500]=0xC;
+        io.regs[0x45444]|=3U<<6;
+        if(state==Condition::MissingRequest)io.regs[0x45404]&=~2U;
+        if(state==Condition::ExtraWell)io.regs[0x45404]|=1U<<16;
+        if(state==Condition::BusyAUX)io.regs[0x64310]=0x80000000;
+        if(state==Condition::LivePLL)io.regs[0x46038]=0xCC000000;
+        auto result=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        if(state!=Condition::Idle && state!=Condition::Drift) {
+            assert(result.status!=Display13Boot::Status::Complete && io.writes.empty());
+            continue;
+        }
+        assert(result.status==Display13Boot::Status::Complete && result.after==1 && !io.writes.empty());
+        for(auto x:io.writes)assert(x.offset!=0x64300 && x.offset!=Display13TC::Clock::Gate);
+        const auto parked=io.writes.size();
+        if(state==Condition::Drift)io.regs[0x64310]=0x80000000;
+        auto unused=Display13Boot::releaseUnusedTC(io,AlderLakeN::readDisplay(io,true),true,w);
+        if(state==Condition::Drift) {
+            assert(unused.status!=Display13Boot::Status::Complete && io.writes.size()==parked);
+            continue;
+        }
+        assert(unused.status==Display13Boot::Status::Complete && unused.cleared==8 && io.regs[0x64300]==0x80);
+        adopt(io,panel,w);
+    }
+    for(unsigned panel:{0U,1U})for(unsigned fault=0;fault<18;++fault) {
+        IO io;auto w=setupPanel(io,panel,3);
+        const auto pll=1-panel;
+        if(fault>=15)io.regs[0x45444]&=~((fault==15?3U:fault==16?1U:2U)<<(2*panel));
+        if(fault==1)io.regs[0xC7200]|=1U<<28;
+        if(fault==2)io.badPTE=0x800008;
+        if(fault==3)io.regs[0x62400]=0xffffffff;
+        if(fault==4)io.changeRegister=0xC8254;
+        if(fault==5)io.regs[0x60404]=8; // No independent sync proof.
+        if(fault==6)io.regs[0x62400]=io.regs[0x61400];
+        if(fault==7)io.regs[0x72780]=0x80000000;
         if(fault==11)io.regs[0x164280]|=1U<<(10+panel);
         if(fault==12)io.regs[0x46010+4*pll]&=~(1U<<30);
         if(fault==13)io.changeRegister=0x46010+4*pll;
@@ -448,13 +492,7 @@ static void panelAndExternalGOP() {
             for(auto reg:{0x60400U,0x60540U,0x64000U+panel*256,0x46140U,0x70180U,0xC7204U})
                 assert(io.regs.at(reg)==before.at(reg));
             for(auto write:io.writes)assert(write.offset<0xC7200 || write.offset>0xC8258);
-            using namespace Display13Power;
-            NativeBridge bridge;
-            MainLinkAUX link;
-            assert(bridge.begin(io,panel,w.selected()).status==Status::Complete);
-            const auto source=AlderLakeN::readDisplay(io,true);
-            assert(AlderLakeN::holdDPBootAUX(io,source,bridge,link,panel,true).status==Status::Complete);
-            assert(link.bootPending && link.port==panel && link.lease.owner==&bridge.state);
+            adopt(io,panel,w);
         } else if(fault==4 || fault==13 || fault==14)assert(r.status==Display13Boot::Status::PeerChanged && io.writes.size()==2);
         else assert(r.status!=Display13Boot::Status::Complete && io.writes.empty());
     }

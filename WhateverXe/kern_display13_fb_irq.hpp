@@ -356,12 +356,17 @@ inline uint32_t portPowerDomains() {
     for(unsigned p=0;p<7;++p)domains|=Display13Power::ddiDomain(p)|(p>=3?Display13Power::auxDomain(p):0);
     return domains;
 }
+// Stop verification needs PW1 state and request, with no fourth pipe.
+// A firmware handoff can check this before disabling any consumer.
+inline bool consumerWellsReady(uint32_t wells) {
+    return wells!=UINT32_MAX && (wells&3)==3 && !(wells&(3U<<16));
+}
 // PLL bypass transitions retain pending interrupt status. Unlike physical
 // well release, they only need stopped consumers while the master is masked.
 template<class IO> bool consumersStopped(IO &io,uint32_t pipes,const Display13Transcoder::Bindings &transcoders={}) {
     if(!transcoders.valid())return false;
     const auto wells=io.read(Driver);
-    if(wells==UINT32_MAX || (wells&3)!=3 || (wells&(3U<<16)))return false;
+    if(!consumerWellsReady(wells))return false;
     if(transcoders.dsi0Pipe<3 && (pipes&(1U<<transcoders.dsi0Pipe)) && !powered(wells,transcoders.dsi0Pipe))return false;
     for(unsigned p=0;p<3;++p)if((pipes&(1U<<p)) && powered(wells,p)) {
         const auto conf=Display13Transcoder::control(io,p,transcoders),cursor=io.read(0x70080+0x1000*p);
