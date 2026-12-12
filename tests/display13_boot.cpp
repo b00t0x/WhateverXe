@@ -523,13 +523,17 @@ static void panelAndExternalGOP() {
     }
     // Firmware can start another AUX transaction after the link snapshot.
     // The AUX engine belongs to the physical DDI, not the retiring pipe.
-    enum class Start {Idle, Walk, Drain, Clock};
+    enum class Start {Idle, Walk, Drain, Clock, Owner};
     struct Routed : IO {
         Start start {};
         void busy(Start at) {if(start==at)regs[0x64310]=1U<<31;}
         uint64_t readPTE(uint32_t reg) {
             if(pteReads==127)busy(Start::Walk);
             return IO::readPTE(reg);
+        }
+        uint32_t read(uint32_t reg) {
+            if(reg==0x64300 && !regs[0x46038] && (regs[reg]&64))busy(Start::Owner);
+            return IO::read(reg);
         }
         void delay() {IO::delay();busy(Start::Drain);}
         void write(uint32_t reg,uint32_t v) {
@@ -538,7 +542,7 @@ static void panelAndExternalGOP() {
         }
     };
     for(unsigned panel:{0U,1U})for(unsigned count:{2U,3U})
-    for(unsigned mode:{0U,4U,3U})for(auto start:{Start::Idle,Start::Walk,Start::Drain,Start::Clock}) {
+    for(unsigned mode:{0U,4U,3U})for(auto start:{Start::Idle,Start::Walk,Start::Drain,Start::Clock,Start::Owner}) {
         Routed io;io.start=start;
         auto w=setupPanel(io,panel,count,true);
         if(mode) {
@@ -556,6 +560,43 @@ static void panelAndExternalGOP() {
             if(start==Start::Walk)assert(io.writes.empty());
             for(auto x:io.writes)if(x.offset==0x64300)assert(x.value&64);
         }
+    }
+    // Arm the current port on each possible read of its peer after PLL
+    // shutdown. Sweep the window instead of relying on a fixed read count.
+    struct PairIO : IO {
+        unsigned inject{},samples{};
+        bool triggered{},afterRelease{};
+        void write(uint32_t reg,uint32_t value) {
+            IO::write(reg,value);
+            if(afterRelease && reg==0x64400 && !(value&64)) {
+                regs[0x64410]=1U<<31;
+                triggered=true;
+            }
+        }
+        uint32_t read(uint32_t reg) {
+            if(reg==0x64610 && !regs[0x46040] && (regs[0x64400]&64) && ++samples==inject) {
+                regs[0x64410]=1U<<31;
+                triggered=true;
+            }
+            return IO::read(reg);
+        }
+    };
+    for(bool panel:{false,true})for(unsigned n=0;;++n) {
+        PairIO io;io.inject=n;io.afterRelease=!n;
+        const unsigned ports[]={1,4,6};
+        auto w=multiGOP(io,ports,3,1U<<6);
+        if(panel)w.panel=1;
+        auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        if(io.afterRelease) {
+            assert(io.triggered && r.status==Display13Boot::Status::Complete && r.after==1);
+            continue;
+        }
+        if(!io.triggered) {
+            assert(r.status==Display13Boot::Status::Complete && r.after==1);
+            break;
+        }
+        assert(r.status!=Display13Boot::Status::Complete && (io.regs[0x64400]&64));
+        for(auto x:io.writes)if(x.offset==0x64400)assert(x.value&64);
     }
     // Exercise both sides of the first write. Port 3 is wired but not
     // driving a GOP. Its ownership is released only after HDMI stops.

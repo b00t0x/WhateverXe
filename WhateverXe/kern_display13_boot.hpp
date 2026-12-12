@@ -306,15 +306,9 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     const auto unused=checkUnused();
     if(unused!=Status::Complete){r.status=unused;return r;}
     uint32_t parked=0,current=0,stoppingTC=0;
-    // Routed secondaries are deliberately absent from unusedTC. Recheck
-    // all pending stops after the GGTT walk, including the last pipe before
-    // touching the first. The same guard covers frame waits and TCIO writes
-    // through the ownership handoff. A retained primary is not being stopped.
-    const auto retiringIdle=[&] {
-        for(unsigned p=1;p<3;++p)if((active&~parked&(1U<<p)) && ports[p]>=3 &&
-            tcAUXStatus(io,tc[p].port,auxPower)!=Status::Complete)return false;
-        return true;
-    };
+    // UnusedTC excludes routed ports. Revalidate every pending secondary
+    // before the first stop, then guard just the PHY being retired. A new
+    // AUX user after ownership returns cannot veto a later pipe's teardown.
     const auto peer=[&] {
         // These are borrowed firmware requests. Keep them unchanged, including
         // the stopped output's requests; native leases own subsequent changes.
@@ -346,7 +340,9 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
             else if(io.read(tc[p].port.ready)!=tc[p].ready || io.read(tc[p].port.clock)!=tc[p].clock ||
                     io.read(tc[p].port.pll)!=tc[p].pll)return false;
         }
-        return retiringIdle();
+        // TCIO checks the PHY/PLL writes itself once the pipe has stopped.
+        return current>=3 || ports[current]<3 || (stoppingTC&(1U<<current)) ||
+            tcAUXStatus(io,tc[current].port,auxPower)==Status::Complete;
     };
     const auto write=[&](uint32_t reg,uint32_t value) {
         io.write(reg,value);++r.writes;
@@ -364,7 +360,9 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         AlderLakeN::value(boot,0x70180+bank,plane);AlderLakeN::value(boot,0x7019C+bank,surface);
         AlderLakeN::value(boot,0x70008+bank,conf);AlderLakeN::value(boot,0x60400+bank,trans);buf=io.read(bufReg);
         r.stage=1;r.framesBefore=io.read(0x70040+bank);
-        if(!retiringIdle()){r.status=Status::PeerChanged;return r;}
+        // Stop B then C. Read the current AUX last before changing hardware.
+        for(unsigned q=2;q>=p;--q)if((active&(1U<<q)) && ports[q]>=3 &&
+            tcAUXStatus(io,tc[q].port,auxPower)!=Status::Complete){r.status=Status::PeerChanged;return r;}
         write(0x70180+bank,plane&~0x80000000U);write(0x7019C+bank,surface);
         if(!XELPGOP::poll(io,peer,[&](uint32_t v){return uint32_t(v-r.framesBefore)>=2 && uint32_t(v-r.framesBefore)<0x10000000U;},
             0x70040+bank,r.framesAfter,r.status,Status::PeerChanged,false))return r;
@@ -399,7 +397,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
             stoppingTC|=1U<<p;
             struct TCIO {
                 IO &io;const Display13TC::Boot &boot;Result &result;
-                decltype(peer) &peers;decltype(write) &store;
+                decltype(peer) &peers;decltype(write) &store;uint32_t auxPower;
                 Display13TC::Ownership ownership {};
                 bool readable(uint32_t reg){return io.readable(reg);}
                 uint32_t read(uint32_t reg) {
@@ -407,7 +405,11 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
                     const auto v=io.read(reg);result.lastReg=reg;result.observed=v;return v;
                 }
                 void write(uint32_t reg,uint32_t value) {
-                    if(!peers()){result.status=Status::PeerChanged;return;}store(reg,value);
+                    // No intervening peer MMIO after the target AUX check.
+                    if(!peers() || tcAUXStatus(io,boot.port,auxPower)!=Status::Complete) {
+                        result.status=Status::PeerChanged;return;
+                    }
+                    store(reg,value);
                 }
                 // Early bootstrap is serialized, before native clock clients
                 // and IRQ handlers exist. Preserve other ports' gate bits.
@@ -434,7 +436,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
                         !(read(boot.port.pll)&0xCC000000U) && !(read(boot.port.clock)&0xF0000000U) &&
                         (read(Display13TC::Clock::Gate)&Display13TC::Clock::gateBit(boot.port.tc));
                 }
-            } access{io,tc[p],r,peer,write};
+            } access{io,tc[p],r,peer,write,auxPower};
             const auto owner=reinterpret_cast<uintptr_t>(&io),object=reinterpret_cast<uintptr_t>(&tc[p]);
             if(access.ownership.acquire(access,owner,object,ports[p],true,tc[p].mode).status!=Display13TC::Status::Complete ||
                !Display13TC::Clock::disable(access,tc[p].port) ||
