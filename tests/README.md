@@ -508,6 +508,15 @@ pipe, changed PPS/PWM, invalid backing or a secondary panel. The MMIO
 fixture models frame progress and hardware acknowledgements. Physical
 link survival and a subsequent lid-open are hardware checks.
 
+`display13_training_lease_native` runs the c004fc1a fixed FB0 path
+request through the production add hook and the donor's path pool. It
+checks both the FB path list and pipe map with zero to three busy pipes.
+A simulated lid callback updates the cached state before allocation.
+The callback and plane programming are outside the native allocation
+check. Check physical HDMI before opening the lid as well as after it.
+An unconditional retry can produce a black output while macOS reports
+the display online.
+
 | Check | Expectation and source | Boundary and exclusions |
 | --- | --- | --- |
 | `compat_exports.py` | Fixed `c004fc1a` donor imports, native DSB caller/field producers, mapped-memory extent, contiguous Gen12 PTE address encoding, DSB manager dispatch and zero-success return | Compiles the complete Compat translation unit with kernel/IOKit boundary mocks, retaining export asm names. Executes MMIO, DSB allocation/zeroing/PTE installation/publication, failure/retry, clock and lifecycle. Hardware DMA, the system mapper and actual DSB queue execution are outside this check |
