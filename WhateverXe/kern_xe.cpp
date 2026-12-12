@@ -10305,7 +10305,7 @@ void XE::adlnWMEnable(OSObject *plane,bool arm,bool cursor) {
 	}
 	if(callbackXE->display13FBWatermarkHooksReady && p.status==Display13WM::Status::Complete &&
 		!c.watermarkFaulted && !c.memoryFaulted && !c.clockFaulted && !c.bridge.state.faulted &&
-		c.engineEnabled && !c.dbuf.faulted && !c.dbuf.updating && !c.pipe[pipe].wmProgramming && !c.pipe[pipe].wmCommitting && c.map && c.access &&
+		c.engineEnabled && Display13DBUF::stableForWatermarks(c.dbuf,pipe) && !c.pipe[pipe].wmProgramming && !c.pipe[pipe].wmCommitting && c.map && c.access &&
 		!Display13FBMemory::field<uint8_t>(fb,0x4A48) && Display13FBMemory::field<uint32_t>(path,0x35F0)<64 &&
 		static_cast<OSObject *>(c.access)->getMetaClass()->getClassSize()>=0x68 &&
 		adlnWriterMappingBound() &&
@@ -10509,7 +10509,7 @@ void XE::display13WMArmUpdate(IOService *fb) {
 		IOLockLock(c.lock);
 		owner=mutex &&
 			c.pipe[pipe].wmPending && !c.pipe[pipe].wmCommitting && !c.watermarkFaulted && !c.bridge.state.faulted &&
-			!c.memoryFaulted && !c.clockFaulted && c.engineEnabled && c.map && c.access && !c.dbuf.updating && !c.dbuf.faulted;
+			!c.memoryFaulted && !c.clockFaulted && c.engineEnabled && c.map && c.access && Display13DBUF::stableForWatermarks(c.dbuf,pipe);
 		if(owner)c.pipe[pipe].wmCommitting=true;
 		// Track ordinary flips even without a pending WM transaction. A later
 		// cursor-only commit must still verify the latest native primary intent.

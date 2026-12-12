@@ -42,6 +42,12 @@ struct State {
     uint32_t restorePending {}; // Retained allocations whose hardware was lost in system sleep.
     uint32_t creditSaved {},credit[3] {}; // Writable MBUS fetch-credit fields of selected, powered pipes.
 };
+// A watermark plan and its frame ACK belong to one pipe. Concurrent
+// updates on other pipes keep their allocations pinned through syncMasks.
+// Shared power and clock transitions still require global exclusion.
+inline bool stableForWatermarks(const State &s,unsigned pipe) {
+    return pipe<3 && !s.faulted && !(s.updating&(1U<<pipe));
+}
 inline Status fail(State &s,Status status) {s.faulted=true;return status;}
 inline uint32_t tracked(const State &s) {
     uint32_t mask=0;

@@ -529,6 +529,13 @@ are modeled or outside the native allocation check. Check physical HDMI before o
 An unconditional retry can produce a black output while macOS reports
 the display online.
 
+`display13_cursor_resize` runs cursor watermark enablement for each pipe
+and DBUF update mask. The native FB mutex, register writer and packet
+append are modeled. Require all nine writes and the surface trigger with
+only peers updating, and no writes during a same-pipe update.
+`display13_dbuf` checks that one frame ACK preserves a peer's pending
+allocation and power. Real overlapping callbacks require hardware evidence.
+
 | Check | Expectation and source | Boundary and exclusions |
 | --- | --- | --- |
 | `compat_exports.py` | Fixed `c004fc1a` donor imports, native DSB caller/field producers, mapped-memory extent, contiguous Gen12 PTE address encoding, DSB manager dispatch and zero-success return | Compiles the complete Compat translation unit with kernel/IOKit boundary mocks, retaining export asm names. Executes MMIO, DSB allocation/zeroing/PTE installation/publication, failure/retry, clock and lifecycle. Hardware DMA, the system mapper and actual DSB queue execution are outside this check |

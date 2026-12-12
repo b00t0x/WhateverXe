@@ -10,9 +10,21 @@ using IOLock=int;
 static unsigned locks;
 void IOLockLock(int*){assert(!locks);++locks;}
 void IOLockUnlock(int*){assert(locks);--locks;}
-struct OSObject {unsigned size;OSObject *getMetaClass(){return this;}unsigned getClassSize(){return size;}};
+static void *writerAccess;
+struct OSObject {unsigned size;OSObject *getMetaClass(){return this;}unsigned getClassSize(){return this==writerAccess?0x68:size;}};
 using IOService=OSObject;
-struct Map {std::map<uint32_t,uint32_t> r;};
+struct Map {
+ std::map<uint32_t,uint32_t> r;
+ std::vector<uint32_t> mmio;
+ uintptr_t getVirtualAddress(){return (uintptr_t)mmio.data();}
+ unsigned getLength(){return 0x1000000;}
+};
+using IOMemoryMap=Map;
+using mach_vm_address_t=uintptr_t;
+using IORecursiveLock=int;
+void IORecursiveLockLock(int *lock){assert(!*lock);++*lock;}
+void IORecursiveLockUnlock(int *lock){assert(*lock);--*lock;}
+bool adlnWriterMappingBound(){return true;}
 struct Display13FBDBUFIO {Map *map;uint32_t read(uint32_t reg){assert(map->r.count(reg));return map->r[reg];}};
 static unsigned selectedPipe;
 namespace TGLFBBinding {
@@ -22,8 +34,12 @@ namespace TGLFBBinding {
  struct Result {Status status;unsigned framebuffer,pipe,ddi,plane;};
  Result inspect(const Objects&,void*,unsigned){return {Status::Complete,selectedPipe,selectedPipe,selectedPipe,0};}
 }
-struct Pipe {IOService *memoryFramebuffer{};uint64_t watermarkClockHz{};Display13WM::Plan wm[2];};
+struct Pipe {IOService *memoryFramebuffer{};uint64_t watermarkClockHz{};Display13WM::Plan wm[2];
+ bool wmProgramming{},wmCommitting{},wm0Only[2]{};unsigned wmPending{};
+ uint32_t wmSurface[2]{};Display13WM::Program wmProgram[2];
+};
 struct Power {
+ void *access{};struct {uint64_t nativeHz(){return 800000000;}} clock;
  int *lock{};IOService *controller{};Map *map{};
  bool engineEnabled{},clockFaulted{},memoryFaulted{},watermarkFaulted{};
  struct {struct {bool faulted{};}state;}bridge;
@@ -37,10 +53,11 @@ struct IORegistryEntry {
 };
 unsigned display13FBExpectedOwner(void*){return 0;}
 bool dsiLogicalSurface(void*){return true;}
-void adlnFault(bool &f,unsigned){f=true;}
+void adlnFault(bool &f,unsigned,unsigned=0){f=true;}
 struct XE {
  bool display13FBWatermarkHooksReady=true;void *adlnPlatform{};unsigned adlnOutputWiring=0;
- uintptr_t adlnAdjustPixelClock{};
+ uintptr_t adlnAdjustPixelClock{},adlnWMWrite32{},adlnWMPrepareTrigger{},adlnWMArmUpdate{};
+ static void adlnWMEnable(OSObject*,bool,bool);
  static bool dsiSharedWriterStopped(void*,unsigned){return false;}
  static void adlnWMSetup(OSObject*,OSObject*,bool);
 }state,*callbackXE=&state;
@@ -64,7 +81,42 @@ void setup(Map &map,unsigned pipe,uint32_t oldControl,uint32_t width){
  map.r={{0x45404,0xFC0F},{0x45004,8},{0x70080+0x1000*pipe,oldControl}};
  state.adlnAdjustPixelClock=(uintptr_t)adjust;IORegistryEntry::getRegistryRoot()->records.clear();
 }
+static unsigned writes;
+static void writer(void*,uint64_t reg,uint32_t v){
+ assert(locks && reg>=0x70140+4096*selectedPipe && reg<0x70170+4096*selectedPipe);
+ display13FBPower.map->mmio[reg/4]=v;++writes;
+}
+static void trigger(void *p,uint32_t reg,uint32_t value,uint32_t tag){
+ assert(!locks && p==path && reg==0x70084+4096*selectedPipe);
+ put(p,0x32f0,reg);put(p,0x32f4,value);put(p,0x32f8,tag);put(p,0x35f0,1U);
+}
+// The donor drops the display owner lock across a primary DBUF update.
+// Program a cursor under a different FB mutex during that window.
+static void concurrentCursor(){
+ for(unsigned p=0;p<3;++p)for(unsigned mask=0;mask<8;++mask){
+  Map map;setup(map,p,0x10000027,64);
+  auto &c=display13FBPower;c.dbuf.updating=mask;
+  map.mmio.resize(0x1000000/4);
+  for(auto pair:map.r)map.mmio[pair.first/4]=pair.second;
+  map.mmio[(0x7017c+4096*p)/4]=0x270000;
+  alignas(16) uint8_t access[0x68]={},vt[0x138]={};
+  c.access=writerAccess=access;
+  // The donor uses a vtable pointer at offset zero. The fixture models
+  // getMetaClass independently of those bytes.
+  put(access,0,(void*)vt);put(access,0x50,map.getVirtualAddress());put(access,0x60,map.getLength());
+  put(vt,0x130,(uintptr_t)writer);
+  state.adlnWMWrite32=(uintptr_t)writer;state.adlnWMPrepareTrigger=(uintptr_t)trigger;
+  int guard=0;put(fb,0x4220,&guard);put(plane,0x70,(void*)path);
+  writes=0;
+  XE::adlnWMEnable((OSObject*)plane,false,true);
+  const bool own=mask&(1U<<p);
+  assert(!guard && !locks && c.dbuf.updating==mask && c.watermarkFaulted==own);
+  assert(writes==(own?0:9) && c.pipe[p].wmPending==(own?0:2));
+  assert(Display13FBMemory::field<unsigned>(path,0x35f0)==unsigned(!own));
+ }
+}
 int main(){
+ concurrentCursor();
  const unsigned widths[]={64,128,256},controls[]={0x10000027,0x10000022,0x10000023};
  for(unsigned p=0;p<3;++p)for(unsigned old=0;old<3;++old)for(unsigned next=0;next<3;++next){
   Map map;setup(map,p,controls[old],widths[next]);auto before=map.r;
