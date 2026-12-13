@@ -33,7 +33,7 @@ display13_cursor_resize dsi_presentation dsi_native_mode dsi_backing_adapter dsi
 dsi_path_disposal dsi_clock dsi_quiesce_adapter dsi_quiesce dsi_surface dsi_ggtt
 dsi_lifecycle_dispatch dsi_boot_adoption dsi_native_cache dsi_boot_probe dsi_resources
 dsi_boot_adapter dsi_port_adapter dsi_apple_adapter fatal_log_storage boot_stack_limits
-xelp_combo_clock_guard display13_tc_preparation display13_tc_disconnect display13_dbuf_setup
+xelp_combo_clock_guard display13_tc_preparation display13_alt_boot display13_tc_disconnect display13_dbuf_setup
 display13_retirement display13_trial_retirement display13_port_wait display13_agdc
 display13_boot_handoff display13_clock_runtime display13_training_frontend framebuffer_donor_runtime compat_bundle_version dsi_backlight_adapter
 dsi_restart dsi_panel dsi_command_adapter dsi_irq_live dsi_surface_adapter dsi_aperture_adapter
@@ -44,7 +44,7 @@ FAMILIES = {'BigSur':'bigsur', 'Monterey':'monterey', 'Ventura':'ventura',
             'Sonoma':'sonoma', 'Sequoia':'sequoia', 'Tahoe':'tahoe'}
 DONOR_TESTS = """tgl_edp_training_rate dsi_aperture_adapter display13_boot_handoff tgl_aux_native tgl_boot_power tgl_disable_native display13_agdc display13_shutdown dsi_update_dispatch dsi_path_disposal
 dsi_surface dsi_native_cache dsi_native_mode dsi_boot_probe dsi_port_adapter
-dsi_apple_adapter dsi_apple_timing_native adls_ddi_power_native display13_tc_preparation
+dsi_apple_adapter dsi_apple_timing_native adls_ddi_power_native display13_tc_preparation display13_alt_boot
 display13_retirement display13_port_wait framebuffer_training_registration
 framebuffer_common tgl_hdmi_wiring framebuffer_donor_runtime display13_training_lease
 display13_tc_native display13_ddc tgl_power_fuses display13_aux display13_sst

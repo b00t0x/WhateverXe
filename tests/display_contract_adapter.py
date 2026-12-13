@@ -40,6 +40,7 @@ struct State {
 FIELDS
  bool display13PanelPowerReady=false,display13PanelProbeReady=false;
  bool display13SharedModePatchFaulted=false;
+ bool display13AltBootReady=false,bootModeCaller=false,display13TCBaseMode=true;
  bool display13FBTCHooksReady=false,display13TCProbeReady=true,display13DPAltProbeReady=true;
  bool display13TCDPProbeReady=false,display13ClockOrderReady=true;
  struct Native {bool valid=true;bool complete()const{return valid;}}tglTCNativeFunctions;
@@ -80,6 +81,12 @@ int main() {
  assert(route(Port::FixedDP).missing()==(C::TCNative|C::FixedDPProbe13));
  s.display13FBTCHooksReady=true;
  assert(route(Port::DPAlt).ready());
+ const auto boot=[&] {return C::display13Port(s.display13Available(),Port::DPAlt,true);};
+ assert(boot().missing()==C::DPAltBoot13);
+ s.display13AltBootReady=true;
+ assert(boot().missing()==C::DPAltBoot13);
+ s.bootModeCaller=true;assert(boot().ready());
+ s.display13AltBootReady=false;assert(boot().missing()==C::DPAltBoot13);
  s.display13DPAltProbeReady=false;
  assert(route(Port::DPAlt).missing()==C::HPD && route(Port::TCTMDS).ready());
  s.display13TCDPProbeReady=true;assert(route(Port::FixedDP).ready());

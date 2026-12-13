@@ -70,7 +70,7 @@ struct XE {
  void auditDSIBoot(IOPCIDevice *,volatile const uint8_t *,uint64_t,const AlderLakeN::DisplayReadout &,bool);
  bool prepareDSIFirmware(IOService *);
  bool display13PortReady(unsigned,bool){assert(false);return false;}
- unsigned display13PreparedDDI=UINT32_MAX;
+ unsigned display13PreparedDDI=UINT32_MAX,display13AltDDI=UINT32_MAX;
  bool prepareDisplay13BootScanout(IOPCIDevice *);
 };
 FUNCTIONS

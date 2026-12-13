@@ -1,4 +1,5 @@
 #include <cassert>
+#include <sys/mman.h>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -32,6 +33,7 @@ struct MMIO {
 struct Context {
  AlderLakeN::DisplayReadout displayScratch;
  Display13Power::NativeBridge bridge;Display13TC::Mode tcMode[4];
+ bool bootAlt=false;void *altRejected=nullptr;
  bool tcSupported=true,tcBankFaulted=false,clockFaulted=false;unsigned tcBusy[4]{};OSObject*tcObject[4]{};
  void *lock=(void*)1,*controller=(void*)2,*access=(void*)3;MMIO*map=nullptr;
  bool tcSignalReady[4]{};unsigned tcDPLink[4]{};
@@ -63,6 +65,7 @@ struct XE {
 alignas(8) uint8_t portBytes[0x700];
 template<class T>void put(unsigned o,T v){memcpy(portBytes+o,&v,sizeof(v));}
 unsigned nativeCalls=0;
+unsigned (*nativeBase)(OSObject*,unsigned);
 unsigned base(OSObject*p,unsigned mode){
  assert(!locked);++nativeCalls;
  // Model native reentry borrowing the owner's scratch after Mode drops its
@@ -70,12 +73,20 @@ unsigned base(OSObject*p,unsigned mode){
  IOLockLock(display13FBPower.lock);
  memset(&display13FBPower.displayScratch,0xa5,sizeof(display13FBPower.displayScratch));
  IOLockUnlock(display13FBPower.lock);
+ if(nativeBase){assert(mode);return nativeBase(p,mode);}
  memcpy(reinterpret_cast<uint8_t*>(p)+0x550,&mode,4);return 0;
 }
-int main(){
+int main(int argc,char **argv){
+ if(argc==2){
+  auto image=mmap(nullptr,0xc0000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+  auto file=fopen(argv[1],"rb");
+  assert(image!=MAP_FAILED && file && fread(image,1,0x53,file)==0x53);fclose(file);
+  assert(!mprotect(image,4096,PROT_READ|PROT_EXEC));
+  nativeBase=reinterpret_cast<decltype(nativeBase)>(image);
+ }
  unsigned cases=0;
  for(unsigned ddi=3;ddi<=6;++ddi)for(unsigned protocol=0;protocol<3;++protocol)for(unsigned fault=0;fault<6;++fault){
-  const bool dp=protocol!=0,alt=protocol==2;if(alt && fault==1)continue;
+  const bool dp=protocol!=0,alt=protocol==2;
   display13FBPower.~Context();new(&display13FBPower)Context;auto &c=display13FBPower;
   instance=XE{};instance.xeProfile=XELP::identify(0x46a68086,3);instance.display13TCBaseMode=(uintptr_t)base;
   MMIO map;c.map=&map;map.regs[0x42000]=0x8e380000;
@@ -99,7 +110,8 @@ int main(){
    map.regs[0x46100+4*ddi]=0x80000000;map.regs[0x46140]=(ddi+3)<<28;
    map.regs[0x60400]=(dp?0x82030006:0x80030100)|((ddi+1)<<27);map.regs[0x70008]=0xc0000000;
    map.regs[0x60540]=0x80040300;map.regs[0x60030]=0x7e100000;map.regs[0x60034]=map.regs[0x60044]=0x800000;map.regs[0x60040]=0x100000;
-   if(fault==1){auto &l=c.bridge.ddiLease[ddi];l.owner=&c.bridge.state;l.domains=Display13Power::dependencies(Display13Power::ddiDomain(ddi));c.bridge.ddiRefs[ddi]=1;}
+   if(alt){map.regs[0x64000+256*ddi]=0x80203742;map.regs[0x60400]=0x82030102|((ddi+1)<<27);}
+   if(fault==1){c.bridge.bootDDIProtected=true;auto &l=c.bridge.ddiLease[ddi];l.owner=&c.bridge.state;l.domains=Display13Power::dependencies(Display13Power::ddiDomain(ddi));c.bridge.ddiRefs[ddi]=1;}
   }
   if(fault==3)instance.display13FBTCHooksReady=false;
   if(fault==4)map.failOwner=true;
@@ -111,5 +123,6 @@ int main(){
   for(unsigned other=3;other<=6;++other)if(other!=ddi){assert(map.regs[0x64000+256*other]==before.at(0x64000+256*other));assert(!c.tcMode[other-3].controller);}
   assert(!locked);++cases;
  }
- puts("PASS real TC mode entry: HDMI/fixedDP cold and validated GOP, missing route/identity/ownership refusal, mandatory power/ownership/AUX ordering and peer preservation; simulated MMIO");
+ if(nativeBase)puts("Executed donor base Mode for nonzero modes");
+ puts("PASS real TC mode entry: HDMI/fixedDP/Alt cold and validated GOP, missing route/identity/ownership refusal, mandatory power/ownership/AUX ordering and peer preservation; simulated MMIO");
 }

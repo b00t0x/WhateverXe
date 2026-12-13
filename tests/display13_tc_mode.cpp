@@ -7,6 +7,7 @@ using namespace Display13TC;
 struct IO {
     Port port;std::map<uint32_t,uint32_t> regs;
     Display13Power::State power;bool ready {true},adopt {},quiet {true},nativeFail {},auxOK {true};
+    bool dropAtAcquire {};
     unsigned native {},time {},failedTC {99};bool rollbackStuck {};std::vector<unsigned> sequence;
     IO(unsigned d){assert(Port::resolve(d,port));regs={{0x45404,0},{0x45454,0},{0x45444,0},{0x42000,0x8e380000}};
         for(unsigned t=0;t<4;++t){regs[0x161500+4*t]=4;regs[0x64300+0x100*t]=0;}
@@ -38,7 +39,9 @@ struct IO {
     bool tcAuxHealthy(unsigned){return auxOK;}
     Display13Power::Result acquireDomains(Display13Power::Lease &l,uint32_t d){return Display13Power::acquire(*this,power,l,d,true);}
     Display13Power::Result releaseDomains(Display13Power::Lease &l){return Display13Power::release(*this,power,l);}
-    bool powerHeld(uintptr_t owner,uintptr_t object,unsigned d){return owner==1 && object==2 && d==port.ddi && Display13Power::held(*this,power,Mode::accessDomains());}
+    bool powerHeld(uintptr_t owner,uintptr_t object,unsigned d){
+        if(dropAtAcquire)regs[port.buffer]&=~64U;
+        return owner==1 && object==2 && d==port.ddi && Display13Power::held(*this,power,Mode::accessDomains());}
     bool inheritedVerified(uintptr_t,uintptr_t,unsigned){return adopt;}
     bool quiescent(uintptr_t,uintptr_t,unsigned d){return quiet && !(regs[0x64000+0x100*d]&0x80000000U);}
 };
@@ -73,6 +76,21 @@ int main() {
         assert(m.disconnect(io,1,2,d).status==Status::Complete);
         assert(m.phase==Mode::Phase::Idle && !m.ownership.owner && !m.auxLease.owner && !io.native);
         assert(m.connect(io,1,2,d).status==Status::Complete);assert(m.disconnect(io,1,2,d).status==Status::Complete);
+    }
+    // Lose the firmware bit after the PW2 lease, inside Ownership::acquire.
+    // A caller-only check would let the cold PHY setter write it back.
+    for(unsigned d=3;d<=6;++d) {
+        IO io(d);Mode m;auto &p=io.port;
+        io.regs[p.ready]=0x1d;io.regs[p.buffer]=0x80203742;
+        io.regs[0x45404]=0xfc0f;io.regs[0x45454]=3U<<(2*d);
+        io.regs[p.pll]=0xcc000000;io.regs[p.clock]=0x80000000;
+        io.regs[0x46140]=(d+3)<<28;io.regs[0x70008]=0xc0000000;
+        io.regs[0x60400]=0x82030102|((d+1)<<27);
+        assert(Boot::activeAltWidth(io,d)==2);
+        io.dropAtAcquire=io.adopt=true;
+        const auto result=m.connect(io,1,2,d,3,true);
+        assert(result.status!=Status::Complete && m.accessLease.owner && !m.auxLease.owner);
+        assert(!(io.regs[p.buffer]&64) && io.sequence.empty() && !m.ownership.owner);
     }
     // DP-alt cannot reuse legacy native mode or unprotected FIA state.
     for(unsigned d=3;d<=6;++d)for(unsigned physical:{3U,12U,15U}) {

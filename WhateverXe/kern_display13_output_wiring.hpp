@@ -19,6 +19,9 @@ struct Display13OutputWiring {
     }
     uint32_t selected() const {return hdmi|dp|panel|dsi;}
     uint32_t links() const {return dp|panel;}
+    bool alt(unsigned ddi) const {
+        return ddi<7 && (dp&typeC&(1U<<ddi)) && described();
+    }
     uint32_t internal() const {return panel|dsi;}
     uint32_t hotplug() const {return selected()&~dsi;}
     enum class Transport {None,TMDS,DP,EDP,DSI};

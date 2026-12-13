@@ -57,6 +57,7 @@ struct XE {
     bool display13FBGTTHooksReady=true,display13FBABIReady=true,display13FBBootHandoffHookReady=true;
     bool display13FBIRQReady=true,display13FBWatermarkLayoutReady=true,display13FBOutputHooksReady=true;
     bool display13SharedModePatchFaulted=false;
+    bool display13AltBootReady=false,bootModeCaller=false,tglPortByDDI=false,display13TCBaseMode=false;
     bool display13TrainingReady=true,display13FramingReady=true,display13ClockOrderReady=true;
     bool tglPanelPowerPropertyReady=true,tglEDPTranscoderReady=true,tglPanelDepthReady=true,tglPanelTimingReady=true,display13PanelPWMReady=true;
     bool dsiResourcesReady=false;

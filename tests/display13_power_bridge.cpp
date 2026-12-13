@@ -132,6 +132,12 @@ int main() {
     { IO io; NativeBridge b; io.regs[0x45454]=8;
       auto r=b.begin(io); assert(r.status==Status::StateTimeout && b.state.faulted && !b.begun &&
           b.pgLease[0].owner && b.pgRefs[0]==1 && !b.ddiLease[1].owner && !b.ddiRefs[1] && io.writes.empty()); }
+    for(unsigned d=3;d<=6;++d) {
+      IO io;NativeBridge b;io.regs[DDI]=2U<<(2*d); // borrowed request, no DDI ACK
+      assert(b.begin(io,d,1U<<d).status==Status::StateTimeout);
+      assert(b.state.faulted && b.bootPGProtected && b.pgRefs[0]==1 && b.pgLease[0].owner);
+      assert(!b.bootDDIProtected && !b.ddiLease[d].owner && !b.nativeDDIRefs(d) && io.writes.empty());
+    }
     // Native PowerWell object publication touches only the exact owner's
     // fields and reference arrays, preserving OSObject/vtable storage.
     { IO io; NativeBridge b;

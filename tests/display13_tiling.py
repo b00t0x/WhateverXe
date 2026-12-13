@@ -85,8 +85,8 @@ namespace AlderLakeN {
 }
 namespace Display13TC {
  struct Boot {
-  template<class IO> static Boot capture(IO &,bool admitted,unsigned ddi,unsigned pipe,bool){
-   assert(pipe==0);if(admitted){assert(ddi>=3);++tcCaptures;}return {};
+  template<class IO> static Boot source(IO &,bool admitted,unsigned ddi,bool dp,bool alt,bool initial){
+   assert(initial && alt==board.alt(ddi));if(admitted){assert(ddi>=3);++tcCaptures;}return {};
   }
  };
 }
@@ -116,7 +116,7 @@ struct XE {
  bool adlnWorkLoopInGate=true,adlnWorkLoopTryClose=true,adlnWorkLoopOpen=true;
  XELP::Profile xeProfile=XELP::identify(0x46A68086,1);
  struct {bool complete(){return true;}} dsiBoot;
- unsigned xelpMemory=0,display13PreparedDDI=UINT32_MAX;
+ unsigned display13AltDDI=UINT32_MAX,xelpMemory=0,display13PreparedDDI=UINT32_MAX;
  void *tglObservationController=nullptr;
  Display13BootSelection display13Selection;
  Display13OutputWiring adlnOutputWiring;
@@ -211,7 +211,9 @@ int main(){
  run(3,false,0,0);assert(root->bootMissing==C::TCNative && root->bootDDI==3 && maps==1);
  handoff.installed |= C::TCNative;
  run(3,true,1,1);assert(root->bootMissing==0 && root->bootDDI==3);
+ handoff.display13AltDDI=4;
  run(4,false,0,0);assert(root->bootMissing==C::DPAltBoot13 && root->bootDDI==4);
+ handoff.installed |= C::DPAltBoot13;run(4,true,1,1);
  for(auto missing:{C::IRQ13,C::PowerRefs13,C::ClockSet13}){
   handoff.installed &= ~missing;
   run(0,false,0,0);assert(!maps);

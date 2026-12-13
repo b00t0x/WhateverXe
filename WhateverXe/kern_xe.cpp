@@ -4248,6 +4248,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
     if(displayRequested && board.dsi)
         XELP::DSI::captureBoot(io,result,dsiProfile,xelpMemory,barReady && reservationReady && !mirrorFailed,dsiBoot,mirrorPrepared);
 	bool bootstrapReady=!board.dsi || dsiBoot.usable();
+    const bool singleBoot=result.activePipes==1;
 	if(!board.dsi && displayRequested && linearTest && (result.activePipes&(result.activePipes-1))) {
 		const bool canPark=barReady && Display13FBTopology::multiOutputWiring(board) && xelpMemoryMatches(pci) &&
             (!board.panel || (reservationReady && memoryAvailable()));
@@ -4267,6 +4268,9 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
     // With an external GOP the panel is a future path. Do not add TC
     // cleanup or change Combo-only linear setup solely for that path.
     if(board.panel && bootDDI>=7)bootstrapReady=false;
+    // Parking another pipe cannot qualify an inherited Alt link.
+    display13AltDDI=board.alt(bootDDI) && singleBoot ? bootDDI : UINT32_MAX;
+    if(board.alt(bootDDI) && !singleBoot)bootstrapReady=false;
     const auto handoff=display13Selection.select(board,bootDDI);
     if(displayRequested && linearTest && bootstrapReady && Display13FBTopology::multiOutputWiring(handoff)) {
         auto unused=Display13Boot::releaseUnusedTC(io,result,barReady && xelpMemoryMatches(pci),handoff,
@@ -4405,7 +4409,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         const bool dp=bootDDI<7 && (board.links()&(1U<<bootDDI));
         const auto protocol=bootDDI<2 && (board.panel&(1U<<bootDDI)) ? AlderLakeN::GOPProtocol::EDP :
             dp?AlderLakeN::GOPProtocol::DP:AlderLakeN::GOPProtocol::TMDS;
-        auto tc=Display13TC::Boot::capture(io,barReady && bootDDI>=3 && xelpMemoryMatches(pci),bootDDI,0,dp);
+        auto tc=Display13TC::Boot::source(io,barReady && bootDDI>=3 && xelpMemoryMatches(pci),bootDDI,dp,board.alt(bootDDI),true);
         if(bootDDI>=3 && bootDDI<7)pci->setProperty("WEXDisplay13TCBoot",&tc,sizeof(tc));
         AlderLakeN::LinearPlan bootPlan;
         uint32_t sourceProof[]={1,bootDDI,uint32_t(protocol),uint32_t(AlderLakeN::linearPlan(
@@ -4855,6 +4859,8 @@ struct Display13FBPowerContext {
     bool bootPanelDSCCheckPending {};
     bool bootPanelCMTGSecondary {};
     Display13FBMemory::Readout firmwarePlane; // Complete only while the original slot is eligible.
+    bool bootAlt {};
+    void *altRejected {}; // Borrowed FB identity, valid until Mode teardown.
     bool bootDP {}; // Board protocol captured with the protected boot reference.
     Display13TC::DPRetainedLink tcDPLink[4];
     Display13FBPipeContext pipe[3];
@@ -5251,20 +5257,26 @@ struct Display13FBTCIO : Display13FBTCAuxIO {
         return (m.phase==Display13TC::Mode::Phase::Active || m.phase==Display13TC::Mode::Phase::Cleanup) &&
             (m.selectedMode==3 || m.selectedMode==4) &&
             (native==m.selectedMode || (m.phase==Display13TC::Mode::Phase::Cleanup && !native)) &&
-            m.ownership.active && m.ownership.owner==m.controller &&
+            !m.ownerLost && m.ownership.active && m.ownership.owner==m.controller &&
             m.ownership.identity==reinterpret_cast<uintptr_t>(object) && m.ownership.port.ddi==ddi &&
             retainedHardwareOwner(m.ownership.port.buffer);
     }
     bool retainedHardwareOwner(uint32_t reg) {
-        const auto buffer=read(reg);return buffer!=UINT32_MAX && (buffer&64);
+        const auto buffer=read(reg);
+        if(buffer!=UINT32_MAX && (buffer&64))return true;
+        auto &mode=display13FBPower.tcMode[tc];
+        if(mode.inheritedAlt && !mode.restorePending)mode.ownerLost=true;
+        return false;
     }
     bool owned(unsigned ddi) {
         if(!retainedOwned(ddi))return false;
-        const auto &m=display13FBPower.tcMode[tc];
-        return m.phase==Display13TC::Mode::Phase::Active &&
+        auto &m=display13FBPower.tcMode[tc];
+        const bool connected=!m.detached && m.phase==Display13TC::Mode::Phase::Active &&
             Display13FBMemory::field<uint32_t>(object,0x550)==m.selectedMode &&
             Display13TC::Port::modeMatches(read(m.ownership.port.ready),m.selectedMode) &&
             (m.selectedMode!=3 || m.lanes.unchanged(*this,m.ownership.port));
+        if(!connected && m.inheritedAlt && !m.restorePending)m.detached=true;
+        return connected;
     }
     bool quiescent(unsigned ddi) {
         if(ddi!=tc+3 || !accessHeld())return false;
@@ -5509,7 +5521,7 @@ static Display13FBMemory::Readout display13FBInspectMemory(IOService *fb,bool bo
 		uint32_t read(uint32_t reg) const {return *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg);}
 		uint64_t readPTE(uint32_t reg) const {return *reinterpret_cast<volatile uint64_t *>(map->getVirtualAddress()+reg);}
 	} io {c.map};
-    const auto tc=Display13TC::Boot::capture(io,bootScanout && c.bridge.bootPort>=3,c.bridge.bootPort,0);
+    const auto tc=Display13TC::Boot::source(io,bootScanout && c.bridge.bootPort>=3,c.bridge.bootPort,c.bootDP,c.bootAlt);
     const bool dp=bootScanout && c.bootDP;
     auto &source=c.displayScratch;AlderLakeN::readDisplay(io,dp,source);
 	return Display13FBMemory::inspect(io,controller,controller->getMetaClass()->getClassSize(),
@@ -5751,6 +5763,7 @@ bool XE::processDisplay13Framebuffer(KernelPatcher &patcher,size_t index,mach_vm
     }
     if(adlnOutputWiring.panel)processDisplay13Panel(patcher,index,address,size);
     display13FBTCHooksReady=processDisplay13FramebufferTC(patcher,index,address,size);
+    display13AltBootReady=processDisplay13AltBoot(patcher,index,address,size);
     if(processDisplay13Training(patcher,index,address,size) &&
        display13Selection.optionalPanel && adlnOutputWiring.panel) {
         const bool ready=processDisplay13PanelPaths(patcher,index,address,size);
@@ -7050,7 +7063,6 @@ uint32_t XE::wrapDisplay13TCMode(OSObject *port,uint32_t wanted) {
     if(ddi>=7 || (wanted!=0 && wanted!=selected) || c.tcBusy[ddi-3] ||
        (c.tcObject[ddi-3] && c.tcObject[ddi-3]!=port)) {IOLockUnlock(c.lock);return kIOReturnNotReady;}
     const auto tc=ddi-3;auto &mode=c.tcMode[tc];
-    if(!c.tcObject[tc]){c.tcObject[tc]=port;port->retain();}
     struct IO : Display13FBTCIO {
         using Preparation=XELP::LinkRequirements::Preparation;
         uint32_t (*base)(OSObject *,uint32_t);Preparation preparation;
@@ -7086,8 +7098,10 @@ uint32_t XE::wrapDisplay13TCMode(OSObject *port,uint32_t wanted) {
     // a set ownership bit on another connector is not a handoff certificate.
     Display13FBBootIO bootIO{c.map};
     const bool dpBoot=ddi==c.bridge.bootPort && (self->adlnOutputWiring.dp&(1U<<ddi));
-    const auto boot=Display13TC::Boot::capture(bootIO,true,ddi,0,dpBoot);
-    bool inherited=ddi==c.bridge.bootPort && c.bridge.retainsDDI(ddi) && boot.valid() &&
+    const bool continuing=wanted==3 && dpBoot && c.bridge.bootDDIProtected &&
+        mode.phase==Display13TC::Mode::Phase::Idle;
+    const auto boot=Display13TC::Boot::source(bootIO,true,ddi,dpBoot,selected==3,true);
+    bool inherited=(selected!=3 || continuing) && ddi==c.bridge.bootPort && c.bridge.retainsDDI(ddi) && boot.valid() &&
         Display13FBTopology::bootDDI(self->adlnOutputWiring,bootIO.read(0x60400),true)==ddi &&
         (bootIO.read(0x70008)&0xc0000000)==0xc0000000 && boot.unchanged(bootIO);
     if(inherited && dpBoot) {
@@ -7095,11 +7109,19 @@ uint32_t XE::wrapDisplay13TCMode(OSObject *port,uint32_t wanted) {
         inherited=source.activePipes==1 && AlderLakeN::dpSourceUnchanged(bootIO,source,0,ddi,0,&boot);
     }
     const auto preparation=framebufferLinkRequirements(port,selected).preparation(inherited);
+    if(continuing && preparation!=IO::Preparation::FirmwareTC13) {
+        IOLockUnlock(c.lock);return kIOReturnNotReady;
+    }
     IO io{port,tc,reinterpret_cast<uint32_t (*)(OSObject *,uint32_t)>(self->display13TCBaseMode),preparation};
     const auto owner=reinterpret_cast<uintptr_t>(c.controller),object=reinterpret_cast<uintptr_t>(port);
-    const auto result=wanted?mode.connect(io,owner,object,ddi,wanted):mode.disconnect(io,owner,object,ddi);
+    if(!c.tcObject[tc]){c.tcObject[tc]=port;port->retain();}
+    const auto result=wanted?mode.connect(io,owner,object,ddi,wanted,continuing):mode.disconnect(io,owner,object,ddi);
     const bool done=result.status==Display13TC::Status::Complete;
-    if(!wanted && done){c.tcSignalReady[tc]=false;c.tcDPLink[tc]={};OSSafeReleaseNULL(c.tcObject[tc]);}
+    if(continuing && !done && !mode.controller)OSSafeReleaseNULL(c.tcObject[tc]);
+    if(!wanted && done) {
+        if(c.bootAlt && ddi==c.bridge.bootPort)c.altRejected=nullptr;
+        c.tcSignalReady[tc]=false;c.tcDPLink[tc]={};OSSafeReleaseNULL(c.tcObject[tc]);
+    }
     uint32_t record[]={2,ddi,wanted,uint32_t(result.status),uint32_t(result.phy.status),uint32_t(result.power.status),uint32_t(mode.phase),mode.disconnectPending,mode.lanes.mask,mode.lanes.pin};
     IOLockUnlock(c.lock);auto root=IORegistryEntry::getRegistryRoot();
     root->setProperty("WEXDisplay13TCMode",record,sizeof(record));
@@ -7349,9 +7371,11 @@ uint32_t XE::wrapDisplay13TCLightUp(void *controller,void *rawFB,void *rawPath,c
 
 // Only hwSetMode consumes the stream. The donor also calls this comparator
 // from a query path, which must never transfer ownership or change its input.
-bool XE::wrapBootModeCompare(void *ctl,void *fb,void *path,void *params,const void *timing,void *scaler) {
+// Only the first caller understands the third (negative) result. All
+// other callers retain the original boolean ABI, including 0x50ef2.
+uint32_t XE::wrapBootModeCompare(void *ctl,void *fb,void *path,void *params,const void *timing,void *scaler) {
     if(reinterpret_cast<uintptr_t>(__builtin_return_address(0))!=callbackXE->bootModeCaller)
-        return FunctionCast(wrapBootModeCompare,callbackXE->orgBootModeCompare)(ctl,fb,path,params,timing,scaler);
+        return reinterpret_cast<bool (*)(void *,void *,void *,void *,const void *,void *)>(callbackXE->orgBootModeCompare)(ctl,fb,path,params,timing,scaler);
     return selectBootMode(ctl,fb,path,params,timing,scaler);
 }
 
@@ -7403,10 +7427,10 @@ bool XE::prepareDisplay13RGBMode(void *ctl,void *fb,void *path,uint32_t *mode,co
     return true;
 }
 
-bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *timing,void *scaler) {
+uint32_t XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *timing,void *scaler) {
     using namespace Display13Handoff;
     auto &c=display13FBPower;
-    const auto native=FunctionCast(wrapBootModeCompare,callbackXE->orgBootModeCompare);
+    const auto native=reinterpret_cast<bool (*)(void *,void *,void *,void *,const void *,void *)>(callbackXE->orgBootModeCompare);
     const auto original=[&] {
         if (native(ctl,fb,path,params,timing,scaler)) return true;
         if (!c.lock) return false;
@@ -7435,17 +7459,31 @@ bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *t
         if(c.firmwareLink!=port || c.pipe[0].destroyingPath || Display13FBMemory::singlePath<void *>(fb)!=path ||
            field<void *>(path,0x3648)!=port || !display13SSTPort(port) || !display13AUXReady(port,false) || field<uint32_t>(path,0x3640)!=0 ||
            field<uint32_t>(path,0x3644)!=2 || !c.bridge.outputHeld(io,ddi,0))return false;
-        if(ddi>=3) {Display13FBTCIO tc{port,ddi-3};return tc.owned(ddi) && tc.linkHeld();}
+        if(ddi>=3) {
+            Display13FBTCIO tc{port,ddi-3};
+            return (!c.bootAlt || !c.tcMode[ddi-3].disconnectPending) && tc.owned(ddi) && tc.linkHeld();
+        }
         return ddi<2 && c.mainLink[ddi].owner==reinterpret_cast<uintptr_t>(port) &&
             Display13Power::held(io,c.bridge.state,c.mainLink[ddi].lease.domains);
     };
     Stream before{},after{};
-    if(!owned()) {
+    const auto interrupted=[&]() -> uint32_t {
         c.firmwareLink=nullptr;
+        if(!c.bootAlt)return 1;
+        c.altRejected=fb;
+        c.firmwarePlane={};
+        auto &mode=c.tcMode[ddi-3];
+        mode.detached=true;
+        Display13FBTCIO tc{port,ddi-3};
+        if(!tc.retainedOwned(ddi))mode.ownerLost=true;
+        return kIOReturnNotReady;
+    };
+    if(!owned()) {
+        const auto result=interrupted();
         IOLockUnlock(c.lock);
-        return true;
+        return result;
     }
-    const bool source=stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,before);
+    const bool source=stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,before,c.bootAlt);
     port->retain();
     IOLockUnlock(c.lock);
     Receiver sink{},confirmed{};
@@ -7460,7 +7498,15 @@ bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *t
     const bool stable=partial && receiver(read,before.lanes(),panel,confirmed,before.symbolKHz) &&
         sink.symbolKHz==confirmed.symbolKHz && sink.enhanced==confirmed.enhanced && sink.alternateReset==confirmed.alternateReset;
     IOLockLock(c.lock);
-    const bool same=stable && owned() && stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,after) &&
+    // Failed AUX does not imply unplug. Conversely a failed read must
+    // never short-circuit the owner check before either native branch.
+    const bool live=(stable || c.bootAlt) && owned();
+    if(c.bootAlt && !live) {
+        const auto result=interrupted();
+        IOLockUnlock(c.lock);port->release();
+        return result;
+    }
+    const bool same=stable && live && stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,after,c.bootAlt) &&
         !memcmp(&before,&after,sizeof(before));
     const bool keep=same && prepareDisplay13RGBMode(ctl,fb,path,proposed,timing,true);
     // normalize preserves the requested transport BPC. On a failed live
@@ -7495,6 +7541,7 @@ uint32_t XE::wrapDisplay13TCSetMode(void *controller,void *fb,const void *timing
     }
     if(!self->display13FBTCHooksReady)
         return FunctionCast(wrapDisplay13TCSetMode,self->orgDisplay13TCSetMode)(controller,fb,timing);
+    if(self->display13AltBootReady && altModeRejected(fb))return kIOReturnNotReady;
     return Display13TC::finishMode(
         [&](){return FunctionCast(wrapDisplay13TCSetMode,self->orgDisplay13TCSetMode)(controller,fb,timing);},
         [&](){reinterpret_cast<void (*)(void *,void *,uint32_t)>(self->display13TCNotify)(controller,fb,1);});
@@ -7572,6 +7619,102 @@ bool XE::processDisplay13FramebufferTC(KernelPatcher &patcher,size_t index,mach_
     }
     display13FBPower.tcSupported=true;
     return true;
+}
+
+// PowerWell::init returns void. Fail before setupBootDisplay can either
+// attach the still-live GOP or report success without a representative.
+uint32_t XE::wrapAltSetupBoot(void *controller) {
+    auto self=callbackXE;auto &c=display13FBPower;
+    if(self->display13AltBootReady && self->display13PreparedDDI==self->display13AltDDI) {
+        if(!c.lock)return kIOReturnNotReady;
+        IOLockLock(c.lock);
+        const bool ready=c.controller==controller && self->adlnTopologyController==controller && c.bootAlt && c.bridge.begun &&
+            c.bridge.bootPort==self->display13AltDDI && !c.bridge.state.faulted && c.engineEnabled;
+        IOLockUnlock(c.lock);
+        if(!ready)return kIOReturnNotReady;
+    }
+    return FunctionCast(wrapAltSetupBoot,self->orgAltSetupBoot)(controller);
+}
+
+bool XE::altModeRejected(void *fb,bool allowStop) {
+    auto &c=display13FBPower;
+    if(!fb || !c.lock)return false;
+    IOLockLock(c.lock);
+    bool rejected=c.altRejected==fb;
+    // Offline setDisplayMode can call disableDisplay (310d9). The owner
+    // may still stop after HPD falls, but never after a PHY transfer.
+    if(rejected && allowStop && !Display13FBMemory::field<uint8_t>(fb,0x1e0)) {
+        const auto ddi=c.bridge.bootPort;
+        Display13FBTCIO tc{c.tcObject[ddi-3],ddi-3};
+        rejected=!tc.retainedOwned(ddi);
+    }
+    IOLockUnlock(c.lock);
+    return rejected;
+}
+
+// setDisplayMode ignores hwSetMode's return. Decline the next allocation
+// to skip transaction setup, preserving the native paired notifications.
+// The common exit still returns zero, so propagate this FB's rejection.
+uint32_t XE::wrapAltLogicalBuffer(void *fb) {
+    if(altModeRejected(fb))return kIOReturnNotReady;
+    return FunctionCast(wrapAltLogicalBuffer,callbackXE->orgAltLogicalBuffer)(fb);
+}
+
+uint32_t XE::wrapAltSetDisplay(void *fb,int mode,int depth) {
+    const bool offline=fb && !Display13FBMemory::field<uint8_t>(fb,0x1e0);
+    if(altModeRejected(fb,offline))return kIOReturnNotReady;
+    const auto result=FunctionCast(wrapAltSetDisplay,callbackXE->orgAltSetDisplay)(fb,mode,depth);
+    return altModeRejected(fb,offline)?kIOReturnNotReady:result;
+}
+
+bool XE::processDisplay13AltBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+    if(!adlnOutputWiring.alt(display13AltDDI) || !display13FBTCHooksReady ||
+       !display13FBBootHandoffHookReady || !bootModeCaller || size<0x50142)return false;
+    const char *setup="__ZN31AppleIntelFramebufferController16setupBootDisplayEv";
+    const char *display="__ZN21AppleIntelFramebuffer14setDisplayModeEii";
+    const char *logical="__ZN21AppleIntelFramebuffer21allocateLogicalBufferEv";
+    const auto matches=[&](unsigned offset,const uint8_t *bytes,size_t n) {
+        return !memcmp(reinterpret_cast<void *>(address+offset),bytes,n);
+    };
+    const auto entry=[&](const char *symbol,unsigned offset) {
+        const auto target=patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size);
+        patcher.clearError();return target==address+offset;
+    };
+    const uint8_t small[]={0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x48,0x83,0xec,0x10};
+    const uint8_t large[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
+    const uint8_t setupResult[]={0xe8,0xc1,0x36,0,0,0x85,0xc0,0x0f,0x84,0xb0,0,0,0};
+    const uint8_t success[]={0x31,0xc0};
+    const uint8_t exitJump[]={0xe9,0xab,4,0,0};
+    const uint8_t result[]={0x44,0x89,0xe8};
+    const uint8_t caller[]={0xe8,0x5b,0x82,3,0,0x48,0x89,0xdf,0xe8,0x8d,5,0,0,0x85,0xc0,0x74,0x18,
+        0x48,0xff,5,0xac,0x90,0x0a,0,0xe9,0x39,0xfe,0xff,0xff};
+    const uint8_t compare[]={0x4c,0x89,0xe7,0x4c,0x89,0xf6,0x4c,0x89,0xfa,0xe8,0x9e,0xf3,0xff,0xff};
+    const uint8_t error[]={0x41,0x89,0xc5,0x48,0xff,5,0xdf,0xfb,8,0,0x49,0x8b,0xbc,0x24,0xb8,9,0,0};
+    const uint8_t before[]={0x84,0xc0,0x74,0x3d,0x48,0xff,5,0x7f,0xfb,8,0};
+    // Negative status -> existing hwSetupMemory failure at 4fc3f (save
+    // status, unlock and return). Zero -> 4fce7. One -> full modeset.
+    const uint8_t after[]={0x85,0xc0,0x78,0x95,0x74,0x3b,0x90,0x90,0x90,0x90,0x90};
+    if(!entry(setup,0x4360a) || !entry(display,0x30f10) || !entry(logical,0x31726) ||
+       !matches(0x4360a,small,sizeof(small)) || !matches(0x31726,small,sizeof(small)) ||
+       !matches(0x30f10,large,sizeof(large)) || !matches(0x3ff44,setupResult,sizeof(setupResult)) ||
+       !matches(0x31007,success,sizeof(success)) || !matches(0x4fc7d,exitJump,sizeof(exitJump)) ||
+       !matches(0x5012d,result,sizeof(result)) ||
+       !matches(0x3118c,caller,sizeof(caller)) || !matches(0x4fc98,compare,sizeof(compare)) ||
+       !matches(0x4fc3f,error,sizeof(error)) || !matches(0x4fca6,before,sizeof(before)))return false;
+    KernelPatcher::RouteRequest routes[]={
+        {setup,wrapAltSetupBoot,orgAltSetupBoot},
+        {display,wrapAltSetDisplay,orgAltSetDisplay},
+        {logical,wrapAltLogicalBuffer,orgAltLogicalBuffer}
+    };
+    const bool routed=patcher.routeMultipleShort(index,routes,arrsize(routes),address,size);
+    patcher.clearError();
+    if(!routed)return false;
+    KernelPatcher::LookupPatch patch{currentFramebuffer,before,after,sizeof(after),1};
+    patcher.applyLookupPatch(&patch,reinterpret_cast<uint8_t *>(address+0x4fca6),sizeof(after)+1);
+    patcher.clearError();
+    if(matches(0x4fca6,after,sizeof(after)))return true;
+    if(!matches(0x4fca6,before,sizeof(before)))display13SharedModePatchFaulted=true;
+    return false;
 }
 
 bool XE::processDisplay13FramebufferOutput(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
@@ -8066,6 +8209,13 @@ bool XE::display13StopTranscoder(void *port) {
   const auto ddi=Display13FBMemory::field<uint32_t>(port,0x120);Display13FBSSTIO io{c.map};
   const auto buffer=io.read(0x64000+0x100*ddi),conf=io.read(0x70008+0x1000*pipe),
    func=io.read(0x60400+0x1000*pipe),tp=io.read(0x60540+0x1000*pipe),clock=io.read(0x46140+4*pipe);
+  // Both port shutdown and AGDC End can consume the deferred write.
+  // HPD loss allows our own stop, but a returned bit cannot restore a lost owner.
+  if(ddi>=3 && c.tcMode[ddi-3].inheritedAlt &&
+     (c.tcMode[ddi-3].ownerLost || buffer==UINT32_MAX || !(buffer&64))) {
+   c.tcMode[ddi-3].ownerLost=true;
+   IOLockUnlock(c.lock);return false;
+  }
   auto &deferred=display13DeferredClocks[pipe];
   ok=buffer!=UINT32_MAX && conf!=UINT32_MAX && func!=UINT32_MAX && tp!=UINT32_MAX && clock!=UINT32_MAX &&
    !(buffer&0x80000000U) && !(conf&0xc0000000U) && !((func|tp)&0x80000000U) &&
@@ -8946,9 +9096,9 @@ bool XE::prepareDisplay13BootScanout(IOPCIDevice *pci) {
     const auto ddi=Display13FBTopology::bootstrapDDI(adlnOutputWiring,
         boot.status==AlderLakeN::ReadoutStatus::Complete,boot.poweredPipes,boot.activePipes,trans,true);
     if((display13Selection.retained!=UINT32_MAX && ddi!=display13Selection.retained) ||
-       !display13PortReady(ddi,true)) {map->release();return false;}
+       (adlnOutputWiring.alt(ddi) && ddi!=display13AltDDI) || !display13PortReady(ddi,true)) {map->release();return false;}
     const bool dp=(adlnOutputWiring.links()&(1U<<ddi))!=0;
-    auto tc=Display13TC::Boot::capture(io,mapped && ddi>=3,ddi,0,dp);
+    auto tc=Display13TC::Boot::source(io,mapped && ddi>=3,ddi,dp,adlnOutputWiring.alt(ddi),true);
     if(ddi>=3 && ddi<7)pci->setProperty("WEXDisplay13TCBoot",&tc,sizeof(tc));
     auto result=Display13Boot::prepareLinear(io,boot,mapped,ddi,xelpMemory,ddi>=3?&tc:nullptr,
         ddi<2 && (adlnOutputWiring.panel&(1U<<ddi))?AlderLakeN::GOPProtocol::EDP:
@@ -8959,6 +9109,30 @@ bool XE::prepareDisplay13BootScanout(IOPCIDevice *pci) {
     SYSLOG("igfx","Display13 native handoff status=%u writes=%u restored=%u",
         static_cast<unsigned>(result.status),result.writes,result.restored);
     return result.status==AlderLakeN::LinearStatus::Success;
+}
+
+// Before transfer the bridge still holds the original PG and DDI (and
+// therefore PW2). Return only Mode's extra references. No native reset or
+// PHY release is appropriate while the firmware scanout is still live.
+// Keep unfinished leases bound if power itself failed or users remain.
+static void abandonAltBoot() {
+    auto &c=display13FBPower;auto &bridge=c.bridge;
+    if(!c.bootAlt || bridge.bootAdopted || !bridge.bootDDIProtected)return;
+    const auto ddi=bridge.bootPort,tc=ddi-3;
+    auto &mode=c.tcMode[tc];
+    if(!mode.controller)return;
+    mode.phase=Display13TC::Mode::Phase::Cleanup;
+    mode.detached=true;
+    if(c.tcBusy[tc] || bridge.auxCommands[ddi] || bridge.nativeAUXRefs(ddi) ||
+       bridge.nativeDDIRefs(ddi)!=1 || bridge.state.faulted)return;
+    Display13FBPowerIO io{c.map};
+    if(mode.auxLease.owner && Display13Power::release(io,bridge.state,mode.auxLease).status!=Display13Power::Status::Complete)return;
+    if(mode.accessLease.owner && Display13Power::release(io,bridge.state,mode.accessLease).status!=Display13Power::Status::Complete)return;
+    // Drop software identity only. No hardware ownership write.
+    mode.ownership.active=false;
+    mode.ownership.owner=mode.ownership.identity=0;
+    mode.controller=mode.object=0;
+    OSSafeReleaseNULL(c.tcObject[tc]);
 }
 
 bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
@@ -9053,6 +9227,16 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
    that->setProperty("N97GTPowerSample",power);power->release();
   }
  }
+    // Native start can fail between setupBootDisplay and the workloop.
+    auto &c=display13FBPower;
+    if(!accepted && s->display13AltBootReady && c.lock) {
+        IOLockLock(c.lock);
+        if(that==c.controller && c.bootAlt && !c.bridge.bootAdopted && !c.bridge.state.faulted) {
+            abandonAltBoot();
+            adlnFault(c.bridge.state.faulted,__LINE__);
+        }
+        IOLockUnlock(c.lock);
+    }
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FramebufferStartAccepted",accepted);
 	return accepted;
 }
@@ -9175,7 +9359,7 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
                 if(dp && display13SSTPort(port)) {
                     Display13FBBootIO io{c.map};auto &boot=c.displayScratch;AlderLakeN::readDisplay(io,true,boot);
                     if(ddi>=3) {
-                        const auto source=Display13TC::Boot::capture(io,true,ddi,0);
+                        const auto source=Display13TC::Boot::source(io,true,ddi,true,c.bootAlt);
                         Display13FBTCIO tc{port,ddi-3};
                         linked=tc.owned(ddi) && tc.linkHeld() && boot.activePipes==1 &&
                             AlderLakeN::dpSourceUnchanged(io,boot,0,ddi,0,&source);
@@ -9210,8 +9394,14 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
 		}
 		c.pipe[0].memory=r;
 	}
-	if(result.status!=Display13Power::Status::Complete)adlnFault(c.bridge.state.faulted,__LINE__);
-	display13FBPowerRecord(record,7,0,result);
+	if(result.status!=Display13Power::Status::Complete) {
+        if(controller==c.controller && c.bootAlt) {
+            c.firmwareLink=nullptr;c.firmwarePlane={};
+            abandonAltBoot();
+        }
+        adlnFault(c.bridge.state.faulted,__LINE__);
+    }
+    display13FBPowerRecord(record,7,0,result);
 	IOLockUnlock(c.lock);
 	if(result.status!=Display13Power::Status::Complete && adlnIRQOwner(controller))wrapDisplay13FBDisableIRQ(controller);
 	adlnPublishPowerRecord("N97FBBootHandoff",record);
@@ -11426,7 +11616,8 @@ void XE::wrapAlderLakeNPowerInit(void *power,void *controller) {
             const bool dsi=callbackXE->adlnOutputWiring.dsi==1;
 			const auto bootPort=dsi ? 0U : Display13FBTopology::bootDDI(callbackXE->adlnOutputWiring,a,true);
 			const bool dpBoot=bootPort<7 && (callbackXE->adlnOutputWiring.links()&(1U<<bootPort));
-			const bool prepared=bootPort<7 && (dsi || bootPort==callbackXE->display13PreparedDDI);
+            c.bootAlt=callbackXE->adlnOutputWiring.alt(bootPort);
+            const bool prepared=bootPort<7 && (dsi || bootPort==callbackXE->display13PreparedDDI);
 			const auto ddi=pipePowered && prepared ? io.read(0x64000+0x100*bootPort) : UINT32_MAX;
 			// The initial protected references belong to the measured pipe A /
 			// selected boot display. Validate that live topology before acquiring
@@ -11441,11 +11632,11 @@ void XE::wrapAlderLakeNPowerInit(void *power,void *controller) {
 				boot=boot && trans!=UINT32_MAX && !(trans&(1U<<31));
 			}
             if(boot && bootPort>=3) {
-                Display13FBBootIO bootIO{map};boot=Display13TC::Boot::capture(bootIO,true,bootPort,0,dpBoot).valid();
+                Display13FBBootIO bootIO{map};boot=Display13TC::Boot::source(bootIO,true,bootPort,dpBoot,c.bootAlt,true).valid();
             }
             if(boot && dpBoot) {
                 Display13FBBootIO bootIO{map};auto &source=c.displayScratch;AlderLakeN::readDisplay(bootIO,true,source);
-                const auto tc=Display13TC::Boot::capture(bootIO,bootPort>=3,bootPort,0,true);
+                const auto tc=Display13TC::Boot::source(bootIO,bootPort>=3,bootPort,true,c.bootAlt,true);
                 boot=AlderLakeN::dpSourceUnchanged(bootIO,source,0,bootPort,0,bootPort>=3?&tc:nullptr,(callbackXE->adlnOutputWiring.panel&(1U<<bootPort))!=0);
                 if(bootPort<2)boot=boot && AlderLakeN::comboBootAUXReady(source,bootPort);
             }
@@ -11508,18 +11699,22 @@ void XE::wrapAlderLakeNPowerInit(void *power,void *controller) {
         bool adopted=port && display13TCTarget(port)==tcBootDDI;
         if(adopted) {
             port->retain();IOLockUnlock(c.lock);
-            adopted=wrapDisplay13TCMode(port,4)==kIOReturnSuccess;
+            adopted=wrapDisplay13TCMode(port,c.bootAlt?3:4)==kIOReturnSuccess;
             IOLockLock(c.lock);
             if(adopted) {
                 Display13FBBootIO io{c.map};auto &view=c.displayScratch;AlderLakeN::readDisplay(io,true,view);
-                const auto tc=Display13TC::Boot::capture(io,true,tcBootDDI,0);
+                const auto tc=Display13TC::Boot::source(io,true,tcBootDDI,true,c.bootAlt);
                 Display13FBTCIO access{port,tcBootDDI-3};
                 adopted=access.owned(tcBootDDI) && access.linkHeld() && view.activePipes==1 &&
                     AlderLakeN::dpSourceUnchanged(io,view,0,tcBootDDI,0,&tc);
             }
             port->release();
         }
-        if(!adopted) {result.status=Display13Power::Status::NotReady;adlnFault(c.bridge.state.faulted,__LINE__);}
+        if(!adopted) {
+            result.status=Display13Power::Status::NotReady;
+            abandonAltBoot();
+            adlnFault(c.bridge.state.faulted,__LINE__);
+        }
         // Do not set tcSignalReady/tcDPLink from an enabled GOP. They certify
         // our own programmed PLL; the firmware link is preserved until the
         // native disable path stops it, then the ordinary cold path owns it.
@@ -15280,8 +15475,8 @@ XELP::DisplayContract::Mask XE::display13Available() const {
  if(display13TCProbeReady)a|=C::Mode;
  if(display13TCDPProbeReady)a|=C::FixedDPProbe13;
  if(display13DPAltProbeReady)a|=C::HPD;
- // DP-alt discovery is available, but the existing TC GOP adoption requires
- // the fixed (mode 4) ownership witness.
+ if(display13AltBootReady && display13FBTCHooksReady && display13FBBootHandoffHookReady &&
+    bootModeCaller && tglPortByDDI && display13TCBaseMode)a|=C::DPAltBoot13;
  if(display13TrainingReady)a|=C::Training12;
  if(display13FramingReady)a|=C::Framing;
  if(!display13ClockOrderReady)a&=~C::ClockOrder;

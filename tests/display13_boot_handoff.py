@@ -35,6 +35,8 @@ struct IORegistryEntry {static IORegistryEntry*getRegistryRoot(){static IORegist
 base=r'''
 #include <cassert>
 #include "kern_display13_handoff.hpp"
+#include "kern_display13_tc_mode.hpp"
+#define OSSafeReleaseNULL(p) do{if(p)(p)->release();(p)=nullptr;}while(0)
 #include "kern_display13_panel.hpp"
 #include "kern_dsi_panel.hpp"
 #include "kern_dsi_restart.hpp"
@@ -54,6 +56,8 @@ base=base.replace('struct OSObject {','std::map<const void *,unsigned> objectSiz
  'unsigned getClassSize() const{return size;}', 'unsigned getClassSize() const{auto it=objectSizes.find(this);return it==objectSizes.end()?size:it->second;}')
 base=base.replace('struct Context {','''struct Context {
  IOWorkLoop *workLoop=nullptr;AlderLakeN::DisplayReadout displayScratch;Display13FBMemory::Readout firmwarePlane;
+ bool bootAlt=false;void *altRejected=nullptr;
+ Display13TC::Mode tcMode[4];unsigned tcBusy[4]{};OSObject *tcObject[4]{};
  bool bootPanel=true;struct {unsigned refKHz=24000;}clock;
  bool bootPanelDSCCheckPending=false,bootPanelCMTGSecondary=false;
  Display13Transcoder::Bindings transcoders;
@@ -73,9 +77,9 @@ base=base.replace('struct XE {','''struct XE {
  static bool tglDPSSTMode(unsigned,unsigned){assert(false);return false;}
  static bool keepTGLBootLink(void*,void*,void*,void*,const void*,void*){return false;}
  bool display13FramingReady=true;
- static bool wrapBootModeCompare(void*,void*,void*,void*,const void*,void*);
+ static uint32_t wrapBootModeCompare(void*,void*,void*,void*,const void*,void*);
  static bool prepareDisplay13RGBMode(void*,void*,void*,uint32_t*,const void*,bool);
- static bool selectBootMode(void*,void*,void*,void*,const void*,void*);
+ static uint32_t selectBootMode(void*,void*,void*,void*,const void*,void*);
  static void *wrapBootResourceInit(void*,uint32_t,void*);
  static bool display13AUXReady(void*,bool){return true;}
  static uint32_t wrapDisplay13ReadAUX(void*,uint32_t,void*,uint32_t);
@@ -108,7 +112,7 @@ base=base.replace('struct XE {','''struct XE {
  bool adoptDSIBootPath(IOService*,OSObject*){assert(false);return false;}
 ''')
 base=base.replace('// BINDING',fn('static TGLFBBinding::Readout adlnInspectPathBinding('))
-methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(', 'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(', 'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(', 'void XE::wrapAlderLakeNSetupWorkLoop(', 'bool XE::wrapBootModeCompare(', 'bool XE::prepareDisplay13RGBMode(', 'bool XE::selectBootMode(', 'void *XE::wrapBootResourceInit(', 'bool XE::display13BootPanelDSCOff(', 'uint32_t XE::wrapDisplay13PortTraining('])
+methods='\n'.join(fn(x) for x in ['uint8_t *XE::display13SSTPort(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(', 'uint32_t XE::wrapDisplay13EnablePort(', 'uint32_t XE::wrapDisplay13DisablePort(', 'uint32_t XE::wrapDisplay13SignalLevels(', 'uint32_t XE::wrapDisplay13TrainingPattern(', 'static void abandonAltBoot(', 'void XE::wrapAlderLakeNSetupWorkLoop(', 'uint32_t XE::wrapBootModeCompare(', 'bool XE::prepareDisplay13RGBMode(', 'uint32_t XE::selectBootMode(', 'void *XE::wrapBootResourceInit(', 'bool XE::display13BootPanelDSCOff(', 'uint32_t XE::wrapDisplay13PortTraining('])
 # Invoke the registered mutating caller on the Display12 side of the same producer.
 methods += '\n#define __builtin_return_address(n) uintptr_t(1)\n' + fn('bool XE::wrapTGLRetainedMode(')
 methods += '\n#undef __builtin_return_address\n' + fn('bool XE::prepareDisplay12RGBMode(')

@@ -37,7 +37,8 @@ uint32_t nativeMode(void*,void*,const void*){++modeCalls;return modeResult;}
 void nativeStop(IOService*,IOService*,OSObject*,uint8_t){++stopCalls;}
 void notify(void*,void*,uint32_t value){assert(value==1);++notifications;}
 struct XE {
- bool display13FBTCHooksReady=true;
+ bool display13FBTCHooksReady=true,display13AltBootReady=false;
+ static bool altModeRejected(void*){assert(false);return false;}
  struct Wiring{unsigned dsi=0;operator unsigned()const{return dsi;}}adlnOutputWiring;void *adlnPlatform=nullptr;
  uintptr_t orgDisplay13TCSetMode=reinterpret_cast<uintptr_t>(nativeMode),display13TCNotify=reinterpret_cast<uintptr_t>(notify);
  uintptr_t orgAlderLakeNDisableDisplay=reinterpret_cast<uintptr_t>(nativeStop);

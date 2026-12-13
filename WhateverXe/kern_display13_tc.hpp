@@ -54,7 +54,7 @@ struct Lanes {
         const auto now=capture(io,p);return valid() && now.mask==mask && now.pin==pin;
     }
 };
-// Read-only physical certificate for an inherited fixed link. This never takes
+// Read-only physical certificate for an inherited TC link. This never takes
 // ownership or programs the PLL. Callers must select the physical Display13
 // backend before reading TCSS; TGL uses a different ownership mechanism.
 // Protocol/source, sink and PLL frequency are separate certificates. An
@@ -94,6 +94,21 @@ struct Boot {
         if(io.read(0x45404)!=b.power || io.read(0x45454)!=b.ddiPower || !b.valid())return {};
         return b;
     }
+    // Only a fixed DP source may be observed before acquiring ownership.
+    template<class IO> static Boot source(IO &io,bool admitted,unsigned ddi,bool dp,bool alt,bool initial=false) {
+        return capture(io,admitted,ddi,0,initial && dp && !alt,alt?3:4);
+    }
+    // The access lease can change PW reference bits since the original
+    // observation. Revalidate the actual stream, including its destination.
+    template<class IO> static unsigned activeAltWidth(IO &io,unsigned ddi) {
+        const auto b=capture(io,true,ddi,0,false,3);
+        if(!b.valid() || !io.readable(0x60400) || !io.readable(0x70008))return 0;
+        const auto trans=io.read(0x60400),conf=io.read(0x70008);
+        const unsigned width=((trans>>1)&7)+1;
+        return (trans&0xff000000)==(0x82000000|((ddi+1)<<27)) &&
+            conf!=UINT32_MAX && (conf&0xc0000000)==0xc0000000 &&
+            (width==1 || width==2 || width==4) && ((b.buffer>>1)&7)==width-1 ? width : 0;
+    }
     template<class IO> bool unchanged(IO &io) const {
         if(!valid())return false;
         const auto now=capture(io,true,port.ddi,pipe,ownershipOptional,mode);
@@ -108,7 +123,7 @@ struct Boot {
 struct Ownership {
     uintptr_t owner {},identity {};Port port;bool active {};
     Ownership()=default;Ownership(const Ownership&)=delete;Ownership& operator=(const Ownership&)=delete;
-    template<class IO> Result acquire(IO &io,uintptr_t who,uintptr_t object,unsigned ddi,bool adopt=false,unsigned mode=4) {
+    template<class IO> Result acquire(IO &io,uintptr_t who,uintptr_t object,unsigned ddi,bool adopt=false,unsigned mode=4,bool continuing=false) {
         Result r;Port p;if(!who || !object || !Port::resolve(ddi,p))return r;
         if(owner && (owner!=who || identity!=object || port.ddi!=ddi)){r.status=Status::InUse;return r;}
         if(!io.powerHeld(who,object,ddi)){r.status=Status::NoPower;return r;}
@@ -117,6 +132,10 @@ struct Ownership {
         if(initialReady==UINT32_MAX){r.status=Status::Unavailable;return r;}
         if(!Port::modeMatches(initialReady,mode)){r.status=Status::UnsupportedMode;return r;}
         r.before=io.read(p.buffer);if(r.before==UINT32_MAX){r.status=Status::Unavailable;return r;}
+        if(continuing && (!adopt || mode!=3 || owner || (r.before&0x800000c0)!=0x80000040 ||
+           !(initialReady&4) || !Boot::activeAltWidth(io,ddi))) {
+            r.status=Status::NeedsAdoption;return r;
+        }
         if(owner && active && !(r.before&64)) {r.status=Status::Readback;return r;}
         if(!owner && ((r.before&0x80000040U)!=0) && (!adopt || !io.inheritedVerified(who,object,ddi))) {
             r.status=Status::NeedsAdoption;return r;
