@@ -56,30 +56,52 @@ when their work informed a change.
 
 Before implementation or test changes, read and apply the
 [contract maintenance rules](tests/README.md#maintaining-test-contracts).
-Before choosing a fix, distinguish the reported observation from the proposed
-cause. When two explanations imply different changes, use a comparison that
-can distinguish them. Reuse earlier measurements and check relevant reports
-and callers before assigning the fault to a particular configuration.
+
+**Plan the comparison.** Separate the reported observation, proposed cause
+and intended result. Record the baseline, existing uses to preserve and
+observations that would change the decision. When explanations imply
+different fixes, choose a comparison that distinguishes them. Reuse earlier
+measurements and check relevant reports and callers before assigning the
+fault to a particular configuration.
 Trace the affected consumer result to the production decision. Clarify units,
 numbering or ownership on the changed path wherever ambiguity could lead a
 later change to alter the wrong behavior.
-For agent-led changes whose conclusion depends on how a test represents part
-of the production behavior, or that change ownership or admission in a shared
-path, run a subagent review with no conversation history
-before the first handoff. Give the reviewer the goal, base, candidate and
-replay inputs so they can choose their own counterexample. The working session
-resolves findings and records which ones the author and reviewer discovered.
-For re-review, provide the original goal and acceptance criteria with the
-revised candidate. Both author and reviewer reassess the criteria whose
-evidence the finding or fix changed. If an incomplete fix could give the
-same observed result, use evidence that distinguishes those outcomes before
-accepting the candidate. Reuse evidence for unaffected criteria and state
-which conclusions remain open. An existing independent review of the same
-candidate and scope can be reused.
 Before adding a dependency or failure condition at a shared entry, identify
 which operation needs it. If another caller or use of the same entry worked
 without that operation, use it to check the old path, including side effects
 from loading the dependency.
+
+**Investigate and confirm the fix during implementation.** Keep trials on
+the task branch. Use focused reproductions, working controls and direct
+regression checks. Use diagnostic builds and real hardware as needed to
+distinguish causes and confirm the fix. Once the normal candidate commit,
+artifacts and supporting evidence are fixed, run the full applicable
+automated suite.
+
+**Review the fixed candidate.** Before broader hardware regression, conduct
+one independent technical review in a fresh desktop session with no inherited
+conversation history. Skip any separate pre-handoff review. Give the reviewer
+the goal, acceptance criteria, base, candidate, replay inputs and instructions.
+Have them choose and run their own counterexamples. Keep the checks and
+results auditable in the desktop session. Record who found each issue,
+how to reproduce it and what remains open.
+
+For corrections, reproduce the finding and verify the fix with focused
+checks. Repeat the full applicable suite on the revised normal candidate.
+Give the same reviewer the original criteria, both candidates and the
+response to each finding. The author and reviewer reassess changed
+assumptions and affected paths, including previously working uses.
+Choose evidence that distinguishes a complete fix from a partial one.
+Reuse matching evidence for unaffected criteria.
+
+**Verify and decide.** After technical clearance, run broader hardware
+regression where applicable. Verify the loaded components against the
+reviewed artifacts. The coordinator checks the results against the original
+criteria and decides adoption without another full review if the candidate,
+scope and evidence supporting clearance still match. Record the decision
+and remaining limits. Independently review and qualify the integrated
+release candidate, including unchanged components.
+
 Use independent expectations, preserve valid admission and test production
 entry-to-consumer behavior. A target excluded from one handler must reach
 another correct WEX handler or native behavior with an explicit compatibility
