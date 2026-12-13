@@ -35,7 +35,11 @@ code = code.replace('// POWER_IO', section('struct Display13FBTCAuxIO {','// Pan
 # Sample the boot BAR independently of the TC adapter's access.
 power = section('struct Display13FBPowerIO {','// Panel adapter may')
 raw = '*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+r)'
-code = code.replace(power, power.replace('return '+raw+';', 'return bootRead(r,'+raw+');'))
+# Instrument just the volatile load, whether returned immediately or
+# sampled in a local. The following writer targets the same BAR.
+read = section('uint32_t read(uint32_t r) const', 'void write(', power)
+assert read.count(raw) == 1 and code.count(power) == 1
+code = code.replace(power, power.replace(read, read.replace(raw, 'bootRead(r,'+raw+')')))
 code = code.replace("// SST_IO", section("struct Display13FBSSTIO {","struct Display13FBDBUFIO {"))
 code = code.replace('// INSPECT', inspect)
 methods = [
