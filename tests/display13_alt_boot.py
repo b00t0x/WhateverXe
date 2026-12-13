@@ -44,6 +44,8 @@ methods = [
     'XELP::LinkRequirements XE::framebufferLinkRequirements(', 'unsigned XE::display13TCTarget(',
     'uint32_t XE::wrapDisplay13TCMode(',
     'void XE::wrapAlderLakeNPowerInit(', 'void XE::wrapAlderLakeNSetupWorkLoop(',
+    'bool XE::display13DeferClock(', 'bool XE::display13HDMIPort(', 'bool XE::display13MainLinkAUX(',
+    'uint32_t XE::wrapDisplay13DisablePort(', 'void XE::wrapDisplay13TCDisableClocks(',
     'bool XE::display13StopTranscoder(', 'uint8_t *XE::display13SSTPort(', 'bool XE::prepareDisplay13RGBMode(',
     'bool XE::display13AUXReady(', 'uint32_t XE::readDisplay13AUX(', 'uint32_t XE::wrapDisplay13RunAUX(',
     'uint32_t XE::wrapBootModeCompare(', 'uint32_t XE::selectBootMode(',
@@ -68,11 +70,12 @@ with tempfile.TemporaryDirectory(prefix='alt-boot-') as d:
                    if re.match('^[0-9a-fA-F]+ . ',line)}
         (tmp/'symbols').write_text(''.join(f'{name} {offset}\n' for name,offset in symbols.items()))
         for at, target in [(0x3ff44,0x4360a),(0x4fca1,0x4f044),(0x50ef2,0x4f044),
-                           (0x3118c,0x693ec),(0x31194,0x31726),(0x695a7,0x4f9d4)]:
+                           (0x3118c,0x693ec),(0x31194,0x31726),(0x695a7,0x4f9d4),
+                           (0x310d9,0x68900),(0x68a88,0x4d34c),(0x4d5bb,0x1e4c),(0x4dbba,0x6da26)]:
             assert b[at]==0xe8 and at+5+int.from_bytes(b[at+1:at+5],'little',signed=True)==target,hex(at)
         args=[path,tmp/'symbols']
         flags=['-arch','x86_64']
     (tmp/'test.cpp').write_text(code)
-    subprocess.run(['clang++','-std=c++17','-O1','-g',*flags,'-I'+str(root/'WhateverXe'),
+    subprocess.run(['clang++','-std=c++17','-O1','-g',*flags,'-I'+str(root/'WhateverXe'),'-I'+str(tests),
                     str(tmp/'test.cpp'),'-o',str(tmp/'test')],check=True)
     subprocess.run([tmp/'test',*args],check=True)

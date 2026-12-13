@@ -143,6 +143,33 @@ source PHY are modeled. The installer must reject a loaded donor that skips
 the wait, changes its callee, or drops the poll increment. Physical
 equalization requires a hardware run.
 
+### Two active outputs in `display13_alt_boot_native`
+
+Run with the pinned TGL framebuffer. Compare a transferred DP Alt Mode
+with a later connection after eDP boot. Start offline with a running
+external SST on B and a surviving panel on A. Keep the real offline
+selection, controller and plane disable, TRANS_CONF wait, port HAL and
+clock dispatch. Check the writes and their order through the WEX
+transcoder, DDI and PLL adapters. After modeled retirement, execute the
+native resource release through PG and Mode 0 and check a later panel RGB
+request at the comparison branch and MSA register. Cover an extra AGDC
+PG3 reference and its later return separately from the port leases.
+
+Intel TGL Display Engine Vol. 12 pp. 147–148 and 408 distinguish the
+pipe stop, port stop, link power and AUX lifetimes. Linux v6.12
+`intel_tc.c` uses the ADL-P PHY ownership handshake. A transferred
+logical reference alone gives no authority to clear a borrowed driver
+request. Check driver bits separately from state acknowledgements.
+The fixed donor continues after 20 unsuccessful polls. Neither its zero
+return nor its path state authorizes WEX to release a live link.
+
+The panel handoff, remap and wake, connection result, interrupt delivery,
+MMIO responses, recursive locks, trigger, scaler, audio, transport,
+backing retirement and path list operations are modeled boundaries. PG
+calls use the production bridge without the kernel gate. This replay
+cannot establish physical power removal, panel visibility, asynchronous
+progress or recovery from a hang.
+
 ## Maintaining test contracts
 
 `tgl_vdenc_cpp` checks legacy AVC VDEnc conversion within a padded native-owned
@@ -572,7 +599,7 @@ allocation and power. Real overlapping callbacks require hardware evidence.
 | Deferred Display13 clock (`display13_training_frontend.py`) | Exact donor stop caller defers clock removal until DDI buffer/transcoder stop. Reentry with the same owner/value is the same pending operation | Actual deferred request and stop consumer with the real power bridge and mocked MMIO. Identical repetition stays pending without a fault; conflicting values stay suppressed without overwriting the request; running DDI prevents clock removal. Physical disable timing remains outside the model |
 | `compat_producer.py` | Immutable ABI3 binding and port modes from the exact donor/Compat contract. Legacy ABI3 rejects a nonzero Alt mask | Real WEX bind, port state, direct HAL mode and both HPD dispatchers. A mixed eDP/TC board retains its panel path when a TC hook is absent and uses the same pinned provider after the TC path becomes available. A pre-Alt provider gets the representable subset. Complete Compat is executed. Native state/HPD leaves, hook installation and hardware are boundaries |
 | `display13_tiling.py` | Shared IRQ/power/clock and multi-output retirement precede native startup. The firmware transcoder identifies the boot output | Actual start prelude, provider properties and deferred boot selector. A missing TC hook permits eDP boot and blocks fixed TC boot before TC capture; restoring it reaches the existing handoff. A missing DP Alt boot capability still rejects an active Alt GOP. The supplied capability permits preparation. Readout, final boot-memory preparation and native start are boundary models |
-| `display13_alt_boot`, `display13_alt_boot_native` | A single pipe A SST on an owned DP Alt port must keep its PHY through transfer. Refuse failed setup before attaching a boot path, return only unused Mode references before transfer, and abort both SST branches on loss during receiver comparison. | Production bootstrap and deferred preparation, power, TC, memory, workloop, resource and first mode adapters with modeled PCI, MMIO, IRQ delivery, AUX and IOKit. The native variant checks the fixed donor, runs the route installers with RAM jumps, executes boot selection and the base mode store, and follows the patched comparator and caller branches to their first destinations. The comparator result, plane programming, notifications and GPU allocation are modeled here. See the separate handoff and resource replays for native bodies. Physical output and acceleration require hardware. |
+| `display13_alt_boot`, `display13_alt_boot_native` | A single pipe A SST on an owned DP Alt port must keep its PHY through transfer. Refuse failed setup before attaching a boot path, return only unused Mode references before transfer, and abort both SST branches on loss during receiver comparison. | Production bootstrap and deferred preparation, power, TC, memory, workloop, resource and first mode adapters with modeled PCI, MMIO, IRQ delivery, AUX and IOKit. The native variant checks the fixed donor, runs the route installers with RAM jumps, executes boot selection and the base mode store, and follows the patched comparator and caller branches to their first destinations. The comparator result, initial plane programming, notifications and GPU allocation are modeled here. The native offline replay below also covers two active pipes. See the separate handoff and resource replays for native bodies. Physical output and acceleration require hardware. |
 | Display13 boot link depth (`display13_linear_dp.cpp`, `display13_fb_memory.cpp`, `display13_boot.cpp`) | Linux v6.12 `i915_reg.h` TRANS_DDI_BPC encodes 8/10/6/12 bpc as 0/1/2/3; lane width is a different field. The four-byte RGB plane does not require an 8-bpc output link | Actual source readout, plane conversion, GGTT backing inspector and multi-output parking retain the firmware depth. Reserved depths fail before writes/PTE reads; drift is refused. This preserves a firmware link, not HDR or native deep-color modeset support |
 | `display13_boot_handoff.py`, `display13_training_frontend.py`, `display13_sst.py` | Fixed donor `resetSoftwareState` initializes Combo mode to 0 before `setPortMode`; exact physical config, access owner and TC modes remain required | Production setup-workloop -> SST selection -> boot AUX adoption -> port stop/re-enable, and training wrappers. Prequalified framebuffer memory and provider IRQ registration are boundaries. `display13_sst_native` checks producer bytes and replays existing native port operations; full native startup and physical link training are outside the model |
 | Current eDP link rate (`display13_boot_handoff`, `display13_aux_native`, `tgl_boot_depth`) | [#20](https://github.com/b00t0x/WhateverXe/issues/20#issuecomment-6858884522) and [#236](https://github.com/b00t0x/WhateverXe/issues/236#issuecomment-7297259054) supply the selected-table HBR2 case. The fixed donor accepts `0x14` as 540 MHz and `0x0a` as 270 MHz. | The handoff publishes the matched rate to the partial plan and rejects the same table with a 270 MHz source. The AUX fixture installs the replacement addresses from the production route requests into the fixed donor, then executes its `getCurrentDisplayMode` and `GetStreamAccessAUX`. Registering the raw reader causes mode selection to fail. Controls check the adjacent bytes, raw AUX reads from other callers, PLL lock loss, selection drift, an unreadable entry and a rate with no legacy code. The fixture supplies the AUX leaves, PLL and receiver state, mode list, and RAM jumps that stand in for Lilu routing. AGDP policy execution and physical output require separate evidence. |

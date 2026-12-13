@@ -67,7 +67,14 @@ struct IOFilterInterruptEventSource:OSObject {
 } irq;
 alignas(8) uint32_t bar[0x1000000/4];
 uint32_t &reg(unsigned r){assert(r<sizeof(bar)&&!(r%4));return bar[r/4];}
-void IODelay(unsigned){++reg(0x70040);}
+unsigned ackPLL;
+void IODelay(unsigned us){
+ if(ackPLL && us==10){
+  auto &pll=reg(ackPLL);
+  if(!(pll&0x80000000))pll&=~0x40000000;
+  if(!(pll&0x08000000))pll&=~0x04000000;
+ }else ++reg(0x70040);
+}
 struct IOMemoryMap {
  unsigned length=sizeof(bar);
  unsigned getLength(){return length;}
@@ -225,6 +232,15 @@ struct XE {
  static unsigned readDisplay13AUX(void*,unsigned,void*,unsigned);
  static unsigned wrapDisplay13TCSetMode(void*,void*,const void*);
  static uint8_t *display13SSTPort(void*);
+ uintptr_t orgDisplay13DisablePort=0,orgDisplay13TCDisableClocks=0;
+ static bool comboClockTarget(void*,void*,void*){assert(false);return false;}
+ static bool comboBeginClock(void*,void*,bool,bool&){assert(false);return false;}
+ static void comboEndClock(){assert(false);}
+ static bool display13HDMIPort(void*);
+ static bool display13MainLinkAUX(void*,bool,bool=false);
+ static unsigned wrapDisplay13DisablePort(void*);
+ static void wrapDisplay13TCDisableClocks(void*,void*,void*);
+ static bool display13DeferClock(void*,uint64_t,uint32_t,uintptr_t);
  static bool display13StopTranscoder(void*);
  uintptr_t orgTGLPathLookup=0;
  static uint32_t wrapBootModeCompare(void*,void*,void*,void*,const void*,void*);
@@ -389,9 +405,11 @@ void redirect(unsigned at,unsigned slot,uintptr_t fn){
 unsigned unlocks,failures;
 void unlock(void *lock){assert(lock==&simple);++unlocks;}
 void report(){++failures;}
-void replay(KernelPatcher &p) {
- assert(p.routes.at(0x4360a)==uintptr_t(XE::wrapAltSetupBoot));
- assert(p.routes.at(0x30f10)==uintptr_t(XE::wrapAltSetDisplay));
+void replay(KernelPatcher &p,bool added) {
+ if(!added){
+  assert(p.routes.at(0x4360a)==uintptr_t(XE::wrapAltSetupBoot));
+  assert(p.routes.at(0x30f10)==uintptr_t(XE::wrapAltSetDisplay));
+ }else assert(!p.routes.count(0x30f10) && !p.routes.count(0x31726));
  assert(p.routes.at(0x5fcb8)==uintptr_t(XE::wrapDisplay13TCMode));
  assert(state.display13TCBaseMode==uintptr_t(image+0x1b4c8));
  redirect(0x4362a,0x300000,uintptr_t(probe));
@@ -413,7 +431,7 @@ void replay(KernelPatcher &p) {
  bytes(0x4fcb1,{0xb8,1,0,0,0,0x41,0x5e,0x41,0x5d,0x41,0x5c,0xc3});
  bytes(0x31188,{0x53,0x48,0x89,0xf3});
  redirect(0x3118c,0x300080,p.routes.at(0x693ec));
- redirect(0x31194,0x3000a0,p.routes.at(0x31726));
+ if(!added)redirect(0x31194,0x3000a0,p.routes.at(0x31726));
  bytes(0x30fe2,{0xeb,0x23}); // no optional display manager, enter 31007
  bytes(0x31009,{0x5b,0xc3});
  bytes(0x50eee,{0x48,0x83,0xec,8});
@@ -423,7 +441,8 @@ void replay(KernelPatcher &p) {
 }
 std::vector<uint8_t> donor;
 KernelPatcher patcher;
-void run(unsigned port,unsigned index,Case test) {
+#include "display13_alt_offline.inc"
+void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=false) {
  sampledLoss=false;ddi=port;scenario=test;starts=attachments=enables=disables=logical=notifies=reads=baseCalls=0;
  auto &c=display13FBPower;c.~Context();new(&c)Context;
  refs.clear();state={};display13FBIRQ={};irqIO=IRQModel::IO{};memset(bar,0,sizeof(bar));
@@ -459,12 +478,17 @@ void run(unsigned port,unsigned index,Case test) {
  if(test==WrongMode)reg(phy.ready)=4;
  if(test==BadPTE)reg(0x800000+8*(xelpMemory.bytes/4096-1))^=4096;
  IOPCIDevice pci;
+ if(added){
+  reg(0x45454)=reg(0x45444)=3;reg(0x60400)=0x8a010102;reg(0x46140)=0x10000000;
+  reg(0x64000)=0x80000002;reg(0x70180)=0x94000008;reg(0x70028)=0x2a0f;
+  reg(phy.buffer)=0x80;reg(phy.pll)=reg(phy.clock)=0;reg(0x44470)=0;
+ }
  state.bootstrap(&pci);
  assert(state.adlnNativeReady==(ddi==3 && state.display13BootReady));
- assert(state.display13AltDDI==ddi && state.display13PreparedDDI==UINT32_MAX);
+ assert(state.display13AltDDI==(added?UINT32_MAX:ddi) && state.display13PreparedDDI==UINT32_MAX);
  assert(state.display13BootReady==(test!=NoOwner && test!=WrongMode && test!=BadPTE));
  if(!state.display13BootReady)return;
- assert(reg(phy.buffer)==0x80203742);
+ assert(reg(phy.buffer)==(added?0x80:0x80203742));
  state.tglPortByDDI=uintptr_t(getPort);
  if(image){
   if(test==Good && ddi==3) {
@@ -480,8 +504,8 @@ void run(unsigned port,unsigned index,Case test) {
   }
   memcpy(image,donor.data(),donor.size());patcher.routes.clear();
   state.install(patcher,uintptr_t(image),donor.size());
-  assert(state.display13AltBootReady && state.display13PortReady(ddi,true));
-  replay(patcher);
+  assert(state.display13AltBootReady==!added && state.display13PortReady(ddi,!added));
+  replay(patcher,added);
  }else {
   // CPU mode models the presence of the native hooks. Only donor mode
   // verifies their actual installation and call-site dispatch.
@@ -490,6 +514,13 @@ void run(unsigned port,unsigned index,Case test) {
  }
  state.display13TCBaseMode=uintptr_t(baseMode);
  state.orgFramebufferStart=uintptr_t(start);state.orgAlderLakeNSetupWorkLoop=uintptr_t(setupLoop);
+ if(added){
+  // Model the panel handoff at the power bridge after native route selection.
+  c.controller=f.ctl;c.access=f.access;c.map=&mapping;c.power=power;
+  state.orgBootModeCompare=uintptr_t(compare);
+  attach(f.fb,ddi);
+  offline::run(f,phy,pending,true);return;
+ }
  if(test==WrongSource)reg(0x60400)^=1U<<27;
  if(test==NoBase)state.display13TCBaseMode=0;
  auto ctl=reinterpret_cast<IOService*>(f.ctl);
@@ -558,6 +589,7 @@ void run(unsigned port,unsigned index,Case test) {
   assert(XE::wrapAltSetDisplay(f.fb,0,0)==(test==Unplug?0:kIOReturnNotReady));
   assert(offlineStops==unsigned(test==Unplug));
  }
+ if(pending){offline::run(f,phy,pending,false);return;}
  // Model completion of the native pipe/buffer stop and PLL acknowledgements.
  // Neither a lost owner nor a live transcoder may pass clock stop.
  struct StopIO:Display13FBTCIO {
@@ -603,5 +635,7 @@ int main(int argc,char **argv){
  for(unsigned d:{3U,4U,5U,6U})for(unsigned i:{0U,1U})
   for(auto t:{Good,NoOwner,WrongMode,BadPTE,Busy,Narrow,ExitDuringMode,MissingPort,Unbound,
               BeforeTransfer,AfterTransfer,Changed,ReadError,Unplug,Lost,NoBase,WrongSource,PowerFailure,NewAux,NoRepresentative,InFlight,NoMode,NoLoop,LostAgain,LostFinal,LostMode,LostFirst})run(d,i,t);
+ if(image)for(unsigned d:{3U,4U,5U,6U})for(unsigned n:{4U,5U,19U,20U})
+  for(bool added:{false,true})run(d,1,Changed,n,added);
  puts(image?"PASS donor TC routes, representative, base Mode and compare/caller branches":"PASS CPU Alt bootstrap, start, ownership, handoff, resource and mode outcomes");
 }
