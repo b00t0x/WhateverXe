@@ -57,6 +57,7 @@ methods = [
     'bool XE::display13AUXReady(', 'uint32_t XE::readDisplay13AUX(', 'uint32_t XE::wrapDisplay13RunAUX(',
     'uint32_t XE::wrapBootModeCompare(', 'uint32_t XE::selectBootMode(',
     'uint32_t XE::wrapDisplay13TCSetMode(', 'void *XE::wrapBootResourceInit(',
+    'static bool display13WriteScanout(', 'static bool display13ModeStatus(',
     'uint32_t XE::wrapAltSetupBoot(', 'bool XE::altModeRejected(',
     'uint32_t XE::wrapAltLogicalBuffer(', 'uint32_t XE::wrapAltSetDisplay(',
     'bool XE::processDisplay13AltBoot(', 'bool XE::processDisplay13FramebufferTC(']

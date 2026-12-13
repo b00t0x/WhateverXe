@@ -157,6 +157,7 @@ struct KernelPatcher {
   assert(n>p->size && !memcmp(where,p->before,p->size));
   if(fail!=1)memcpy(where,p->after,p->size);
  }
+ void routeBlock(uintptr_t at,const uint8_t *data,size_t n){memcpy(reinterpret_cast<void *>(at),data,n);}
  Error getError(){return Error::NoError;}
  void clearError(){}
 };
@@ -487,7 +488,7 @@ void replay(KernelPatcher &p,bool added) {
  bytes(0x31188,{0x53,0x48,0x89,0xf3});
  redirect(0x3118c,0x300080,p.routes.at(0x693ec));
  if(!added)redirect(0x31194,0x3000a0,p.routes.at(0x31726));
- bytes(0x30fe2,{0xeb,0x23}); // no optional display manager, enter 31007
+ bytes(0x30fe4,{0xeb,0x21}); // no optional manager, keep the shared status in EBX
  bytes(0x31009,{0x5b,0xc3});
  bytes(0x50eee,{0x48,0x83,0xec,8});
  redirect(0x50ef2,0x3000c0,p.routes.at(0x4f044));
@@ -496,6 +497,11 @@ void replay(KernelPatcher &p,bool added) {
 }
 std::vector<uint8_t> donor;
 KernelPatcher patcher;
+void prepareImage(){
+ memcpy(image,donor.data(),donor.size());patcher.routes.clear();
+ // Production installs the shared status path before the optional Alt routes.
+ assert(display13ModeStatus(patcher,uintptr_t(image)));
+}
 #include "display13_alt_offline.inc"
 void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=false) {
  sampledAt=sourceSamples=nativeComparisons=0;ddi=port;scenario=test;starts=attachments=enables=disables=logical=notifies=reads=baseCalls=0;
@@ -551,7 +557,7 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
   if(test==Good && ddi==3) {
    for(unsigned failure:{0x4f044U,0x4360aU,0x30f10U,0x31726U,0x4fca6U,0x31195U}) {
     auto saved=state;patcher.fail=failure;
-    memcpy(image,donor.data(),donor.size());patcher.routes.clear();
+    prepareImage();
     if(failure==0x4fca6 || failure==0x31195)image[failure]^=1;
     state.install(patcher,uintptr_t(image),donor.size());
     assert(!state.display13PortReady(ddi,true) && state.display13PortReady(ddi));
@@ -559,7 +565,7 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
     state=saved;patcher.fail=0;
    }
   }
-  memcpy(image,donor.data(),donor.size());patcher.routes.clear();
+  prepareImage();
   state.install(patcher,uintptr_t(image),donor.size());
   assert(state.display13AltBootReady==!added && state.display13PortReady(ddi,!added));
   replay(patcher,added);

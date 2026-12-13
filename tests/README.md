@@ -143,6 +143,53 @@ source PHY are modeled. The installer must reject a loaded donor that skips
 the wait, changes its callee, or drops the poll increment. Physical
 equalization requires a hardware run.
 
+### Scanout exchange in `display13_scanout_native`
+
+Run on x86-64 macOS with the fixed c004fc1a framebuffer, bd1a21f5 graphics
+driver and the matching RELEASE executable in its build directory.
+
+```sh
+python3 tools/test.py --only display13_scanout_native --require display13_scanout_native \
+  --donor "$FB" --accelerator "$GPU" --wex-release "$WEX"
+```
+
+The replay checks both donor hashes and the RELEASE manifest against the
+executable and its sources. It invokes the linked framebuffer installer,
+then the installed initial allocation branch at 6770a and the original
+setDisplayMode at 30f10 in RAM. The C++ fixture uses the build's compiler
+options to supply private layouts, vtable slots and boot state. Allocation,
+release, setup, backing inspection, publication and cleanup run in the
+product and the two donors. Corrupting a callee, import, stack operand,
+status consumer, write or route must prevent the affected installation.
+
+The independent expectations come from the allocation bool consumed at
+6770f, the GPU allocation and map reference lifetimes at 7e5b2 and 7e772,
+and the mode caller's order and logical error branch at 31199. On failed
+exchange neither base selection nor the store may run. A later inspection
+failure can follow one store. Both must skip mode, logical allocation and
+transaction, balance notifications and return failure. A 1920×1080 timing
+with bit 4 at +14 set requests the logical buffer. Failure at 31790 must
+preserve the completed mode call and return its allocation error. Check
+both exchange directions, base zero, unchanged backing, extra slot and
+partial PTE ownership, nested calls, single and multiple outputs, the DSI
+skip and Alt ownership loss. The Alt replay below covers legitimate stops.
+
+For comparison, run `python3 tests/display13_scanout.py "$FB" "$GPU"
+--product "$WEX" --source-root "$SOURCE" --case ok --case gpu` against
+each matching build. Swapping the two private publication and setup thread
+fields should preserve both results. Forcing setup to report success after
+failed GPU allocation should let mode and transaction run and fail the
+counter check. The original unchecked exchange also selects and stores a
+base on that failure. The separate record shortage case intercepts an
+invalid slot before the table read.
+
+Lilu routes, IOKit objects, successful cursor preparation, disposal,
+platform selector dispatch, locks, interrupts, registers, OS allocation,
+mapping, timing validation, hardware mode and stop operations, transaction
+and notification recipients are modeled. The replay uses synthetic failure
+inputs. It cannot establish real memory pressure, concurrency, physical
+output, GPU operation or recovery.
+
 ### First SST comparison in `display13_alt_boot` and `display13_alt_boot_native`
 
 Keep the query caller boolean. At the setting caller, sample the boot
@@ -489,6 +536,8 @@ python3 tools/test.py --accelerator /path/to/AppleIntelTGLGraphics --only tgl_gt
 `--list` includes modes whose inputs are absent. `--only` is repeatable and
 accepts shell-style patterns; quote patterns to keep the shell from expanding
 them. `--require` also selects its matches and makes missing inputs a failure.
+Always include `--only` to limit a run. With just `--require` the runner
+still selects the full inventory.
 Default CPU checks can succeed with optional binary checks skipped. The result
 records those omissions; that success must not be described as binary replay.
 The `binary-check` kind means an original input was supplied. Individual

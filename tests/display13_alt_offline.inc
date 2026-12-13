@@ -101,7 +101,7 @@ void routes(){
  // Omit display manager and persistence as in the first-mode replay.
  memcpy(image+0x31009,donor.data()+0x31009,18);
  bytes(0x30f34,{0xe9});put(image,0x30f35,0x30fbb-0x30f39);
- bytes(0x30f84,{0xe9});put(image,0x30f85,0x31007-0x30f89);
+ bytes(0x30f84,{0xe9});put(image,0x30f85,0x30fe2-0x30f89);
  put(image,0xc80a8,&canary);
  // Audio, HDCP, VRR, flip IRQ, packets, DSC, scaler, FEC and trigger leaves.
  for(auto at:{0x4d4e2,0x4d4ea,0x4d5a3,0x4d5ed,0x4d95a,0x4d99c,0x4d9aa,

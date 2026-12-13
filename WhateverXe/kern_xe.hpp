@@ -530,7 +530,16 @@ private:
 	static uint64_t wrapAlderLakeNClockCalculate(IOService *controller,uint64_t minimumHz);
 	mach_vm_address_t adlnHasExternalDisplay {};
 	static bool wrapAlderLakeNScanoutAllocate(IOService *framebuffer);
-	static void wrapAlderLakeNScanoutSetup(IOService *framebuffer);
+	__attribute__((noinline)) bool processDisplay13Scanout(KernelPatcher &,size_t,mach_vm_address_t,size_t,
+		KernelPatcher::RouteRequest (&)[3]);
+	mach_vm_address_t adlnReturnSlot {};
+	struct ScanoutExchange;
+	struct ScanoutResult {uint32_t status; IOService *controller;};
+	static ScanoutResult wrapAlderLakeNScanoutSetup(IOService *framebuffer);
+	static bool adlnReplaceScanout(IOService *,ScanoutExchange *);
+	static bool adlnAllocateScanout(IOService *,ScanoutExchange *);
+	static void adlnDiscardScanout(IOService *,const ScanoutExchange &);
+	static bool adlnFreeScanout(IOService *);
 	static void wrapAlderLakeNScanoutFree(IOService *framebuffer);
 	static bool adlnFreeStoppedPipe(IOService *framebuffer);
 	static void wrapAlderLakeNFreePath(IOService *framebuffer,OSObject *path);

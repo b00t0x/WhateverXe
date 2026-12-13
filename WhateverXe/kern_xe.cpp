@@ -5562,6 +5562,108 @@ static Display13FBMemory::Readout display13FBInspectMemory(IOService *fb,bool bo
 
 
 
+static bool display13WriteScanout(KernelPatcher &patcher,mach_vm_address_t address,const uint8_t *bytes,size_t length) {
+	patcher.routeBlock(address,bytes,length);
+	const bool ok=patcher.getError()==KernelPatcher::Error::NoError &&
+		!memcmp(reinterpret_cast<void *>(address),bytes,length);
+	patcher.clearError();
+	return ok;
+}
+
+static bool display13ModeStatus(KernelPatcher &patcher,mach_vm_address_t address) {
+	// SysV integer pair from the routed setup: EAX status, RDX controller.
+	// Test status before preparing the original hwSetMode arguments.
+	const uint8_t check[]={0x85,0xC0,0x75,0x1A,0x48,0x89,0xD7,0x48,0x89,0xDE,0x4C,0x89,0xF2};
+	// Both failures enter 3119D with EAX set. Preserve it in callee-saved
+	// EBX across the optional manager notification. Ordinary exits clear EBX
+	// first. Only statistics increments are displaced at these two sites.
+	const uint8_t failed[]={0x89,0xC3,0x90,0x90,0x90,0x90,0x90,0xE9,0x3B,0xFE,0xFF,0xFF};
+	const uint8_t finish[]={0x31,0xDB,0x49,0x8B,4,0x24,0x48,0x8B,0xB8,0xD0,0,0,0,0x48,0x85,0xFF,0x74,0x13,
+		0x90,0x90,0x90,0x90,0x90,0x48,0x8B,7,0xBE,1,0,0,0,0xFF,0x90,0xD8,1,0,0,0x89,0xD8};
+	return display13WriteScanout(patcher,address+0x30FE2,finish,sizeof(finish)) &&
+		display13WriteScanout(patcher,address+0x3119D,failed,sizeof(failed)) &&
+		display13WriteScanout(patcher,address+0x3117F,check,sizeof(check));
+}
+
+// c004fc1a has one setupScanoutMemory caller. Keep both native decisions
+// (whether to exchange, and where to read the base) and the native mode
+// calls. The extra argument, return registers and error exit are private
+// to this checked pair. No status is shared between nested mode requests.
+bool XE::processDisplay13Scanout(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,
+                                   KernelPatcher::RouteRequest (&routes)[3]) {
+	if(size<0x690C0)return false;
+	const auto entry=[&](const char *name,unsigned offset) {
+		const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,name,address,size);
+		patcher.clearError();
+		return fn==address+offset;
+	};
+	// FNV-1a over fixed instruction spans only (exclusive end). These
+	// intra-image displacements have no external loader relocations.
+	const auto matches=[&](unsigned start,unsigned end,uint64_t expected) {
+		uint64_t hash=14695981039346656037ULL;
+		for(auto i=start;i<end;++i)hash=(hash^*reinterpret_cast<const uint8_t *>(address+i))*1099511628211ULL;
+		return hash==expected;
+	};
+	// Bare records are released here, outside native freeScanoutMemory.
+	// Check the allocator pair and zero initialization after KC binding.
+	const TGLPushImportRead kernelRead {reinterpret_cast<TGLPushWait::NoFaultCopy>(
+		patcher.solveSymbol(KernelPatcher::KernelID,"_ml_nofault_copy"))};
+	patcher.clearError();
+	const auto read=[&](uintptr_t target,void *output,size_t length) {
+		if(target>=address && length<=size && target-address<=size-length) {
+			memcpy(output,reinterpret_cast<const void *>(target),length);
+			return true;
+		}
+		return kernelRead(target,output,length);
+	};
+	const auto imported=[&](unsigned offset,uintptr_t expected) {
+		return XELPCall::importedCall(reinterpret_cast<const uint8_t *>(address+offset),5,address+offset,expected,read);
+	};
+	if(!imported(0x67D5C,reinterpret_cast<uintptr_t>(&IOMalloc)) ||
+	   !imported(0x67D75,reinterpret_cast<uintptr_t>(&bzero)) ||
+	   !imported(0x68CFF,reinterpret_cast<uintptr_t>(&IOFree)))return false;
+	if(!entry("__ZN21AppleIntelFramebuffer14setDisplayModeEii",0x30F10) ||
+	   !entry("__ZN21AppleIntelFramebuffer21allocateLogicalBufferEv",0x31726) ||
+	   !entry("__ZN31AppleIntelFramebufferController9hwSetModeEP21AppleIntelFramebufferPK29IODetailedTimingInformationV2",0x693EC) ||
+	   !entry("__ZN21AppleIntelFramebuffer17freeScanoutMemoryEv",0x68C92) ||
+	   !entry("__ZN21AppleIntelFramebuffer24isApertureMemoryRequiredEv",0x6905C) ||
+	   !entry("__ZN31AppleIntelFramebufferController13setupFBMemoryEP21AppleIntelFramebuffer",0x4B42A) ||
+	   !entry("__ZN31AppleIntelFramebufferController12freeFBMemoryEP21AppleIntelFramebuffer",0x4B516) ||
+	   !entry("__ZN31AppleIntelFramebufferController19FBMemMgr_GetGTTBaseEj",0x4AA94) ||
+	   !entry("__ZN31AppleIntelFramebufferController20FBMemMgr_AllocSysMemEj",0x56E76) ||
+	   !entry("__ZN31AppleIntelFramebufferController19FBMemMgr_FreeSysMemEj",0x570A6) ||
+	   !matches(0x30F10,0x30F5D,0xb11960e3d57d173aULL) || // saved RBX/R12, notification start
+	   !matches(0x30FE2,0x3101B,0x85cff5c9ac0048acULL) || // notification end, restore
+	   !matches(0x31155,0x311C7,0x5fa6eb4eb64a1edaULL) || // timing, mode and logical callers
+	   !matches(0x68FBC,0x690C0,0x76dc37aad9dcbd31ULL) || // setup, both branches and predicate
+	   !matches(0x67CDC,0x67D5C,0x58b4c46c8a581fa3ULL) || // slot calls or 64-byte allocation
+	   !matches(0x67D61,0x67D75,0x35874f1db76d9701ULL) ||
+	   !matches(0x67D7A,0x67DB5,0x667a55bcb84a6e66ULL) ||
+	   !matches(0x67DBA,0x67E6D,0xfe27f6f76c66b53eULL) || // GPU result -> bool
+	   !matches(0x67E89,0x67E8E,0xa0c3f84b4c87a8feULL) ||
+	   !matches(0x68CA4,0x68CFF,0xc2d0d7da05ffe415ULL) || // GPU release, size
+	   !matches(0x68D04,0x68D14,0xbb7d0179f4d9f577ULL) ||
+	   !matches(0x68D14,0x68D3E,0x2f10d9fe9b46bbe8ULL) || // SysMem then bitmap
+	   !matches(0x4B516,0x4B572,0xa485ce35d7aab3e0ULL))return false;
+	const auto distance=static_cast<int64_t>(reinterpret_cast<uintptr_t>(adlnReplaceScanout))-
+		static_cast<int64_t>(address+0x6901F);
+	if(distance<INT32_MIN || distance>INT32_MAX)return false;
+	const int32_t relative=static_cast<int32_t>(distance);
+	// Save RSI instead of padding with RAX. The two predicate calls can
+	// clobber RSI. Recover this setup's exchange record only on replacement.
+	const uint8_t save[]={0x56};
+	uint8_t replace[]={0x48,0x8B,0x34,0x24,0xE8,0,0,0,0,0x84,0xC0,0x74,0x31}; // jz 69054
+	memcpy(replace+5,&relative,4);
+	// Install the saved argument before Lilu copies the prologue. Only
+	// connect the private replacement after the setup wrapper owns entry.
+	if(!display13WriteScanout(patcher,address+0x68FC1,save,sizeof(save)) ||
+	   !patcher.routeMultipleShort(index,routes,arrsize(routes),address,size) ||
+	   !orgAlderLakeNScanoutAllocate || !orgAlderLakeNScanoutSetup || !orgAlderLakeNAperture)return false;
+	adlnReturnSlot=address+0x4B516;
+	return display13WriteScanout(patcher,address+0x69016,replace,sizeof(replace)) &&
+		display13ModeStatus(patcher,address);
+}
+
 bool XE::processDisplay13Framebuffer(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
 	// All offsets and entry bytes are from the exact c004fc1a donor. Do not
 	// fall through into the large TGL patcher or admit Display12 operations.
@@ -5717,7 +5819,8 @@ bool XE::processDisplay13Framebuffer(KernelPatcher &patcher,size_t index,mach_vm
 		{memorySymbols[1],wrapAlderLakeNScanoutSetup,orgAlderLakeNScanoutSetup},
 		{memorySymbols[2],wrapAlderLakeNAperture,orgAlderLakeNAperture}
 	};
-	display13FBMemoryHooksReady=display13FBPower.lock && memoryKnown && patcher.routeMultiple(index,memoryRoutes,arrsize(memoryRoutes),address,size);
+	display13FBMemoryHooksReady=display13FBPower.lock && memoryKnown &&
+		processDisplay13Scanout(patcher,index,address,size,memoryRoutes);
 	patcher.clearError();
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBMemoryHooksReady",display13FBMemoryHooksReady);
 	const auto stopFB=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN21AppleIntelFramebuffer14disableDisplayEb",address,size);
@@ -5856,7 +5959,7 @@ bool XE::processDisplay13FramebufferLifecycle(KernelPatcher &patcher,size_t inde
 	patcher.clearError();
 	// Six-byte first instruction boundary; the RIP counter begins at +11.
 	KernelPatcher::RouteRequest freeRoute(freeScanout,wrapAlderLakeNScanoutFree,orgAlderLakeNScanoutFree);
-	const bool memoryRouted=routed && memoryKnown && patcher.routeMultipleShort(index,&freeRoute,1,address,size);
+	const bool memoryRouted=routed && memoryKnown && patcher.routeMultipleShort(index,&freeRoute,1,address,size) && orgAlderLakeNScanoutFree;
 	patcher.clearError();
 	const char *disable="__ZN31AppleIntelFramebufferController14disableDisplayEP21AppleIntelFramebufferP21AppleIntelDisplayPathh";
 	const auto disableFn=patcher.solveSymbol<mach_vm_address_t>(index,disable,address,size);
@@ -7686,8 +7789,8 @@ bool XE::altModeRejected(void *fb,bool allowStop) {
 }
 
 // setDisplayMode ignores hwSetMode's return. Decline the next allocation
-// to skip transaction setup, preserving the native paired notifications.
-// The common exit still returns zero, so propagate this FB's rejection.
+// to skip transaction setup. The shared exit carries that error through
+// notification. Also catch owner loss outside the logical-buffer call.
 uint32_t XE::wrapAltLogicalBuffer(void *fb) {
     if(altModeRejected(fb))return kIOReturnNotReady;
     return FunctionCast(wrapAltLogicalBuffer,callbackXE->orgAltLogicalBuffer)(fb);
@@ -7697,7 +7800,7 @@ uint32_t XE::wrapAltSetDisplay(void *fb,int mode,int depth) {
     const bool offline=fb && !Display13FBMemory::field<uint8_t>(fb,0x1e0);
     if(altModeRejected(fb,offline))return kIOReturnNotReady;
     const auto result=FunctionCast(wrapAltSetDisplay,callbackXE->orgAltSetDisplay)(fb,mode,depth);
-    return altModeRejected(fb,offline)?kIOReturnNotReady:result;
+    return !result && altModeRejected(fb,offline) ? kIOReturnNotReady : result;
 }
 
 bool XE::processDisplay13AltBoot(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
@@ -7716,11 +7819,11 @@ bool XE::processDisplay13AltBoot(KernelPatcher &patcher,size_t index,mach_vm_add
     const uint8_t small[]={0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x48,0x83,0xec,0x10};
     const uint8_t large[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
     const uint8_t setupResult[]={0xe8,0xc1,0x36,0,0,0x85,0xc0,0x0f,0x84,0xb0,0,0,0};
-    const uint8_t success[]={0x31,0xc0};
+    const uint8_t modeStatus[]={0x89,0xd8}; // shared scanout status after notification
     const uint8_t exitJump[]={0xe9,0xab,4,0,0};
     const uint8_t result[]={0x44,0x89,0xe8};
     const uint8_t caller[]={0xe8,0x5b,0x82,3,0,0x48,0x89,0xdf,0xe8,0x8d,5,0,0,0x85,0xc0,0x74,0x18,
-        0x48,0xff,5,0xac,0x90,0x0a,0,0xe9,0x39,0xfe,0xff,0xff};
+        0x89,0xc3,0x90,0x90,0x90,0x90,0x90,0xe9,0x3b,0xfe,0xff,0xff};
     const uint8_t compare[]={0x4c,0x89,0xe7,0x4c,0x89,0xf6,0x4c,0x89,0xfa,0xe8,0x9e,0xf3,0xff,0xff};
     const uint8_t error[]={0x41,0x89,0xc5,0x48,0xff,5,0xdf,0xfb,8,0,0x49,0x8b,0xbc,0x24,0xb8,9,0,0};
     const uint8_t before[]={0x84,0xc0,0x74,0x3d,0x48,0xff,5,0x7f,0xfb,8,0};
@@ -7730,7 +7833,7 @@ bool XE::processDisplay13AltBoot(KernelPatcher &patcher,size_t index,mach_vm_add
     if(!entry(setup,0x4360a) || !entry(display,0x30f10) || !entry(logical,0x31726) ||
        !matches(0x4360a,small,sizeof(small)) || !matches(0x31726,small,sizeof(small)) ||
        !matches(0x30f10,large,sizeof(large)) || !matches(0x3ff44,setupResult,sizeof(setupResult)) ||
-       !matches(0x31007,success,sizeof(success)) || !matches(0x4fc7d,exitJump,sizeof(exitJump)) ||
+       !matches(0x31007,modeStatus,sizeof(modeStatus)) || !matches(0x4fc7d,exitJump,sizeof(exitJump)) ||
        !matches(0x5012d,result,sizeof(result)) ||
        !matches(0x3118c,caller,sizeof(caller)) || !matches(0x4fc98,compare,sizeof(compare)) ||
        !matches(0x4fc3f,error,sizeof(error)) || !matches(0x4fca6,before,sizeof(before)))return false;
@@ -9456,7 +9559,77 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBBootHandoffCheck",check,sizeof(check));
 }
 
+// Lives on the setup caller's stack under the FB recursive mutex. The
+// replacement branch alone can acquire anything to discard. In particular
+// an unchanged surface must survive a failed final inspection.
+struct XE::ScanoutExchange {
+	IOService *fb,*controller;
+	unsigned pipe;
+	uintptr_t owner;
+	bool complete {true},native {};
+	void *surface {};
+	unsigned slot {0xFF};
+};
+
+bool XE::adlnReplaceScanout(IOService *fb,ScanoutExchange *change) {
+	change->complete=false;
+	if(change->fb!=fb || !adlnFreeScanout(fb))return false;
+	change->complete=adlnAllocateScanout(fb,change);
+	return change->complete;
+}
+
+// Never use freeScanoutMemory for a bare record (the GPU callback already
+// unwound), or for a slot whose FreeSysMem could fail before freeFBMemory.
+// The latter is a void tail call even when PTE restoration was refused.
+void XE::adlnDiscardScanout(IOService *fb,const ScanoutExchange &change) {
+	using namespace Display13FBMemory;
+	auto &c=display13FBPower;
+	auto controller=change.controller;
+	if(!controller || (!change.surface && change.slot>=3))return;
+	IOLockLock(c.lock);
+	const bool sameOwner=controller==c.controller && boundPipe(c.pipe,fb)==change.pipe &&
+		change.owner==display13FBExpectedOwner(controller) &&
+		associations(controller,0x1C20,fb,0x4B90,display13FBExpectedOwner(controller),true,dsiLogicalSurface(fb)) &&
+		field<void *>(fb,0x4348)==change.surface && field<uint8_t>(fb,0x4288)==change.slot;
+	if(sameOwner && change.surface) {
+		auto &p=c.pipe[change.pipe];
+		__atomic_store_n(&p.publishedScanout,uintptr_t(0),__ATOMIC_RELEASE);
+		p.scanout={};
+	}
+	IOLockUnlock(c.lock);
+	if(!sameOwner)return;
+	if(change.surface) {
+		if(change.native) {
+			if(adlnSharedBinding(controller,reinterpret_cast<void *>(change.owner)))
+				FunctionCast(wrapAlderLakeNScanoutFree,callbackXE->orgAlderLakeNScanoutFree)(fb);
+		} else if(!field<uint32_t>(change.surface,0x38) && !field<uintptr_t>(change.surface,0x10) &&
+		          !field<uintptr_t>(change.surface,0x18)) {
+			bzero(reinterpret_cast<uint8_t *>(fb)+0x4348,sizeof(void *));
+			IOFree(change.surface,64);
+		}
+		return;
+	}
+	auto &sys=display13FBSysMem;
+	const auto slot=change.slot;
+	if(!sys.retireLock || !callbackXE->adlnReturnSlot)return;
+	IORecursiveLockLock(sys.retireLock);
+	if(allocatedSlot(controller,fb)==slot && (!slot || adlnSysMemClaim(controller,slot)==fb)) {
+		auto &stored=sys.slot[slot];
+		if(slot && stored.buffer && stored.framebuffer==fb && stored.pipe==change.pipe && pool(controller,slot).state==3)
+			adlnSysMemOperation(controller,slot,true);
+		const auto after=pool(controller,slot);
+		if(!stored.buffer && !stored.pages && !after.descriptor && after.state==(slot ? 0U : 1U) &&
+		   allocatedSlot(controller,fb)==slot)
+			reinterpret_cast<void (*)(IOService *,IOService *)>(callbackXE->adlnReturnSlot)(controller,fb);
+	}
+	IORecursiveLockUnlock(sys.retireLock);
+}
+
 bool XE::wrapAlderLakeNScanoutAllocate(IOService *fb) {
+	return adlnAllocateScanout(fb,nullptr);
+}
+
+bool XE::adlnAllocateScanout(IOService *fb,ScanoutExchange *change) {
 	auto &c=display13FBPower;if(!c.lock || !fb || fb->getMetaClass()->getClassSize()<0x4B90)return false;
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return false;
 	IORecursiveLockLock(mutex);
@@ -9471,7 +9644,10 @@ bool XE::wrapAlderLakeNScanoutAllocate(IOService *fb) {
 	}
 	if(dsiPendingTarget(fb) || dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return false;}
 	record[12]=pipe;record[13]=static_cast<uint32_t>(binding.status);record[14]=dual;
-	if(pipe<3 && !c.pipe[pipe].destroyingPath && (!dual || binding.status==TGLFBBinding::Status::Complete) &&
+	if((!change || (controller==change->controller && pipe==change->pipe &&
+		change->owner==display13FBExpectedOwner(controller) &&
+		!Display13FBMemory::field<uintptr_t>(fb,0x4348) && Display13FBMemory::field<uint8_t>(fb,0x4288)==0xFF)) &&
+		pipe<3 && !c.pipe[pipe].destroyingPath && (!dual || binding.status==TGLFBBinding::Status::Complete) &&
 		(c.bridge.bootAdopted || !pipe) && callbackXE->display13FBMemoryHooksReady && controller && c.bridge.begun &&
 		!c.bridge.state.faulted && !c.memoryFaulted &&
 		display13FBAssociations(controller,controller->getMetaClass()->getClassSize(),fb,fb->getMetaClass()->getClassSize(),display13FBExpectedOwner(controller)) &&
@@ -9490,6 +9666,11 @@ bool XE::wrapAlderLakeNScanoutAllocate(IOService *fb) {
 	if(admitted)allocated=FunctionCast(wrapAlderLakeNScanoutAllocate,callbackXE->orgAlderLakeNScanoutAllocate)(fb);
 	record[6]=allocated;IOLockLock(c.lock);
 	if(admitted) {
+		if(change) {
+			change->native=allocated;
+			change->surface=Display13FBMemory::field<void *>(fb,0x4348);
+			change->slot=Display13FBMemory::field<uint8_t>(fb,0x4288);
+		}
 		// Native allocation success alone is insufficient: verify backing
 		// before publishing an IRQ-visible identity or surface.
 		if(dual) {
@@ -9520,15 +9701,18 @@ bool XE::wrapAlderLakeNScanoutAllocate(IOService *fb) {
 	}
 	record[7]=Display13FBMemory::field<uint8_t>(fb,0x4288);record[8]=Display13FBMemory::field<uintptr_t>(fb,0x4348);
 	record[9]=static_cast<uint32_t>(r.status);record[10]=allocated;record[11]=pipe<3 ? c.pipe[pipe].scanout.gpu : 0;
-	if(admitted && pipe<3 && Display13FBMemory::identityAvailable(c.pipe,fb,pipe))c.pipe[pipe].memory=r;if(!allocated)adlnFault(c.memoryFaulted,__LINE__,static_cast<uint32_t>(r.status));
+	if(admitted && pipe<3 && Display13FBMemory::identityAvailable(c.pipe,fb,pipe))c.pipe[pipe].memory=r;
+	// The synchronous setup owner must still be able to remove its own
+	// verified SysMem mapping before the persistent fault closes that path.
+	if(!allocated && !change)adlnFault(c.memoryFaulted,__LINE__,static_cast<uint32_t>(r.status));
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);record[1]=2;
 	adlnPublishMemory("N97FBScanoutAllocate",pipe,record,sizeof(record));
 	adlnPublishMemory(bootScanout ? "N97FBMemory" : "N97FBBacking",pipe,&r,sizeof(r));return allocated;
 }
-void XE::wrapAlderLakeNScanoutSetup(IOService *fb) {
-	auto &c=display13FBPower;if(!c.lock)return;
+XE::ScanoutResult XE::wrapAlderLakeNScanoutSetup(IOService *fb) {
+	auto &c=display13FBPower;if(!c.lock)return {static_cast<uint32_t>(kIOReturnNotReady),nullptr};
 	auto mutex=fb && fb->getMetaClass()->getClassSize()>=0x4B90 ? Display13FBMemory::field<IORecursiveLock *>(fb,0x4220) : nullptr;
-	if(!mutex)return;
+	if(!mutex)return {static_cast<uint32_t>(kIOReturnNotReady),nullptr};
 	// Native setup can call the routed free/allocate wrappers after an
 	// accelerator binds. They take c.lock themselves. Serialize the FB with
 	// its native recursive mutex, never carry our owner lock across that call.
@@ -9537,7 +9721,14 @@ void XE::wrapAlderLakeNScanoutSetup(IOService *fb) {
 	IOWorkLoop *acquiredSwapGate=nullptr;OSObject *stopPath=nullptr;bool stopSwap=false;
 	IOLockLock(c.lock);
 	pipe=Display13FBMemory::boundPipe(c.pipe,fb);record[18]=pipe;
-	if(dsiPendingTarget(fb) || dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return;}
+	if(dsiPendingTarget(fb) || dsiSharedWriterStopped(fb,pipe)) {
+		// The DSI owner intentionally suppresses this shared operation.
+		auto controller=Display13FBMemory::field<IOService *>(fb,0x1D0);
+		IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);
+		return {0,controller};
+	}
+	ScanoutExchange change {fb,static_cast<IOService *>(c.controller),pipe,
+	                         c.controller ? display13FBExpectedOwner(c.controller) : 0};
 	const auto binding=adlnInspectPathBinding(fb,Display13FBMemory::singlePath<OSObject *>(fb),callbackXE->adlnPlatform,callbackXE->adlnOutputWiring);
 	record[19]=static_cast<uint32_t>(binding.status);
 	if(callbackXE->display13FBMemoryHooksReady && pipe<3 && !c.pipe[pipe].destroyingPath && !c.memoryFaulted &&
@@ -9606,12 +9797,22 @@ void XE::wrapAlderLakeNScanoutSetup(IOService *fb) {
     if(!admitted && swap[6])r.status=Display13FBMemory::Status::DisplayState;
 
 	if(admitted) {
-		__atomic_store_n(&c.pipe[pipe].setupThread,reinterpret_cast<uintptr_t>(current_thread()),__ATOMIC_RELEASE);
-		FunctionCast(wrapAlderLakeNScanoutSetup,callbackXE->orgAlderLakeNScanoutSetup)(fb);
-		__atomic_store_n(&c.pipe[pipe].setupThread,uintptr_t(0),__ATOMIC_RELEASE);
+		auto &thread=c.pipe[pipe].setupThread;
+		const auto previous=__atomic_exchange_n(&thread,reinterpret_cast<uintptr_t>(current_thread()),__ATOMIC_ACQ_REL);
+		reinterpret_cast<void (*)(IOService *,ScanoutExchange *)>(callbackXE->orgAlderLakeNScanoutSetup)(fb,&change);
+		__atomic_store_n(&thread,previous,__ATOMIC_RELEASE);
+		if(!change.complete) {
+			admitted=false;
+			r.status=Display13FBMemory::Status::Unavailable;
+		}
 		record[16]=1;
 	}
 	IOLockLock(c.lock);
+	// The caller will consume this controller in place of its native load.
+	if(admitted && (c.controller!=change.controller || Display13FBMemory::field<IOService *>(fb,0x1D0)!=change.controller)) {
+		admitted=false;
+		r.status=Display13FBMemory::Status::Association;
+	}
 	if(admitted) {
 		if(Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring)) {
 			const auto current=adlnInspectPathBinding(fb,Display13FBMemory::singlePath<OSObject *>(fb),callbackXE->adlnPlatform,callbackXE->adlnOutputWiring);
@@ -9630,23 +9831,35 @@ void XE::wrapAlderLakeNScanoutSetup(IOService *fb) {
 		const auto base=record[12] ? c.pipe[pipe].scanout.gpu : r.pool.base;
 		if(r.status==Display13FBMemory::Status::Complete && record[13]!=base)r.status=Display13FBMemory::Status::ApertureRange;
 	}
-	if(pipe<3)c.pipe[pipe].memory=r;if(r.status!=Display13FBMemory::Status::Complete)adlnFault(c.memoryFaulted,__LINE__,static_cast<uint32_t>(r.status));
+	const bool complete=admitted && r.status==Display13FBMemory::Status::Complete;
+	if(!complete && (change.surface || change.slot<3)) {
+		IOLockUnlock(c.lock);
+		adlnDiscardScanout(fb,change);
+		IOLockLock(c.lock);
+	}
+	if(pipe<3)c.pipe[pipe].memory=r;
+	if(!complete)adlnFault(c.memoryFaulted,__LINE__,static_cast<uint32_t>(r.status));
 	if(swap[6])swap[22]=c.memoryFaulted;
 	IOLockUnlock(c.lock);
 	IORecursiveLockUnlock(mutex);record[1]=2;record[17]=static_cast<uint32_t>(r.status);
 	if(acquiredSwapGate)reinterpret_cast<void (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopOpen)(acquiredSwapGate);
 	if(swap[6]) {swap[17]=admitted;swap[18]=record[16];swap[19]=record[17];swap[20]=record[10];swap[21]=record[12];adlnPublishMemory("N97FBScanoutSwap",pipe,swap,sizeof(swap));}
 	adlnPublishMemory("N97FBScanoutSetup",pipe,record,sizeof(record));adlnPublishMemory("N97FBBacking",pipe,&r,sizeof(r));
+	return {complete ? 0U : static_cast<uint32_t>(kIOReturnNotReady),change.controller};
 }
 void XE::wrapAlderLakeNScanoutFree(IOService *fb) {
-	if(Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring)) {adlnFreeStoppedPipe(fb);return;}
-	auto &c=display13FBPower;if(!c.lock || !fb || fb->getMetaClass()->getClassSize()<0x4B90)return;
-	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return;
+	adlnFreeScanout(fb);
+}
+bool XE::adlnFreeScanout(IOService *fb) {
+	if(Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring)) return adlnFreeStoppedPipe(fb);
+	auto &c=display13FBPower;if(!c.lock || !fb || fb->getMetaClass()->getClassSize()<0x4B90)return false;
+	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return false;
 	IORecursiveLockLock(mutex);
-    if(dsiPendingTarget(fb)){IORecursiveLockUnlock(mutex);return;}
+    if(dsiPendingTarget(fb)){IORecursiveLockUnlock(mutex);return false;}
 	uint64_t record[30] {},handoff[8] {1};bool freed=false;IOLockLock(c.lock);
-	const auto pool=c.controller ? Display13FBMemory::pool(c.controller) : Display13FBMemory::Pool {};
-	const bool associated=fb==c.pipe[0].memoryFramebuffer && display13FBAssociations(c.controller,0x1C20,fb,fb->getMetaClass()->getClassSize(),display13FBExpectedOwner(c.controller));
+	auto controller=c.controller;
+	const auto pool=controller ? Display13FBMemory::pool(controller) : Display13FBMemory::Pool {};
+	const bool associated=controller && fb==c.pipe[0].memoryFramebuffer && display13FBAssociations(c.controller,0x1C20,fb,fb->getMetaClass()->getClassSize(),display13FBExpectedOwner(c.controller));
 	const auto surface=Display13FBMemory::field<uintptr_t>(fb,0x4348);
 	record[7]=callbackXE->display13FBLifecycleHooksReady;record[8]=c.memoryFaulted;record[9]=c.bridge.state.faulted;
 	record[10]=Display13FBMemory::same(pool,c.pipe[0].memory.pool);record[11]=c.pipe[0].memory.verifiedPages;
@@ -9666,8 +9879,10 @@ void XE::wrapAlderLakeNScanoutFree(IOService *fb) {
 			// the entire stolen reservation until the native mode switch.
 			c.firmwarePlane={};
 			handoff[1]=1;handoff[2]=index;handoff[3]=mask;handoff[4]=pool.pages;
+			IOLockUnlock(c.lock);
 			FunctionCast(wrapAlderLakeNScanoutFree,callbackXE->orgAlderLakeNScanoutFree)(fb);
-			freed=Display13FBMemory::field<uint8_t>(fb,0x4288)==0xFF &&
+			IOLockLock(c.lock);
+			freed=c.controller==controller && Display13FBMemory::field<uint8_t>(fb,0x4288)==0xFF &&
 				!Display13FBMemory::field<uint32_t>(c.controller,0xDF0) && !Display13FBMemory::field<uint8_t>(c.controller,0xDF4) &&
 				!Display13FBMemory::field<uintptr_t>(fb,0x4348) && Display13FBMemory::same(pool,Display13FBMemory::pool(c.controller));
 			handoff[5]=freed;handoff[6]=c.dbuf.consumers;handoff[7]=c.dbuf.unretired;
@@ -9690,7 +9905,7 @@ void XE::wrapAlderLakeNScanoutFree(IOService *fb) {
 				IOLockUnlock(c.lock);
 				FunctionCast(wrapAlderLakeNScanoutFree,callbackXE->orgAlderLakeNScanoutFree)(fb);
 				IOLockLock(c.lock);
-				freed=Display13FBMemory::field<uint8_t>(fb,0x4288)==0xFF &&
+				freed=c.controller==controller && Display13FBMemory::field<uint8_t>(fb,0x4288)==0xFF &&
 					!(Display13FBMemory::field<uint32_t>(c.controller,0xDF0)&1) &&
 					!Display13FBMemory::field<uintptr_t>(fb,0x4348) && Display13FBMemory::same(pool,Display13FBMemory::pool(c.controller));
 				if(surface && freed)c.pipe[0].scanout={};
@@ -9715,6 +9930,7 @@ void XE::wrapAlderLakeNScanoutFree(IOService *fb) {
 	auto root=IORegistryEntry::getRegistryRoot();root->setProperty("N97FBMemoryFree",record,sizeof(record));
 	if(handoff[1])root->setProperty("N97FBStolenHandoff",handoff,sizeof(handoff));
 	if(!root->getProperty("N97FBMemoryFirstFree"))root->setProperty("N97FBMemoryFirstFree",record,sizeof(record));
+	return freed;
 }
 // A stopped-pipe release owns only its memory/IRQ/DDB consumers. It does not
 // stop shared CDCLK/engine or destroy the native path/DDI power lease.
