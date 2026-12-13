@@ -129,10 +129,14 @@ void run(Fixture &f,Display13TC::Port phy,unsigned busyReads,bool added){
  // Model the new FB bindings after opening the panel and waking the
  // displays. Mode and its power leases survive the external pipe change.
  Fixture panel(0,0,0);panel.attach();
+ put(panel.fb,0,unsigned(sizeof(panel.fb)));put(panel.path,0,unsigned(sizeof(panel.path)));
+ put(panel.plane,0,unsigned(sizeof(panel.plane)));
+ put(panel.fb,0x4a40,f.access+0);put(panel.plane,0x90,f.access+0);
  put(f.ctl,0xd60,panel.fb+0);put(panel.fb,0x1d0,f.ctl+0);panel.fb[0x1e0]=1;
  put(f.ctl,0xf58,panel.plane+0);put(f.ctl,0xf58+5*8,f.plane+0);
  put(f.path,0x3640,1U);put(f.plane,0x78,1U);put(f.plane,0x7c,5U);
  put(f.plane,0x98,0x71180U);put(f.plane,0xb8,0x7119cU);
+ put(f.plane,0xa0,0x7127cU);put(f.plane,0xa4,0x7117cU);
  put(f.path,0x154,0x80000024U);put(f.path,0x128,(ddi+3)<<28);
  put(panel.port,0,unsigned(sizeof(panel.port)));put(panel.port,0x548,f.platform+0x20);
  put(panel.port,0x578,f.access+0);put(panel.port,0x590,0x64000U);
@@ -164,6 +168,12 @@ void run(Fixture &f,Display13TC::Port phy,unsigned busyReads,bool added){
  reg(0x61540)=0x80040300;reg(0x46144)=(ddi+3)<<28;reg(phy.buffer)=0x80203642;
  reg(0x71180)=0x94000008;reg(0x71680)=0x80000000;
  assert(b.outputHeld(io,0,0) && b.outputHeld(io,ddi,1));
+ auto inner=panel.objects();inner.controller=f.objects().controller;
+ auto checkBinding=[&](const TGLFBBinding::Objects &objects,unsigned pipe,unsigned port){
+  const auto binding=TGLFBBinding::inspect(objects,f.platform,board,true);
+  assert(binding.status==TGLFBBinding::Status::Complete && binding.pipe==pipe && binding.ddi==port);
+ };
+ checkBinding(inner,0,0);checkBinding(f.objects(),1,ddi);
  routes();uintptr_t vt[64]{};vt[0x130/8]=uintptr_t(write);put(f.access,0,vt+0);
  state.orgDisplay13DisablePort=uintptr_t(image+0x5fc56);
  state.orgAltSetDisplay=uintptr_t(image+0x30f10);
@@ -175,7 +185,7 @@ void run(Fixture &f,Display13TC::Port phy,unsigned busyReads,bool added){
  unsigned request[]={ddi+1,0,1};
  const bool extra=busyReads==5 || busyReads==19;
  if(extra)assert(!portEnable(f.ctl,request));
- pending=busyReads;stage=reads=sleeps=depth=0;ackPLL=phy.pll;
+ pending=busyReads;stage=reads=sleeps=depth=0;ackPLL=phy.pll;requestsAtPLL=~0U;
  // The observed offline request precedes Mode 0. Supply the connection
  // result, not an early probe that would mark disconnectPending.
  reg(0x44470)=0;f.fb[0x1e0]=0;put(f.port,0x554,0U);put(f.fb,0x4250,0x80007000U);
@@ -205,6 +215,8 @@ void run(Fixture &f,Display13TC::Port phy,unsigned busyReads,bool added){
  // State ACKs need not fall with a request. Check only driver bits.
  const unsigned requests=2U|((added && pending!=20?0U:2U)<<(2*ddi));
  assert((reg(0x45454)&0xaaaa)==requests && (reg(0x45444)&0xaaaa)==requests);
+ assert(requestsAtPLL==(pending==20?~0U:requests));
+ checkBinding(inner,0,0);
  assert(reg(0x70008)==0xc0000000 && reg(0x60400)==0x8a010102 && reg(0x46140)==0x10000000);
  assert(reg(0x70180)==0x94000008 && reg(0x7019c)==0x200000 && reg(0x68180)==0x80000000);
  assert(Display13FBMemory::singlePath<void*>(panel.fb)==panel.path && panel.fb[0x1e0]);

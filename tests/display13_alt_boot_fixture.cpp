@@ -67,9 +67,10 @@ struct IOFilterInterruptEventSource:OSObject {
 } irq;
 alignas(8) uint32_t bar[0x1000000/4];
 uint32_t &reg(unsigned r){assert(r<sizeof(bar)&&!(r%4));return bar[r/4];}
-unsigned ackPLL;
+unsigned ackPLL,requestsAtPLL;
 void IODelay(unsigned us){
  if(ackPLL && us==10){
+  if(requestsAtPLL==~0U)requestsAtPLL=reg(0x45454)&0xaaaa;
   auto &pll=reg(ackPLL);
   if(!(pll&0x80000000))pll&=~0x40000000;
   if(!(pll&0x08000000))pll&=~0x04000000;

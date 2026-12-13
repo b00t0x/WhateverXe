@@ -149,7 +149,9 @@ Run with the pinned TGL framebuffer. Compare a transferred DP Alt Mode
 with a later connection after eDP boot. Start offline with a running
 external SST on B and a surviving panel on A. Keep the real offline
 selection, controller and plane disable, TRANS_CONF wait, port HAL and
-clock dispatch. Check the writes and their order through the WEX
+clock dispatch. Require native bindings for both outputs on the same
+controller and recheck the panel after offline. Sample driver requests
+at the first PLL wait. Check the writes and their order through the WEX
 transcoder, DDI and PLL adapters. After modeled retirement, execute the
 native resource release through PG and Mode 0 and check a later panel RGB
 request at the comparison branch and MSA register. Cover an extra AGDC
