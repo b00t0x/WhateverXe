@@ -175,6 +175,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
        (dsi ? (w.dsi!=1 || !active || (active&1) || dsi->identity.pipe!=0 || !XELP::DSI::sourceUnchanged(io,*dsi))
             : (w.dsi || !(active&1) || active==1)) || (active&~7U) || (active&~boot.poweredPipes))return r;
     const auto altMask=altPipes(boot,w);
+    const auto owned=[](uint32_t value){return value!=UINT32_MAX && (value&64);};
     // Preserve existing panel/DSI mirror retirement. Do not extend the
     // independent external path to several simultaneous Alt links.
     if(!dsi && (!w.panel || (altMask&1)) && (altMask&(altMask-1)))return r;
@@ -254,7 +255,9 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         const auto geometry=XELPGeometry::linear(ctl,stride,size,position,offset);
         if(!AlderLakeN::bootGeometry(boot,p,geometry,ht,vt) || uint64_t(surface)+geometry.bytes>memory.usable())return r;
         const auto clock=0x46140+4*p,buf=0x64000+0x100*port;
-        if(!io.readable(clock) || !io.readable(buf) || !(io.read(buf)&0x80000000) ||
+        if(!io.readable(clock) || !io.readable(buf))return r;
+        const auto buffer=io.read(buf);
+        if(!(buffer&0x80000000U) || ((altMask&(1U<<p)) && !owned(buffer)) ||
            !io.readable(0x60404+bank) || io.read(0x60404+bank))return r;
         clocks[p]=io.read(clock);
         if(clocks[p]==UINT32_MAX || (clocks[p]>>28)!=port+(port>=3?3:1))return r;
@@ -364,14 +367,24 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         // and ownership write after the consumers have stopped.
         return true;
     };
+    // Until TCIO takes over, the posting read and every idle sample
+    // must still show the inherited Alt owner. TCIO performs the release.
+    const auto ownerStable=[&](uint32_t reg,uint32_t value) {
+        return !(altMask&~stoppingTC&(1U<<current)) || reg!=tc[current].port.buffer || owned(value);
+    };
     const auto write=[&](uint32_t reg,uint32_t value) {
         io.write(reg,value);++r.writes;
         if(reg==Display13TC::Clock::Gate)gate=value;
-        io.read(reg);return true;
+        const auto posted=io.read(reg);
+        if(!ownerStable(reg,posted)) {
+            r.lastReg=reg;r.observed=posted;r.status=Status::PeerChanged;return false;
+        }
+        return true;
     };
     const auto wait=[&](uint32_t reg,uint32_t mask,uint32_t expected) {
         r.lastReg=reg;r.expected=expected;
-        return XELPGOP::poll(io,peer,[&](uint32_t v){return (v&mask)==expected;},
+        const auto stable=[&]{return ownerStable(reg,r.observed) && peer();};
+        return XELPGOP::poll(io,stable,[&](uint32_t v){return (v&mask)==expected;},
             reg,r.observed,r.status,Status::PeerChanged);
     };
     for(unsigned p=1;p<3;++p)if(active&(1U<<p)) {

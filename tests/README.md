@@ -220,9 +220,13 @@ check that the PLL and ownership are returned only after idle, then
 supply an HDMI boot path to the power bridge. Bind the probe policy
 through the production adapter, exercise absent, legacy and Alt HPD
 and use the resulting Mode for cold acquisition. Loss of ownership
-during stop must leave pending resources intact. The native run checks
-route installation and the base Mode store. It does not generate
-hotplug events, train the retired link or prove a second active display.
+during stop must leave pending resources intact. Inject a single cleared
+owner bit or an all-ones read at the enable check, the buffer disable
+posting read and the idle wait. Require zero writes on the first case
+and no further writes on the other two, even if the next sample would
+report ownership. The native run checks route installation and the base
+Mode store. It does not generate hotplug events, train the retired link
+or prove a second active display.
 
 ### First SST comparison in `display13_alt_boot` and `display13_alt_boot_native`
 

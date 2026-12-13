@@ -99,7 +99,8 @@ bool xelpDisplay13Device(IOPCIDevice*){return true;}
 bool xelpMemoryMatches(IOPCIDevice*){return true;}
 auto xelpMemory=XELPMemory::decode(0x04C1,0x38000000,0);
 enum class Peer {None,HDMI,Alt};
-enum class Fault {None,Reservation,Mapper,Drain,Buffer,Owner,Clock,Return,Source,Selector,Plane};
+enum class Fault {None,Reservation,Mapper,Drain,Buffer,Owner,Clock,Return,Source,Selector,Plane,Enable,Posted,Idle};
+bool invalidWitness,witnessRead;
 Fault fault;
 std::vector<AlderLakeN::Register> writes;
 bool memoryAvailable(){return fault!=Fault::Mapper;}
@@ -325,6 +326,19 @@ struct XE {
   struct IO:Display13FBBootIO {
    using Display13FBBootIO::Display13FBBootIO;
    uint64_t readPTE(unsigned r){return field<uint64_t>(bar,r);}
+   mutable unsigned samples=0;
+   unsigned read(unsigned r) const {
+    const auto data=Display13FBBootIO::read(r);
+    if(r!=0x64000+256*ddi || witnessRead)return data;
+    // Corrupt a single observation. The BAR itself still reports an owner.
+    if(writes.empty() ? fault==Fault::Enable && ++samples==2 :
+       (fault==Fault::Posted && writes.back().offset==r) ||
+       (fault==Fault::Idle && writes.back().offset==0x61540)){
+     assert(data&64);witnessRead=true;
+     return invalidWitness?UINT32_MAX:data&~64U;
+    }
+    return data;
+   }
    void delay(){
     IODelay(100);
     if(fault!=Fault::Drain)++reg(0x71040);
@@ -550,7 +564,7 @@ void prepareImage(){
 #include "display13_alt_offline.inc"
 void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=false,
          Peer peer=Peer::None,Fault failure=Fault::None) {
- fault=failure;writes.clear();
+ fault=failure;writes.clear();witnessRead=false;
  const bool mixed=peer!=Peer::None,retire=peer==Peer::Alt;
  sampledAt=sourceSamples=nativeComparisons=0;ddi=port;scenario=test;starts=attachments=enables=disables=logical=notifies=reads=baseCalls=0;
  auto &c=display13FBPower;c.~Context();new(&c)Context;
@@ -627,6 +641,13 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
  }
  state.bootstrap(&pci);
  if(mixed){
+  if(fault==Fault::Enable || fault==Fault::Posted || fault==Fault::Idle){
+   assert(witnessRead && !state.display13BootReady && state.display13AltDDI==UINT32_MAX);
+   assert((reg(phy.buffer)&64) && reg(phy.pll) && reg(0x7127c));
+   if(fault==Fault::Enable)assert(writes.empty());
+   else assert(!writes.empty() && writes.back().offset==(fault==Fault::Posted?phy.buffer:0x61540));
+   return;
+  }
   if(test==NoOwner || test==WrongMode || test==BadPTE || fault==Fault::Mapper ||
      fault==Fault::Reservation || fault==Fault::Plane || fault==Fault::Selector){
    assert(!state.display13BootReady && writes.empty());return;
@@ -975,6 +996,11 @@ int main(int argc,char **argv){
   for(auto test:{Good,NoOwner,WrongMode,BadPTE})run(d,i,test,0,false,peer);
   for(auto fault:{Fault::Mapper,Fault::Reservation,Fault::Drain,Fault::Source,Fault::Plane})
    run(d,i,Good,0,false,peer,fault);
+  for(bool invalid:{false,true}){
+   invalidWitness=invalid;
+   run(d,i,Good,0,false,peer,Fault::Enable);
+   if(peer==Peer::Alt)for(auto fault:{Fault::Posted,Fault::Idle})run(d,i,Good,0,false,peer,fault);
+  }
   if(peer==Peer::Alt)for(auto fault:{Fault::Selector,Fault::Buffer,Fault::Owner,Fault::Clock,Fault::Return})
    run(d,i,Good,0,false,peer,fault);
   else run(d,i,Lost,0,false,peer);
