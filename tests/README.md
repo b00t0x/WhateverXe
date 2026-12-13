@@ -174,6 +174,18 @@ both exchange directions, base zero, unchanged backing, extra slot and
 partial PTE ownership, nested calls, single and multiple outputs, the DSI
 skip and Alt ownership loss. The Alt replay below covers legitimate stops.
 
+Use `--case lifetime` to follow allocation at 31790 through the logical
+GPU path (7e2cc) and AGDC resource release (6ba08). Test both immediate
+release and an intervening mode without a logical buffer. The accelerator
+unwinds failed map creation at 7f77f and increments the record count only
+on success. A rejected private record must be freed once before the closing
+notification. Keep the original error, the configured scanout and any other
+owner. Check the live pointers, reference counts and fault as well as the
+return value. Without that cleanup, multi-output retirement rejects the
+release. The single-output caller clears EAX at 6ba3f even if the GPU
+surface remains. A successfully published logical buffer stays live until
+the next mode releases it. Timing queries, path stop and removal are modeled.
+
 For comparison, run `python3 tests/display13_scanout.py "$FB" "$GPU"
 --product "$WEX" --source-root "$SOURCE" --case ok --case gpu` against
 each matching build. Swapping the two private publication and setup thread

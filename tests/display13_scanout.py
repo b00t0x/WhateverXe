@@ -21,7 +21,7 @@ FB = 'c004fc1ac9ee4157e2e12736f40fa6639bde025a279326beeb9dd48c9b445731'
 GPU = 'bd1a21f5e622aadabdab6441f6b5c38ed73fa3053c783fdf0fb7e4b309f273d0'
 INSTALL = '__ZN2XE27processDisplay13FramebufferER13KernelPatchermym'
 # Complete leading instructions before the first RIP-relative access.
-ROUTES = {0x68fbc: 5, 0x67cdc: 6, 0x68c92: 6, 0x56e76: 6, 0x570a6: 6,
+ROUTES = {0x67e8e: 5, 0x68fbc: 5, 0x67cdc: 6, 0x68c92: 6, 0x56e76: 6, 0x570a6: 6,
           0x30f10: 6, 0x31726: 6}
 
 
@@ -100,7 +100,7 @@ class Replay:
         return True
 
     def write(self, _, dest, src, size):
-        if self.fault == 'drop' and dest == self.fb.base+0x3117f:
+        if (self.fault,dest-self.fb.base) in (('drop',0x3117f),('drop-logical',0x318cf)):
             return 0
         C.memmove(dest, src, size)
         return dest
@@ -188,7 +188,7 @@ class Replay:
                 put(self.fb.mem,site,target-(self.fb.base+site+4),'i')
                 continue
             stub = site+4+get(self.fb.mem,site,'i')
-            if fault == 'wrong-import' and site == 0x67d5d:
+            if (fault,site) in (('wrong-import',0x67d5d),('logical-import',0x31791)):
                 # Other calls share the loader's IOMalloc thunk.
                 stub = self.fb.jump(0)-self.fb.base
                 put(self.fb.mem,site,stub-site-4,'i')
@@ -228,7 +228,8 @@ class Replay:
             assert not self.props[key], fault
             return
         assert self.props['N97FBMemoryHooksReady'] and self.props['N97FBLifecycleHooksReady'],self.props
-        assert set(ROUTES)-{0x30f10,0x31726} <= self.routes.keys(),self.routes
+        assert set(ROUTES)-{0x30f10,0x31726,0x67e8e} <= self.routes.keys(),self.routes
+        assert (0x67e8e in self.routes) == (not single)
         assert (0x31726 in self.routes) == alt, self.props
 
     def publish(self, _, key, value):
@@ -669,6 +670,143 @@ def run_mode(r, case, single, alt):
         assert events[-5:] == [0,'mode','txn','caps',1]
 
 
+class LogicalLifetime(Replay):
+    """Follow an actual logical allocation into the next mode or AGDC release."""
+    def prepare_gpu(self):
+        super().prepare_gpu()
+        self.guard = Q(0x2345)
+        put(self.gpu.mem,0xc8200,C.addressof(self.guard))
+        self.machine = self.obj(128,{
+            0x9f0//8:self.cb(I,(),lambda:int(self.case == 'invalidTiming')),
+            0x9e8//8:self.cb(I,(),lambda:0)})
+        self.redirect(self.gpu,0x7e318,C.cast(self.libc.bzero,P).value)
+        self.redirect(self.gpu,0x7e320,self.cb(P,(),lambda:address(self.machine)))
+        self.logical_map = self.obj(0x128,{
+            0x128//8:self.cb(Q,(),lambda:0x48000000),0x138//8:self.cb(I,(),lambda:1),
+            0x140//8:self.cb(None,(),lambda:self.events.append('logicalUnmap'))})
+        self.logical_mem = self.obj(0x198,{0x138//8:self.cb(P,(),self.logical_mapping)})
+        put(self.logical_map,0x10,1)
+
+    def alloc_gpu(self):
+        if 'logicalGPU' not in self.events:
+            return super().alloc_gpu()
+        self.events.append('logicalMemory')
+        if self.case not in ('logicalNoGPU','otherOwner'):
+            self.reference(address(self.logical_mem),1)
+            return address(self.logical_mem)
+
+    def logical_mapping(self):
+        self.events.append('logicalMap')
+        if self.case != 'logicalNoMap':
+            self.reference(address(self.logical_map),1)
+            return address(self.logical_map)
+
+    def free(self, ptr, size):
+        if ptr == address(self.logical):
+            assert size == 64 and not get(self.logical,0x38)
+            self.events.append('logicalFree')
+            return
+        super().free(ptr,size)
+
+    def platform(self, owner, selector, flag, record):
+        if selector not in (3,4):
+            return super().platform(owner,selector,flag,record)
+        assert owner == address(self.acc) and record == address(self.logical)
+        self.events.append('logicalGPU' if selector == 3 else 'logicalRelease')
+        fn = 0x7e2cc if selector == 3 else 0x7e4a0
+        status = C.CFUNCTYPE(I,P,P)(self.gpu.base+fn)(address(self.pipe),record)
+        if self.case == 'otherOwner':
+            # A different request publishes while the failed record is private.
+            assert status and selector == 3
+            put(self.screen,0x4340,address(self.other))
+        return status
+
+    def retire(self):
+        # Model stopped hardware and path removal only. Run the installed
+        # multi-output loop or the native single-output loop and AGDC exit.
+        f = self.screen
+        def stop():
+            self.events.append('stopped')
+            put(self.path,0x3644,1,'I')
+        def detach():
+            self.events.append('detach')
+            put(f,0x49e8,0,'I')
+            put(f,0x49f0,0)
+        nop = self.cb(None,(),lambda:None)
+        Q.from_address(get(f,0,'Q')+0x288).value = nop
+        self.redirect(self.fb,0x67eae,nop)
+        self.redirect(self.fb,0x67eb8,self.cb(None,(),stop))
+        self.redirect(self.fb,0x67eff,nop)
+        self.fb.mem[0x68aae:0x68ab3] = jump(0x68aae,self.fb.jump(self.cb(None,(),detach))-self.fb.base)
+        return C.CFUNCTYPE(I,P,P)(self.fb.base+0x6ba08)(address(self.ctl),C.byref(I(1)))
+
+    def check_backing(self, scanout, logical):
+        f = self.screen
+        assert get(f,0x4348,'Q') == Q.from_address(self.watch[1]).value == (address(self.surface) if scanout else 0)
+        for off,obj,held in ((0x1298,self.memory,scanout),(0x12a0,self.mapping,scanout),
+                             (0x12b8,self.logical_mem,logical),(0x12c0,self.logical_map,logical)):
+            assert self.refs[address(obj)] == int(held)
+            assert get(self.pipe,off,'Q') == (address(obj) if held else 0)
+        assert not any(self.locks.values()) and not C.c_byte.from_address(self.watch[2]).value
+
+    def exercise(self, case, next_mode):
+        self.prepare(case)
+        self.timing[0x14] = 16
+        f = self.screen
+        put(f,0x4ae0,4)
+        put(f,0x3fd8,-1,'i')
+        put(f,0x49e8,1,'I')
+        put(f,0x49f0,address(self.path))
+        put(f,0x4a00,0,'I')
+        put(self.ctl,0x9b8,0x9051)
+        f[0x1e7] = 1
+        self.other = bytearray(64)
+        put(self.other,0x38,1,'I')
+        peer_record = bytearray(64)
+        put(self.peer,0x4340,address(peer_record))
+        valid = case == 'logicalOK'
+        expected = {'logical':0xe00002bd,'invalidTiming':0xe00002f0,'logicalOK':0}.get(case,0xe00002bc)
+        result = self.call(address(f),1,0)
+        e = self.events
+        print('single' if self.single else 'multi',case,'next' if next_mode else 'immediate',hex(result),e,flush=True)
+        assert result == expected and e[0] == 0 and e[-1] == 1 and e.count(0) == e.count(1) == 1
+        assert e.count('mode') == self.logical_calls() == e.count('logicalRecord') == 1
+        assert e.count('txn') == e.count('caps') == int(valid)
+        assert e.count('logicalGPU') == int(case != 'logical')
+        assert e.count('logicalMemory') == int(case not in ('logical','invalidTiming'))
+        assert e.count('logicalMap') == int(case in ('logicalNoMap','logicalOK'))
+        assert get(f,0x4330) == 0x41400000
+        self.check_backing(True,valid)
+        assert get(self.peer,0x4340,'Q') == address(peer_record) and get(self.other,0x38) == 1
+        assert get(self.logical,0x38) == int(valid)
+        if valid:
+            assert get(f,0x4340,'Q') == address(self.logical) and 'logicalFree' not in e
+            assert get(self.logical,0x28) == 1080*get(self.logical,0x2c) != 0
+            assert get(self.logical,0x10,'Q') == address(self.logical_map)
+            assert get(self.logical,0x18,'Q') == address(self.logical_mem)
+        if case == 'otherOwner':
+            assert get(f,0x4340,'Q') == address(self.other) and e.count('logicalFree') == 1
+            return
+        after_mode = get(f,0x4340,'Q')
+        if next_mode:
+            self.timing[0x14] = 0
+            assert not self.call(address(f),1,0)
+            assert e[-4:] == ['mode','txn','caps',1] and e.count(0) == e.count(1) == 2
+            if valid:
+                assert e.count('logicalRelease') == e.count('logicalUnmap') == 1
+            self.check_backing(True,False)
+        result = self.retire()
+        print('retire',hex(result),e,'scanout',bool(get(f,0x4348,'Q')),
+              'fault',C.c_byte.from_address(self.watch[2]).value,flush=True)
+        assert not result and not f[0x1e7] and not get(f,0x49e8) and not get(f,0x49f0,'Q')
+        assert not get(f,0x4340,'Q') and not get(self.logical,0x38)
+        self.check_backing(False,False)
+        assert e.count('release') == e.count('unmap') == e.count('free') == 1
+        assert e.count('logicalFree') == int(case != 'logical')
+        if not valid:
+            assert not after_mode and ('logicalFree' not in e or e.index('logicalFree') < e.index(1))
+
+
 def verify_inputs(args):
     digest = lambda path:hashlib.sha256(path.read_bytes()).hexdigest()
     assert digest(args.donor) == FB and digest(args.accelerator) == GPU
@@ -688,7 +826,7 @@ def main():
     parser.add_argument('accelerator',type=Path)
     parser.add_argument('--product',type=Path,required=True)
     parser.add_argument('--source-root',type=Path,default=ROOT)
-    parser.add_argument('--case',action='append',choices=[*CASES,'dsi','initial'])
+    parser.add_argument('--case',action='append',choices=[*CASES,'dsi','initial','lifetime'])
     args = parser.parse_args()
     verify_inputs(args)
     with tempfile.TemporaryDirectory() as tmp:
@@ -697,6 +835,14 @@ def main():
 
 
 def run(args, layout):
+    if not args.case or 'lifetime' in args.case:
+        for single in (False,True):
+            for case in ('logical','logicalNoGPU','logicalNoMap','invalidTiming','logicalOK','otherOwner'):
+                for next_mode in (False,True):
+                    if (case == 'logicalOK' and not next_mode) or (case == 'otherOwner' and next_mode):
+                        continue
+                    LogicalLifetime(args,layout,single=single).exercise(case,next_mode)
+                    gc.collect()
     for case in ('ok','record','gpu','map','existing','extra'):
         if not args.case or 'initial' in args.case:
             replay = Replay(args,layout)
@@ -716,7 +862,8 @@ def run(args, layout):
     if not args.case:
         # Independently damage a callee, the setup stack/consumer ABI,
         # the logical branch or the common exit. Also lose a write or route.
-        for fault in ('symbol','wrong-import','bad-stub','drop',0x68fbc,0x68c92,(0x67db1,),(0x68fc1,),(0x69017,),(0x6901f,),
+        for fault in ('symbol','wrong-import','logical-import','bad-stub','drop','drop-logical',
+                      (0x3178c,),(0x3179c,),(0x318c5,),(0x318d9,),0x68fbc,0x68c92,(0x67db1,),(0x68fc1,),(0x69017,),(0x6901f,),
                       (0x3117b,),(0x31189,),(0x31199,),(0x31007,)):
             Replay(args,layout,fault=fault)
             gc.collect()

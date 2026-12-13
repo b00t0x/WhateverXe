@@ -5585,6 +5585,23 @@ static bool display13ModeStatus(KernelPatcher &patcher,mach_vm_address_t address
 		display13WriteScanout(patcher,address+0x3117F,check,sizeof(check));
 }
 
+// At 318CF, R14 is still the private 64-byte allocation from 31790.
+// On failure the accelerator has already unwound its own map and memory.
+// A zero-ref release at 7E4A0 does nothing. Return only the bare record,
+// without publishing it or looking up a possibly different owner in the FB.
+static uint32_t display13FinishLogical(uint8_t *fb,uint8_t *record,uint32_t status,uint32_t height) {
+	using Display13FBMemory::field;
+	if(status && !field<uint32_t>(record,0x38) && !field<uintptr_t>(record,0x10) && !field<uintptr_t>(record,0x18)) {
+		IOFree(record,64);
+		return status;
+	}
+	// Preserve the donor's size calculation and publication for backed records.
+	const uint32_t bytes=height*field<uint32_t>(record,0x2C);
+	memcpy(record+0x28,&bytes,sizeof(bytes));
+	memcpy(fb+0x4340,&record,sizeof(record));
+	return status;
+}
+
 // c004fc1a has one setupScanoutMemory caller. Keep both native decisions
 // (whether to exchange, and where to read the base) and the native mode
 // calls. The extra argument, return registers and error exit are private
@@ -5619,7 +5636,9 @@ bool XE::processDisplay13Scanout(KernelPatcher &patcher,size_t index,mach_vm_add
 	const auto imported=[&](unsigned offset,uintptr_t expected) {
 		return XELPCall::importedCall(reinterpret_cast<const uint8_t *>(address+offset),5,address+offset,expected,read);
 	};
-	if(!imported(0x67D5C,reinterpret_cast<uintptr_t>(&IOMalloc)) ||
+	if(!imported(0x31790,reinterpret_cast<uintptr_t>(&IOMalloc)) ||
+	   !imported(0x317A5,reinterpret_cast<uintptr_t>(&bzero)) ||
+	   !imported(0x67D5C,reinterpret_cast<uintptr_t>(&IOMalloc)) ||
 	   !imported(0x67D75,reinterpret_cast<uintptr_t>(&bzero)) ||
 	   !imported(0x68CFF,reinterpret_cast<uintptr_t>(&IOFree)))return false;
 	if(!entry("__ZN21AppleIntelFramebuffer14setDisplayModeEii",0x30F10) ||
@@ -5635,6 +5654,9 @@ bool XE::processDisplay13Scanout(KernelPatcher &patcher,size_t index,mach_vm_add
 	   !matches(0x30F10,0x30F5D,0xb11960e3d57d173aULL) || // saved RBX/R12, notification start
 	   !matches(0x30FE2,0x3101B,0x85cff5c9ac0048acULL) || // notification end, restore
 	   !matches(0x31155,0x311C7,0x5fa6eb4eb64a1edaULL) || // timing, mode and logical callers
+	   !matches(0x31726,0x31790,0x9714b37a3ffdd181ULL) || // logical owner, allocation size
+	   !matches(0x31795,0x317A5,0x235106a861fe9f2ULL) || // R14, zero initialization
+	   !matches(0x317AA,0x318E8,0xdd01e346315652cfULL) || // accelerator call, publication, return
 	   !matches(0x68FBC,0x690C0,0x76dc37aad9dcbd31ULL) || // setup, both branches and predicate
 	   !matches(0x67CDC,0x67D5C,0x58b4c46c8a581fa3ULL) || // slot calls or 64-byte allocation
 	   !matches(0x67D61,0x67D75,0x35874f1db76d9701ULL) ||
@@ -5649,6 +5671,14 @@ bool XE::processDisplay13Scanout(KernelPatcher &patcher,size_t index,mach_vm_add
 		static_cast<int64_t>(address+0x6901F);
 	if(distance<INT32_MIN || distance>INT32_MAX)return false;
 	const int32_t relative=static_cast<int32_t>(distance);
+	// RBX framebuffer, R14 record, EAX accelerator result, ECX height.
+	// The original call frame is still aligned. Return EAX through 318DF.
+	const auto logicalDistance=static_cast<int64_t>(reinterpret_cast<uintptr_t>(display13FinishLogical))-
+		static_cast<int64_t>(address+0x318DC);
+	if(logicalDistance<INT32_MIN || logicalDistance>INT32_MAX)return false;
+	const int32_t logicalRelative=static_cast<int32_t>(logicalDistance);
+	uint8_t logical[]={0x48,0x89,0xDF,0x4C,0x89,0xF6,0x89,0xC2,0xE8,0,0,0,0,0x90,0x90,0x90};
+	memcpy(logical+9,&logicalRelative,4);
 	// Save RSI instead of padding with RAX. The two predicate calls can
 	// clobber RSI. Recover this setup's exchange record only on replacement.
 	const uint8_t save[]={0x56};
@@ -5661,6 +5691,7 @@ bool XE::processDisplay13Scanout(KernelPatcher &patcher,size_t index,mach_vm_add
 	   !orgAlderLakeNScanoutAllocate || !orgAlderLakeNScanoutSetup || !orgAlderLakeNAperture)return false;
 	adlnReturnSlot=address+0x4B516;
 	return display13WriteScanout(patcher,address+0x69016,replace,sizeof(replace)) &&
+		display13WriteScanout(patcher,address+0x318CF,logical,sizeof(logical)) &&
 		display13ModeStatus(patcher,address);
 }
 
