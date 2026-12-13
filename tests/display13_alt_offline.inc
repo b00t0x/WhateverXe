@@ -239,6 +239,20 @@ void run(Fixture &f,Display13TC::Port phy,unsigned busyReads,bool added){
    assert(!b.pgRefs[2] && b.outputHeld(io,0,0) && Display13Power::held(io,b.state,Display13Power::auxDomain(0)));
   }
  }
+ // A rolled-back timeout on a fresh AUX request must stay local
+ // after either kind of teardown. Keep the panel and its leases live.
+ if(pending==4 || pending==5){
+  const auto elapsed=reg(0x70040);
+  reg(0x44470)=1U<<(16+phy.tc);
+  if(pending==4)reg(0x45444)&=~(1U<<(2*ddi));
+  else reg(phy.phyRegister(0x236c))=0;
+  assert(XE::wrapDisplay13TCMode(getPort(ddi),3)!=0);
+  assert(reg(0x70040)-elapsed==(pending==4?500000U:1000U));
+  assert(!b.state.faulted && b.outputHeld(io,0,0) && (reg(0x45444)&0xaaaa)==2);
+  assert(!XE::wrapDisplay13TCMode(getPort(ddi),0) && !refs[f.port]);
+  assert(!(b.state.borrowed&(Display13Power::ddiDomain(ddi)|Display13Power::auxDomain(ddi))));
+  assert(Display13Power::held(io,b.state,Display13Power::auxDomain(0)));
+ }
  printf("offline DDI%u added=%d pending=%u sleeps=%u port=%x PLL=%x requests=%x/%x A retained\n",
         ddi,added,pending,sleeps,portStatus,reg(phy.pll),reg(0x45454)&0xaaaa,reg(0x45444)&0xaaaa);
  ackPLL=0;

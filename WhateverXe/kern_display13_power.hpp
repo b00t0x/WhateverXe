@@ -152,15 +152,23 @@ template<class IO> auto tcAuxSupported(IO &io,int) -> decltype(io.tcAuxSupported
 template<class IO> bool tcAuxSupported(IO &,long) {return false;}
 template<class IO> auto prepareTCAux(IO &io,unsigned tc,int) -> decltype(io.prepareTCAux(tc),bool()) {return io.prepareTCAux(tc);}
 template<class IO> bool prepareTCAux(IO &,unsigned,long) {return false;}
-template<class IO> auto tcAuxHealthy(IO &io,unsigned tc,int) -> decltype(io.tcAuxHealthy(tc),bool()) {return io.tcAuxHealthy(tc);}
-template<class IO> bool tcAuxHealthy(IO &,unsigned,long) {return false;}
+// A transient uC health miss can be polled. A transfer of the PHY
+// invalidates the transaction even if a later sample looks healthy.
+struct TCAuxHealth {
+    bool ready, ownerLost;
+    TCAuxHealth(bool ok,bool lost=false):ready(ok),ownerLost(lost) {}
+};
+template<class IO> auto tcAuxHealthy(IO &io,unsigned tc,int) -> decltype(TCAuxHealth(io.tcAuxHealthy(tc))) {return io.tcAuxHealthy(tc);}
+template<class IO> TCAuxHealth tcAuxHealthy(IO &,unsigned,long) {return false;}
 template<class IO> Status enableTCAux(IO &io,unsigned d) {
     if(!prepareTCAux(io,(d-12)/2,0))return Status::UnqualifiedTCAUX;
     return Status::Complete;
 }
 template<class IO> Status waitTCAuxHealth(IO &io,unsigned d) {
     for(unsigned us=0;;++us) {
-        if(tcAuxHealthy(io,(d-12)/2,0))return Status::Complete;
+        const auto health=tcAuxHealthy(io,(d-12)/2,0);
+        if(health.ownerLost)return Status::UnqualifiedTCAUX;
+        if(health.ready)return Status::Complete;
         if(us==1000)return Status::AuxHealthTimeout;
         io.delayUs(1);
     }

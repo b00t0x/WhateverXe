@@ -165,7 +165,7 @@ enum Case {Good,NoOwner,WrongMode,BadPTE,Busy,Narrow,ExitDuringMode,MissingPort,
 Case scenario;
 unsigned ddi,starts,attachments,enables,disables,logical,notifies,reads,baseCalls;
 bool comparing,sampledLoss;
-enum class Exit {Normal,DuringReset,BusyAfterReset,StuckAux,Suspend,OwnAux,OwnDDI};
+enum class Exit {Normal,DuringReset,BusyAfterReset,StuckAux,Suspend,OwnAux,OwnDDI,BootHealthLoss,ResumeHealthLoss,ResetHealthLoss};
 Exit exitCase;
 unsigned dropSample,bufferSamples;
 enum LinkOperation {Stop,Restart,Prepare,Handback};
@@ -338,10 +338,16 @@ unsigned baseMode(OSObject *p,unsigned mode) {
  assert(!locked);++baseCalls;
  if(!mode && baseCalls==2){
   assert(reg(0x45444)&(2U<<(2*ddi)));
-  if(exitCase==Exit::DuringReset){
+  if(exitCase==Exit::DuringReset || exitCase==Exit::ResetHealthLoss){
    auto &c=display13FBPower;Display13FBPowerIO io{c.map};
    IOLockLock(c.lock);
-   assert(c.tcBusy[ddi-3] && c.bridge.getAUX(io,ddi).status==Display13Power::Status::Complete);
+   assert(c.tcBusy[ddi-3]);
+   if(exitCase==Exit::ResetHealthLoss){
+    bufferSamples=0;dropSample=1;watchLink=true;
+    const auto get=c.bridge.getAUX(io,ddi);
+    watchLink=false;dropSample=0;
+    assert(get.status==Display13Power::Status::UnqualifiedTCAUX && bufferSamples==1);
+   }else assert(c.bridge.getAUX(io,ddi).status==Display13Power::Status::Complete);
    assert(!XE::display13AUXReady(p,true));
    IOLockUnlock(c.lock);
   }
@@ -561,7 +567,15 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
  if(test==WrongSource)reg(0x60400)^=1U<<27;
  if(test==NoBase)state.display13TCBaseMode=0;
  auto ctl=reinterpret_cast<IOService*>(f.ctl);
+ if(exitCase==Exit::BootHealthLoss){bufferSamples=0;dropSample=5;watchLink=true;}
  const bool started=XE::wrapDisplay13FramebufferStart(ctl,&pci);
+ if(exitCase==Exit::BootHealthLoss){
+  watchLink=false;dropSample=0;
+  assert(!started && bufferSamples==5 && !baseCalls && c.tcMode[phy.tc].ownerLost);
+  assert(!c.bridge.bootLinkRequest && !c.bridge.bootAuxRequest && c.bridge.bootDDIProtected);
+  assert(reg(phy.buffer)==0x80203742 && reg(0x45444)==reg(0x45454) && reg(0x45444)==(3U<<(2*ddi)));
+  return;
+ }
  const bool lost=test==Lost || test==LostAgain || test==LostFinal || test==LostMode || test==LostFirst;
  const bool success=test==Good || test==Changed || test==ReadError || test==Unplug || lost;
  const bool attached=success || test==BeforeTransfer || test==AfterTransfer || test==InFlight;
@@ -726,6 +740,12 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
    assert(b.putAUX(powerIO,ddi).status==Status::Unbalanced && b.endAUXCommand(powerIO,ddi));
    assert(b.putAUX(powerIO,ddi).status==Status::Complete);
   }
+  if(exitCase==Exit::ResetHealthLoss){
+   assert(XE::wrapDisplay13TCMode(getPort(ddi),0)!=0 && baseCalls==2);
+   assert(m.ownerLost && m.auxLease.owner && m.accessLease.owner && b.state.faulted);
+   assert(reg(phy.buffer)==0xc0 && reg(0x45444)==pair);
+   return;
+  }
   if(exitCase==Exit::DuringReset || exitCase==Exit::BusyAfterReset || exitCase==Exit::StuckAux){
    assert(XE::wrapDisplay13TCMode(getPort(ddi),0)!=0 && baseCalls==2);
    assert(m.disconnectPending && m.auxLease.owner && m.accessLease.owner && reg(phy.buffer)==0xc0);
@@ -740,11 +760,21 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
    else reg(0x64010+256*ddi)=0;
    assert(reg(0x45444)==pair);
   }
-  if(exitCase==Exit::Suspend){
+  if(exitCase==Exit::Suspend || exitCase==Exit::ResumeHealthLoss){
    assert(b.suspend(powerIO).status==Status::Complete && reg(0x45444)==pair && !b.bootAuxRequest);
    m.notePowerLoss();
    assert(Display13Power::restore(powerIO,b.state,true).status==Status::Complete);
-   assert(!XE::wrapDisplay13TCMode(getPort(ddi),3) && !m.restorePending);
+   if(exitCase==Exit::ResumeHealthLoss){
+    bufferSamples=0;dropSample=3;watchLink=true;
+    assert(XE::wrapDisplay13TCMode(getPort(ddi),3)!=0);
+    watchLink=false;dropSample=0;
+    assert(bufferSamples==3 && m.ownerLost && m.restorePending && m.auxLease.owner);
+    assert(XE::wrapDisplay13TCMode(getPort(ddi),0)!=0 && reg(phy.buffer)==0xc0 && reg(0x45444)==pair);
+    return;
+   }
+   // A zero before reacquisition is legal after collapse.
+   reg(phy.buffer)&=~64U;
+   assert(!XE::wrapDisplay13TCMode(getPort(ddi),3) && !m.restorePending && !m.ownerLost);
   }
   assert(!XE::wrapDisplay13TCMode(getPort(ddi),0) && baseCalls==2 && reg(phy.buffer)==0x80);
   assert(!m.auxLease.owner && !m.accessLease.owner && !refs[f.port]);
@@ -777,7 +807,7 @@ int main(int argc,char **argv){
               BeforeTransfer,AfterTransfer,Changed,ReadError,Unplug,Lost,NoBase,WrongSource,PowerFailure,NewAux,NoRepresentative,InFlight,NoMode,NoLoop,LostAgain,LostFinal,LostMode,LostFirst})run(d,i,t);
  if(image)for(unsigned d:{3U,4U,5U,6U})for(unsigned n:{4U,5U,19U,20U})
   for(bool added:{false,true})run(d,1,Changed,n,added);
- for(auto e:{Exit::DuringReset,Exit::BusyAfterReset,Exit::StuckAux,Exit::Suspend,Exit::OwnAux,Exit::OwnDDI}){
+ for(auto e:{Exit::DuringReset,Exit::BusyAfterReset,Exit::StuckAux,Exit::Suspend,Exit::OwnAux,Exit::OwnDDI,Exit::BootHealthLoss,Exit::ResumeHealthLoss,Exit::ResetHealthLoss}){
   exitCase=e;
   run(3,1,Good);
  }

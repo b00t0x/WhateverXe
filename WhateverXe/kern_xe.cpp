@@ -5156,8 +5156,12 @@ struct Display13FBTCAuxIO {
     }
     void write(uint32_t r,uint32_t v) {*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+r)=v;}
     bool lanesPowered() const {
-        if(!admitted(tc))return false;
+        if(!admitted(tc) || display13FBPower.tcMode[tc].ownerLost)return false;
         const auto pw=read(Display13Power::Driver),buffer=read(0x64300+0x100*tc),mode=read(0x161500+4*tc);
+        // AUX also runs after PHY acquisition during boot/restore and
+        // inside a native reset callback, outside the Active phase.
+        auto &link=display13FBPower.tcMode[tc];
+        if(link.inheritedAlt && link.ownership.active && (buffer==UINT32_MAX || !(buffer&64)))link.ownerLost=true;
         return pw!=UINT32_MAX && buffer!=UINT32_MAX && mode!=UINT32_MAX && (pw&5)==5 &&
             (buffer&64) && (mode&4) && Display13TC::Port::modeMatches(mode,
                 display13FBPower.tcMode[tc].selectedMode==3?3:4);
@@ -5174,14 +5178,15 @@ static bool display13TCAuxSupported() {return display13FBPower.tcSupported && di
 static bool display13TCPrepareAUX(IOMemoryMap *map,unsigned tc) {
     Display13FBTCAuxIO io{map,tc};return Display13TC::Aux::prepare(io,tc).status==Display13TC::Status::Complete;
 }
-static bool display13TCHealthyAUX(IOMemoryMap *map,unsigned tc) {
+static Display13Power::TCAuxHealth display13TCHealthyAUX(IOMemoryMap *map,unsigned tc) {
     Display13FBTCAuxIO io{map,tc};bool healthy=false;
-    return Display13TC::Aux::health(io,tc,healthy).status==Display13TC::Status::Complete && healthy;
+    const bool ready=Display13TC::Aux::health(io,tc,healthy).status==Display13TC::Status::Complete && healthy;
+    return {ready,tc<4 && display13FBPower.tcMode[tc].ownerLost};
 }
 struct Display13FBPowerIO {
     bool tcAuxSupported(){return display13TCAuxSupported();}
     bool prepareTCAux(unsigned tc){return display13TCPrepareAUX(map,tc);}
-    bool tcAuxHealthy(unsigned tc){return display13TCHealthyAUX(map,tc);}
+    Display13Power::TCAuxHealth tcAuxHealthy(unsigned tc){return display13TCHealthyAUX(map,tc);}
 	IOMemoryMap *map;
 	bool readable(uint32_t r) const {
 		return map && map->getVirtualAddress() && map->getLength()==0x1000000 &&
@@ -7098,6 +7103,7 @@ uint32_t XE::wrapDisplay13TCMode(OSObject *port,uint32_t wanted) {
             // reset and the second quiescence check under the owner lock.
             auto &c=display13FBPower;auto &bridge=c.bridge;
             if(bridge.bootAuxRequest && bridge.bootPort==tc+3 && &lease==&c.tcMode[tc].auxLease) {
+                bridge.state.borrowed&=~Display13Power::auxDomain(tc+3);
                 bridge.state.owned|=Display13Power::auxDomain(tc+3);
                 bridge.bootAuxRequest=false;
             }

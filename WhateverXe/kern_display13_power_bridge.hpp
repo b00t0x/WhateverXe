@@ -195,7 +195,10 @@ struct NativeBridge {
         if (port == bootPort && ddiRefs[port] == 1 && bootDDIProtected) { r.status = Status::Unbalanced; return r; }
         if (ddiRefs[port] == 1) {
             if (port == bootPort && bootLinkRequest) {
-                if (stoppedTC) state.owned |= ddiDomain(port);
+                if (stoppedTC) {
+                    state.borrowed &= ~ddiDomain(port);
+                    state.owned |= ddiDomain(port);
+                }
                 bootLinkRequest = false;
             }
             r = release(io,state,ddiLease[port]);
