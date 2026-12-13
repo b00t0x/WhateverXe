@@ -182,7 +182,9 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     const bool checkBacking=w.panel || (!dsi && altMask);
     uint32_t ports[3] {},clocks[3] {},transport[3] {},used=0,dpPipes=0;
     auto &tc=scratch.tc;
-    for(auto &port:tc)port={};
+    // Keep the reset image off the DEBUG stack.
+    static constexpr Display13TC::Boot empty {};
+    for(unsigned p=0;p<3;++p)tc[p]=empty;
     uint32_t power=0,ddiPower=0,auxPower=0,gate=0;
     if(!AlderLakeN::value(boot,0x45404,power) || !Display13FBIRQ::consumerWellsReady(power) ||
        !AlderLakeN::value(boot,0x45454,ddiPower) ||
