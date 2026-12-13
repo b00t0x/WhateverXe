@@ -143,6 +143,18 @@ source PHY are modeled. The installer must reject a loaded donor that skips
 the wait, changes its callee, or drops the poll increment. Physical
 equalization requires a hardware run.
 
+### First SST comparison in `display13_alt_boot` and `display13_alt_boot_native`
+
+Keep the query caller boolean. At the setting caller, sample the boot
+adapter separately from live TC ownership checks. After both receiver
+reads, a single all-ones DDI_BUF_CTL cannot establish continued ownership,
+even if the next read has bit 6 set. As with a cleared owner bit, require
+an abort before either configuration branch, no logical allocation and
+no later stop or retry under that lease. With ownership intact, preserve
+partial setup on a match and full setup for a changed rate, a native mode
+difference or a receiver read error. Only the native mode executes the
+patched caller branches. Register samples and sink replies are modeled.
+
 ### Two active outputs in `display13_alt_boot_native`
 
 Run with the pinned TGL framebuffer. Compare a transferred DP Alt Mode

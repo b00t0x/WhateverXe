@@ -90,9 +90,9 @@ struct Boot {
         for(unsigned i=0;i<5;++i) {
             if(!io.readable(regs[i]))return {};
             *values[i]=io.read(regs[i]);
-            // A rejected snapshot normally carries no data. Preserve a
-            // directly observed transfer even if a later read sees bit 6.
-            if(ownerLost && regs[i]==b.port.buffer && !(b.buffer&64))*ownerLost=true;
+            // An invalid read cannot confirm continuous ownership even
+            // though all ones includes bit 6. A later sample cannot repair it.
+            if(ownerLost && regs[i]==b.port.buffer && (b.buffer==UINT32_MAX || !(b.buffer&64)))*ownerLost=true;
         }
         if(io.read(0x45404)!=b.power || io.read(0x45454)!=b.ddiPower || !b.valid())return {};
         return b;

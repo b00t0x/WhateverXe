@@ -161,10 +161,12 @@ struct KernelPatcher {
  void clearError(){}
 };
 enum Case {Good,NoOwner,WrongMode,BadPTE,Busy,Narrow,ExitDuringMode,MissingPort,Unbound,BeforeTransfer,
-           AfterTransfer,Changed,ReadError,Unplug,Lost,NoBase,WrongSource,PowerFailure,NewAux,NoRepresentative,InFlight,NoMode,NoLoop,LostAgain,LostFinal,LostMode,LostFirst};
+           AfterTransfer,Changed,ReadError,Unplug,Lost,NoBase,WrongSource,PowerFailure,NewAux,NoRepresentative,InFlight,NoMode,NoLoop,LostAgain,LostFinal,InvalidFinal,RateChange,LostMode,LostFirst,InvalidFirst};
 Case scenario;
 unsigned ddi,starts,attachments,enables,disables,logical,notifies,reads,baseCalls;
-bool comparing,sampledLoss;
+bool comparing;
+unsigned sourceSamples,nativeComparisons;
+unsigned sampledAt;
 enum class Exit {Normal,DuringReset,BusyAfterReset,StuckAux,Suspend,OwnAux,OwnDDI,BootHealthLoss,ResumeHealthLoss,ResetHealthLoss};
 Exit exitCase;
 unsigned dropSample,bufferSamples;
@@ -186,10 +188,22 @@ unsigned bootRead(unsigned r,unsigned value){
   assert(locked && display13FBPower.tcMode[ddi-3].auxLease.owner);
   return reg(r)=value|(2U<<(2*ddi));
  }
- if(comparing && ((scenario==LostFinal && reads) || (scenario==LostFirst && !reads)) && r==0x64000+256*ddi && !sampledLoss){
+ // The boot BAR adapter sees the two source snapshots. The separate
+ // TC adapter reads the live owner around AUX commands and during exit.
+ if(comparing && r==0x64000+256*ddi){
   assert(locked && (value&64));
-  sampledLoss=true;
-  return value&~64U; // Next read already reports the new owner.
+  ++sourceSamples;
+  const bool first=scenario==LostFirst || scenario==InvalidFirst;
+  const bool last=scenario==LostFinal || scenario==InvalidFinal || scenario==RateChange;
+  if(!sampledAt && ((first && !reads) || (last && reads))){
+   // DPCD config, status and revision twice, with the native comparison
+   // in between. Change just this sample, leaving subsequent reads intact.
+   assert(reads==(first?0U:6U) && nativeComparisons==unsigned(last));
+   sampledAt=sourceSamples;
+   if(scenario==RateChange)return value^(1U<<20);
+   if(scenario==InvalidFirst || scenario==InvalidFinal)return UINT32_MAX;
+   return value&~64U;
+  }
  }
  return value;
 }
@@ -402,7 +416,7 @@ unsigned command(void *port,unsigned address,unsigned *out,unsigned n,bool) {
 }
 unsigned logicalBuffer(void*){++logical;return 0;}
 void notify(void*,void*,unsigned e){assert(e==1);++notifies;}
-bool compare(void*,void*,void*,void*,const void*,void*){return scenario==Changed;}
+bool compare(void*,void*,void*,void*,const void*,void*){++nativeComparisons;return scenario==Changed;}
 unsigned setMode(void *ctl,void *fb,const void *timing) {
  auto path=fixture->path;auto params=reinterpret_cast<unsigned*>(fixture->path+0x128);
  ++notifies;
@@ -484,7 +498,7 @@ std::vector<uint8_t> donor;
 KernelPatcher patcher;
 #include "display13_alt_offline.inc"
 void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=false) {
- sampledLoss=false;ddi=port;scenario=test;starts=attachments=enables=disables=logical=notifies=reads=baseCalls=0;
+ sampledAt=sourceSamples=nativeComparisons=0;ddi=port;scenario=test;starts=attachments=enables=disables=logical=notifies=reads=baseCalls=0;
  auto &c=display13FBPower;c.~Context();new(&c)Context;
  refs.clear();state={};display13FBIRQ={};irqIO=IRQModel::IO{};memset(bar,0,sizeof(bar));
  Fixture f(index,0,ddi);fixture=&f;
@@ -576,8 +590,8 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
   assert(reg(phy.buffer)==0x80203742 && reg(0x45444)==reg(0x45454) && reg(0x45444)==(3U<<(2*ddi)));
   return;
  }
- const bool lost=test==Lost || test==LostAgain || test==LostFinal || test==LostMode || test==LostFirst;
- const bool success=test==Good || test==Changed || test==ReadError || test==Unplug || lost;
+ const bool lost=test==Lost || test==LostAgain || test==LostFinal || test==InvalidFinal || test==LostMode || test==LostFirst || test==InvalidFirst;
+ const bool success=test==Good || test==Changed || test==RateChange || test==ReadError || test==Unplug || lost;
  const bool attached=success || test==BeforeTransfer || test==AfterTransfer || test==InFlight;
  assert(started==success && !locked);
  assert(starts==unsigned(test!=WrongSource && test!=NoBase));
@@ -622,18 +636,29 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
  auto params=reinterpret_cast<unsigned*>(f.path+0x128);
  params[1]=reg(0x60400);params[3]=1;params[10]=reg(0x6001c);
  for(unsigned i=0;i<6;++i)params[4+i]=reg(0x60000+4*i);
- if(image) {
-  assert(reinterpret_cast<decltype(&XE::wrapBootModeCompare)>(image+0x50eee)(f.ctl,f.fb,f.path,params,nullptr,nullptr)==unsigned(test==Changed));
-  assert(!reads);
- }
+ // A query must call the boolean comparator even with complete mode
+ // arguments. Only the setting caller can consume an abort status.
+ auto query=image ? reinterpret_cast<decltype(&XE::wrapBootModeCompare)>(image+0x50eee) : XE::wrapBootModeCompare;
+ alignas(8) uint8_t timing[0xa0]{};
+ assert(query(f.ctl,f.fb,f.path,params,nullptr,nullptr)==unsigned(test==Changed));
+ assert(nativeComparisons==1 && !reads);
+ assert(query(f.ctl,f.fb,f.path,params,timing,nullptr)==unsigned(test==Changed));
+ assert(nativeComparisons==2 && !reads && c.firmwareLink && !c.altRejected);
+ nativeComparisons=0;
  unlocks=failures=0;put(f.ctl,0x9b8,&simple);f.fb[0x4229]=1;
  comparing=true;
  const auto status=XE::wrapAltSetDisplay(f.fb,1,0);
  comparing=false;
  const bool interrupted=test==Unplug || lost;
- assert(sampledLoss==(test==LostFinal || test==LostFirst));
+ const bool early=test==LostFirst || test==InvalidFirst;
+ const bool final=test==LostFinal || test==InvalidFinal || test==RateChange;
+ assert(sampledAt==(early?1U:final?2U:0U));
+ if(final || test==Good)assert(reads==6 && nativeComparisons==1 && sourceSamples==2);
+ if(test==ReadError)assert(reads==1 && !nativeComparisons);
+ if(test==Changed)assert(reads==3 && nativeComparisons==1);
+ assert((c.altRejected==f.fb)==interrupted);
  if(image)assert(unlocks==unsigned(interrupted) && failures==unlocks && f.fb[0x4229]==!interrupted);
- assert(bool(reads)==(test!=LostMode && test!=LostFirst) && notifies==2 && logical==unsigned(!interrupted));
+ assert(bool(reads)==(test!=LostMode && !early) && notifies==2 && logical==unsigned(!interrupted));
  assert(status==(interrupted?kIOReturnNotReady:0));
  assert(branch==(interrupted?kIOReturnNotReady:test==Good?0:1));
  assert(bool(c.firmwareLink)==(test==Good));
@@ -804,7 +829,7 @@ int main(int argc,char **argv){
  }
  for(unsigned d:{3U,4U,5U,6U})for(unsigned i:{0U,1U})
   for(auto t:{Good,NoOwner,WrongMode,BadPTE,Busy,Narrow,ExitDuringMode,MissingPort,Unbound,
-              BeforeTransfer,AfterTransfer,Changed,ReadError,Unplug,Lost,NoBase,WrongSource,PowerFailure,NewAux,NoRepresentative,InFlight,NoMode,NoLoop,LostAgain,LostFinal,LostMode,LostFirst})run(d,i,t);
+              BeforeTransfer,AfterTransfer,Changed,ReadError,Unplug,Lost,NoBase,WrongSource,PowerFailure,NewAux,NoRepresentative,InFlight,NoMode,NoLoop,LostAgain,LostFinal,InvalidFinal,RateChange,LostMode,LostFirst,InvalidFirst})run(d,i,t);
  if(image)for(unsigned d:{3U,4U,5U,6U})for(unsigned n:{4U,5U,19U,20U})
   for(bool added:{false,true})run(d,1,Changed,n,added);
  for(auto e:{Exit::DuringReset,Exit::BusyAfterReset,Exit::StuckAux,Exit::Suspend,Exit::OwnAux,Exit::OwnDDI,Exit::BootHealthLoss,Exit::ResumeHealthLoss,Exit::ResetHealthLoss}){
