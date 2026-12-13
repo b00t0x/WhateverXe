@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the single-stream handoff through the production adapters and optional TGL calls."""
+"""Run the retained SST handoff and external peer retirement through the production adapters and optional TGL calls."""
 import hashlib
 from pathlib import Path
 import re
@@ -46,6 +46,7 @@ code = code.replace(tc, tc.replace(raw, 'linkRead(r,'+raw+')'))
 code = code.replace("// SST_IO", section("struct Display13FBSSTIO {","struct Display13FBDBUFIO {"))
 code = code.replace('// INSPECT', inspect)
 methods = [
+    'bool XE::xelpBindProbe(', 'uint32_t XE::wrapDisplay13ProbeMode(',
     'XELP::DisplayContract::Mask XE::display13Available(', 'bool XE::display13PortReady(',
     'static void abandonAltBoot(', 'bool XE::prepareDisplay13BootScanout(', 'bool XE::wrapDisplay13FramebufferStart(',
     'XELP::LinkRequirements XE::framebufferLinkRequirements(', 'unsigned XE::display13TCTarget(',

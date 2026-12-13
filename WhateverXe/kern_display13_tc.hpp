@@ -112,11 +112,13 @@ struct Boot {
             conf!=UINT32_MAX && (conf&0xc0000000)==0xc0000000 &&
             (width==1 || width==2 || width==4) && ((b.buffer>>1)&7)==width-1 ? width : 0;
     }
+    bool matches(const Boot &now) const {
+        return now.valid() && now.port.ddi==port.ddi && now.pipe==pipe && now.mode==mode &&
+            now.ownershipOptional==ownershipOptional && now.power==power && now.ddiPower==ddiPower &&
+            now.ready==ready && now.buffer==buffer && now.clock==clock && now.pll==pll && now.transClock==transClock;
+    }
     template<class IO> bool unchanged(IO &io) const {
-        if(!valid())return false;
-        const auto now=capture(io,true,port.ddi,pipe,ownershipOptional,mode);
-        return now.valid() && now.power==power && now.ddiPower==ddiPower && now.ready==ready &&
-            now.buffer==buffer && now.clock==clock && now.pll==pll && now.transClock==transClock;
+        return valid() && matches(capture(io,true,port.ddi,pipe,ownershipOptional,mode));
     }
 };
 // Caller keeps lifecycle/port exclusion, live mapping and lane/PW2 access.

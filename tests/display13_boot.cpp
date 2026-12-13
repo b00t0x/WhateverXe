@@ -489,6 +489,22 @@ static void dsiMirror() {
     }
 }
 static void panelAndExternalGOP() {
+    // An independent fixed TC peer uses its own PLL and gate bit, even
+    // when both firmware links carry DP and only one is USB-C.
+    for(bool keepAlt:{true,false})for(bool both:{false,true}) {
+        IO io;const unsigned ports[]={5,4};
+        auto w=multiGOP(io,ports,2,0x30);
+        w.typeC=both ? 0x30 : keepAlt ? 0x20 : 0x10;
+        if(w.alt(5))io.regs[0x161508]=0x1d;
+        if(w.alt(4))io.regs[0x161504]=0x1d;
+        const auto before=io.regs;
+        const auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        if(both){assert(r.status==Display13Boot::Status::Topology && io.writes.empty());continue;}
+        assert(r.status==Display13Boot::Status::Complete && r.after==1 && !(io.regs[0x64400]&64));
+        for(auto reg:{0x64500U,0x46048U,0x46114U,0x60400U,0x70180U})
+            assert(io.regs.at(reg)==before.at(reg));
+        assert(io.regs[Display13TC::Clock::Gate]==(before.at(Display13TC::Clock::Gate)|Display13TC::Clock::gateBit(1)));
+    }
     for(bool swap:{false,true})for(bool fixedDP:{false,true}) {
         const unsigned outputs[]={swap?3U:1U,swap?1U:3U};
         IO control,withPanel;
@@ -505,8 +521,8 @@ static void panelAndExternalGOP() {
         assert(rejected.status==Display13Boot::Status::Topology && bad.writes.empty());
         if(fixedDP && swap) {
             IO alt;multiGOP(alt,outputs,2,8);w.typeC=8;
-            auto unowned=normalize(alt,AlderLakeN::readDisplay(alt,true),true,w,memory);
-            assert(unowned.status==Display13Boot::Status::Topology && alt.writes.empty());
+            auto mismatched=normalize(alt,AlderLakeN::readDisplay(alt,true),true,w,memory);
+            assert(mismatched.status==Display13Boot::Status::Topology && alt.writes.empty());
         }
         for(unsigned i=0;i<control.writes.size();++i)
             assert(control.writes[i].offset==withPanel.writes[i].offset && control.writes[i].value==withPanel.writes[i].value);
@@ -696,7 +712,9 @@ static void panelAndExternalGOP() {
         }
         const auto before=io.regs;
         auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
-        if(!fault || fault==8 || fault==10 || fault==17) {
+        // Fault 10 has a legacy TCSS mode on DP Alt wiring. The normal
+        // probe cannot reconnect it as Mode 4. Refuse before any stop.
+        if(!fault || fault==8 || fault==17) {
             assert(r.status==Display13Boot::Status::Complete && r.after==1 && io.pteReads==memory.bytes/4096);
             for(auto reg:{0x60400U,0x60540U,0x64000U+panel*256,0x46140U,0x70180U,0xC7204U})
                 assert(io.regs.at(reg)==before.at(reg));

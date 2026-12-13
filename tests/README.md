@@ -202,6 +202,28 @@ and notification recipients are modeled. The replay uses synthetic failure
 inputs. It cannot establish real memory pressure, concurrency, physical
 output, GPU operation or recovery.
 
+### Firmware peers in `display13_alt_boot` and `display13_alt_boot_native`
+
+Use VBT child records with HDMI and USB-C on ADL-N and ADL-P, with
+and without eDP wiring. Exchange the two external routes on pipes A/B.
+Linux v6.12 `intel_tc_port_init_mode` describes a legacy-only ownership
+workaround. The WEX DP Alt route requires owned Mode 3 for either role.
+A legacy electrical state on that wiring cannot be reacquired by the
+normal probe in Mode 4. Refuse it before stopping any pipe. Preserve
+fixed DP and DSI controls in `display13_boot`.
+
+Check the bootstrap through idle-port cleanup, GGTT validation and
+normal boot admission. Model the BAR, power responses, frame latches,
+PCI reservation and mapper. Keep the original Alt primary through the
+native adapter tests, including capability loss. For an Alt secondary
+check that the PLL and ownership are returned only after idle, then
+supply an HDMI boot path to the power bridge. Bind the probe policy
+through the production adapter, exercise absent, legacy and Alt HPD
+and use the resulting Mode for cold acquisition. Loss of ownership
+during stop must leave pending resources intact. The native run checks
+route installation and the base Mode store. It does not generate
+hotplug events, train the retired link or prove a second active display.
+
 ### First SST comparison in `display13_alt_boot` and `display13_alt_boot_native`
 
 Keep the query caller boolean. At the setting caller, sample the boot

@@ -4217,8 +4217,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         pci->setProperty("WEXDisplay13TCBootPorts",bootTC,sizeof(bootTC));
     }
 
-    // Check the same aperture prerequisites before parking an external
-    // peer of an eDP source and again before native admission.
+    // Check the aperture before panel or DP Alt handoff and at native admission.
     const auto memoryAvailable=[&] {
         auto optionProperty=pci->getProperty("IOMemoryDescriptorOptions");
         auto opts=OSDynamicCast(OSNumber,optionProperty);
@@ -4249,14 +4248,22 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         XELP::DSI::captureBoot(io,result,dsiProfile,xelpMemory,barReady && reservationReady && !mirrorFailed,dsiBoot,mirrorPrepared);
 	bool bootstrapReady=!board.dsi || dsiBoot.usable();
     const bool singleBoot=result.activePipes==1;
+    const Display13TC::Boot *retainedAlt=nullptr;
 	if(!board.dsi && displayRequested && linearTest && (result.activePipes&(result.activePipes-1))) {
 		const bool canPark=barReady && Display13FBTopology::multiOutputWiring(board) && xelpMemoryMatches(pci) &&
-            (!board.panel || (reservationReady && memoryAvailable()));
+            ((!board.panel && !Display13Boot::altPipes(result,board)) || (reservationReady && memoryAvailable()));
         auto parked=Display13Boot::normalize(io,result,canPark,board,xelpMemory,snapshot->normalize);
 		pci->setProperty("N97DualGOPNormalize",&parked,sizeof(parked));
-		AlderLakeN::readDisplay(io,barReady,result);
-		pci->setProperty("N97DualGOPAfter",&result,sizeof(result));
 		bootstrapReady=parked.status==Display13Boot::Status::Complete;
+        // On success use the post-stop readout checked against the original
+        // pipe A link by normalize. Keep that exact TC witness through the
+        // final reserved-prefix check, including any idle-port cleanup.
+        if(bootstrapReady) {
+            result=snapshot->normalize.after;
+            const auto &primary=snapshot->normalize.tc[0];
+            if(primary.mode==3)retainedAlt=&primary;
+        } else AlderLakeN::readDisplay(io,barReady,result);
+		pci->setProperty("N97DualGOPAfter",&result,sizeof(result));
 	}
 	if(displayRequested && bootstrapReady) {
 		uint32_t trans=UINT32_MAX;
@@ -4268,10 +4275,11 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
     // With an external GOP the panel is a future path. Do not add TC
     // cleanup or change Combo-only linear setup solely for that path.
     if(board.panel && bootDDI>=7)bootstrapReady=false;
-    // Parking another pipe cannot qualify an inherited Alt link.
-    display13AltDDI=board.alt(bootDDI) && singleBoot ? bootDDI : UINT32_MAX;
-    if(board.alt(bootDDI) && !singleBoot)bootstrapReady=false;
+    if(retainedAlt && retainedAlt->port.ddi!=bootDDI)bootstrapReady=false;
+    if(board.alt(bootDDI) && !singleBoot && !retainedAlt)bootstrapReady=false;
+    display13AltDDI=bootstrapReady && board.alt(bootDDI) ? bootDDI : UINT32_MAX;
     const auto handoff=display13Selection.select(board,bootDDI);
+    if(retainedAlt && bootstrapReady)display13Selection.retained=bootDDI;
     if(displayRequested && linearTest && bootstrapReady && Display13FBTopology::multiOutputWiring(handoff)) {
         auto unused=Display13Boot::releaseUnusedTC(io,result,barReady && xelpMemoryMatches(pci),handoff,
             board.dsi ? &dsiBoot.source : nullptr);
@@ -4410,6 +4418,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         const auto protocol=bootDDI<2 && (board.panel&(1U<<bootDDI)) ? AlderLakeN::GOPProtocol::EDP :
             dp?AlderLakeN::GOPProtocol::DP:AlderLakeN::GOPProtocol::TMDS;
         auto tc=Display13TC::Boot::source(io,barReady && bootDDI>=3 && xelpMemoryMatches(pci),bootDDI,dp,board.alt(bootDDI),true);
+        if(retainedAlt && !retainedAlt->matches(tc))bootstrapReady=false;
         if(bootDDI>=3 && bootDDI<7)pci->setProperty("WEXDisplay13TCBoot",&tc,sizeof(tc));
         AlderLakeN::LinearPlan bootPlan;
         uint32_t sourceProof[]={1,bootDDI,uint32_t(protocol),uint32_t(AlderLakeN::linearPlan(

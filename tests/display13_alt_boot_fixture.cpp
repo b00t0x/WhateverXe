@@ -4,6 +4,10 @@
 #include <fstream>
 #include <sys/mman.h>
 #include "kern_display13_boot.hpp"
+#include "kern_display13_firmware.hpp"
+#include "kern_xelp_probe.hpp"
+#include "kern_alderlake_s.hpp"
+#include "kern_tgl_tc_boot.hpp"
 #include "kern_display13_tc_mode.hpp"
 #include "kern_display13_tc_dp.hpp"
 #include "kern_display13_tc_native.hpp"
@@ -25,7 +29,7 @@ constexpr unsigned kIOReturnNotReady=0xe00002d8,kIOReturnSuccess=0,kIOMapInhibit
 #define OSDynamicCast(T,p) reinterpret_cast<T*>(p)
 #define OSSafeReleaseNULL(p) do{if(p)(p)->release();(p)=nullptr;}while(0)
 #define SYSLOG(...) ((void)0)
-#define arrsize(a) (sizeof(a)/sizeof(a[0]))
+template<typename T,size_t N>constexpr size_t arrsize(const T (&)[N]){return N;}
 bool locked=false;
 void IOLockLock(void*){assert(!locked);locked=true;}
 void IOLockUnlock(void*){assert(locked);locked=false;}
@@ -94,7 +98,11 @@ struct IOPCIDevice:IOService {
 bool xelpDisplay13Device(IOPCIDevice*){return true;}
 bool xelpMemoryMatches(IOPCIDevice*){return true;}
 auto xelpMemory=XELPMemory::decode(0x04C1,0x38000000,0);
-bool memoryAvailable(){return true;}
+enum class Peer {None,HDMI,Alt};
+enum class Fault {None,Reservation,Mapper,Drain,Buffer,Owner,Clock,Return,Source,Selector,Plane};
+Fault fault;
+std::vector<AlderLakeN::Register> writes;
+bool memoryAvailable(){return fault!=Fault::Mapper;}
 bool checkKernelArgument(const char*){return false;}
 bool adlnFixedSysMemEnabled=false,display13Offline=false;
 struct {void *lock=&simple,*retireLock=&simple;} display13FBSysMem;
@@ -247,7 +255,15 @@ struct XE {
  static unsigned setDSIPortMode(OSObject*,unsigned){assert(false);return 1;}
  bool bindDSIResources(IOService*){assert(false);return false;}
  bool adoptDSIBootPath(IOService*,OSObject*){assert(false);return false;}
- bool xelpBindProbe(void *ctl){return ctl==adlnTopologyController && scenario!=Unbound;}
+ bool adlsDisplaySelected=false,tglHDMIWiringApplied=false,tglTCWiringLoaded=false,dsiResourcesReady=false;
+ AlderLakeS::Wiring adlsWiring;
+ TGLHDMIWiring tglHDMIWiring;
+ TGLTCWiring tglTCWiring;
+ unsigned tglTCProbeMask(){assert(false);return 0;}
+ unsigned tglAUXParentMask=0;
+ uintptr_t xelpProviderProbe=0,xelpProviderConfigureProbe=0;
+ bool xelpBindProbe(void*);
+ static uint32_t wrapDisplay13ProbeMode(OSObject*);
  static void wrapAlderLakeNEngineEnable(void*){display13FBPower.engineEnabled=true;}
  static unsigned wrapDisplay13FBEnableIRQ(IOService *ctl){
   assert(!locked && adlnIRQOwner(ctl));++enables;
@@ -309,9 +325,27 @@ struct XE {
   struct IO:Display13FBBootIO {
    using Display13FBBootIO::Display13FBBootIO;
    uint64_t readPTE(unsigned r){return field<uint64_t>(bar,r);}
-   void delay(){IODelay(100);}
+   void delay(){
+    IODelay(100);
+    if(fault!=Fault::Drain)++reg(0x71040);
+    if(fault==Fault::Source)reg(0x60400)^=1U<<8;
+   }
+   // The early PCI BAR is writable. Model only hardware acknowledgements.
+   void write(unsigned r,unsigned v){
+    writes.push_back({r,v});reg(r)=v;
+    if(r==0x71008)reg(r)&=~0x40000000U;
+    if(r>=0x64000 && r<=0x64600 && !(r&255) && !(v>>31))reg(r)|=0x80;
+    const auto buffer=0x64000+256*ddi;
+    if(r==0x61400 && fault==Fault::Buffer)reg(buffer)&=~64U;
+    if(r==0x46144 && fault==Fault::Owner)reg(buffer)&=~64U;
+    if(r==Display13TC::Clock::Gate && fault==Fault::Clock)reg(buffer)&=~64U;
+    if(r==0x46038+8*(ddi-3)){
+     reg(r)&=~0x44000000U;if(v&0x08000000)reg(r)|=0x04000000;
+     if(!reg(r) && fault==Fault::Return)reg(buffer)&=~64U;
+    }
+   }
   } io{&mapping};
-  bool barReady=true,reservationReady=true,displayRequested=true,linearTest=true,renderReady=ddi==3;
+  bool barReady=true,reservationReady=fault!=Fault::Reservation,displayRequested=true,linearTest=true,renderReady=ddi==3;
   uint32_t bootDDI=UINT32_MAX,connector[6]{};
   struct {Display13Boot::NormalizeScratch normalize;} scratch,*snapshot=&scratch;
   auto result=AlderLakeN::readDisplay(io,true);
@@ -321,6 +355,17 @@ struct XE {
 // METHODS
 Fixture *fixture;
 void *lookup(void *port){assert(port==fixture->port);return fixture->path;}
+XELP::ProbeBinding binding;
+bool configure(void *ctl,const XELP::ProbeConfig *config){
+ if(ctl!=fixture->ctl || scenario==Unbound)return false;
+ binding={uintptr_t(ctl),uintptr_t(fixture->access),uintptr_t(fixture->platform),*config};
+ return binding.valid();
+}
+unsigned providerProbe(void *port){
+ Display13FBBootIO io{&mapping};
+ auto record=field<unsigned*>(port,0x548);
+ return XELP::probeMode(io,binding,field<uintptr_t>(port,0x578),uintptr_t(record),record);
+}
 unsigned offlineStops;
 unsigned branch; // 0 partial, 1 full, or native error
 unsigned probe(void*,bool *internal,unsigned *port) {
@@ -503,7 +548,10 @@ void prepareImage(){
  assert(display13ModeStatus(patcher,uintptr_t(image)));
 }
 #include "display13_alt_offline.inc"
-void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=false) {
+void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=false,
+         Peer peer=Peer::None,Fault failure=Fault::None) {
+ fault=failure;writes.clear();
+ const bool mixed=peer!=Peer::None,retire=peer==Peer::Alt;
  sampledAt=sourceSamples=nativeComparisons=0;ddi=port;scenario=test;starts=attachments=enables=disables=logical=notifies=reads=baseCalls=0;
  auto &c=display13FBPower;c.~Context();new(&c)Context;
  refs.clear();state={};display13FBIRQ={};irqIO=IRQModel::IO{};memset(bar,0,sizeof(bar));
@@ -520,6 +568,22 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
  f.ctl[0xe55]=index;irq.provider=f.ctl;
  board={};board.valid=true;board.typeC=board.dp=1U<<ddi;board.panel=index;
  if(ddi==5){board.hdmi=2;board.ddc[1]=2;}
+ if(mixed){
+  // VBT child records, independent of which transcoder currently drives them.
+  XELP::VBT::Ports v;v.status=XELP::VBT::Status::Valid;v.present=(1U<<ddi)|2|index;
+  v.port[1]={0x60d2,1,2,0,0,0};
+  v.port[ddi]={0x68c6,7+2*ddi,0,16*(ddi+3),0xc0,3};
+  if(index){
+   v.port[0]={0x78c6,10,0,0x40,0,0};auto &p=v.panel;
+   p.valid=p.backlightValid=p.pwmPresent=true;p.ddi=0;p.backlightType=2;p.pwmHz=200;
+  }
+  state.xeProfile=XELP::identify(index?0x46a38086:0x46d38086,0);
+  state.adlpDisplaySelected=index;
+  assert(XELP::VBT::ddi(state.xeProfile.family,v.port[ddi].dvo)==ddi);
+  board=XELP::VBT::display13Fixed(v,Display13OutputWiring::Physical,state.xeProfile.family);
+  assert(board.alt(ddi) && board.hdmi==2 && board.panel==index);
+ }
+ state.xelpProviderProbe=uintptr_t(providerProbe);state.xelpProviderConfigureProbe=uintptr_t(configure);
  put(f.donor,0x20+24*ddi+4,ddi+6);put(f.donor,0x20+24*ddi+12,1U);
  assert(Display13FBTopology::apply(f.platform,sizeof(f.platform),f.donor,board));
  state.adlnPlatform=f.platform;state.adlnOutputWiring=board;state.adlnTopologyController=f.ctl;
@@ -546,15 +610,56 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
   reg(0x64000)=0x80000002;reg(0x70180)=0x94000008;reg(0x70028)=0x2a0f;
   reg(phy.buffer)=0x80;reg(phy.pll)=reg(phy.clock)=0;reg(0x44470)=0;
  }
+ if(mixed){
+  for(auto offset:{0x60000,0x6000c,0x6001c,0x70008,0x70180,0x70188,0x70190})
+   reg(offset+0x1000)=reg(offset);
+  reg(0x7127c)=0x3ff0000;
+  if(retire){
+   for(auto offset:{0x60400,0x60540,0x60030,0x60034,0x60040,0x60044}){
+    reg(offset+0x1000)=reg(offset);reg(offset)=0;
+   }
+   reg(0x46144)=reg(0x46140);
+  }
+  reg(retire?0x60400:0x61400)=0x90030500;reg(retire?0x46140:0x46144)=0x20000000;
+  reg(0x64100)=0x80000000;reg(0x45454)|=12;reg(0x45444)|=12;
+  if(fault==Fault::Selector)reg(0x46148)=(ddi+3)<<28;
+  if(fault==Fault::Plane)reg(0x72780)=0x80000000;
+ }
  state.bootstrap(&pci);
+ if(mixed){
+  if(test==NoOwner || test==WrongMode || test==BadPTE || fault==Fault::Mapper ||
+     fault==Fault::Reservation || fault==Fault::Plane || fault==Fault::Selector){
+   assert(!state.display13BootReady && writes.empty());return;
+  }
+  assert(!writes.empty());
+  for(auto w:writes){
+   assert(w.offset!=0x70180 && w.offset!=0x60400 && w.offset!=0x70008 && w.offset!=0x46140);
+   assert(w.offset!=(retire?0x64100:phy.buffer));
+  }
+  if(fault!=Fault::None){
+   assert(!state.display13BootReady && reg(0x7127c) && state.display13AltDDI==UINT32_MAX);
+   if(fault==Fault::Buffer || fault==Fault::Owner || fault==Fault::Clock || fault==Fault::Return){
+    assert(!(reg(phy.buffer)&64));
+    assert(writes.back().offset==(fault==Fault::Buffer?0x61400:fault==Fault::Owner?0x46144:
+                                  fault==Fault::Clock?Display13TC::Clock::Gate:phy.pll));
+   }
+   return;
+  }
+  assert(state.display13BootReady && !(reg(0x71008)>>30) && !(reg(0x61400)>>31) &&
+         !reg(0x46144) && !reg(0x7127c));
+  if(retire){
+   assert(!(reg(0x61540)>>31) && !reg(phy.pll) && !reg(phy.clock) && (reg(phy.buffer)&0xc0)==0x80);
+   assert(reg(0x60400)==0x90030500 && reg(0x64100)==0x80000000);
+  }else assert(reg(0x64100)==0x80 && reg(0x60400)==(0x82030102|((ddi+1)<<27)));
+ }
  assert(state.adlnNativeReady==(ddi==3 && state.display13BootReady));
- assert(state.display13AltDDI==(added?UINT32_MAX:ddi) && state.display13PreparedDDI==UINT32_MAX);
+ assert(state.display13AltDDI==((added||retire)?UINT32_MAX:ddi) && state.display13PreparedDDI==UINT32_MAX);
  assert(state.display13BootReady==(test!=NoOwner && test!=WrongMode && test!=BadPTE));
  if(!state.display13BootReady)return;
- assert(reg(phy.buffer)==(added?0x80:0x80203742));
+ if(!retire)assert(reg(phy.buffer)==(added?0x80:0x80203742));
  state.tglPortByDDI=uintptr_t(getPort);
  if(image){
-  if(test==Good && ddi==3) {
+  if(test==Good && ddi==3 && !retire) {
    for(unsigned failure:{0x4f044U,0x4360aU,0x30f10U,0x31726U,0x4fca6U,0x31195U}) {
     auto saved=state;patcher.fail=failure;
     prepareImage();
@@ -567,22 +672,52 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
   }
   prepareImage();
   state.install(patcher,uintptr_t(image),donor.size());
-  assert(state.display13AltBootReady==!added && state.display13PortReady(ddi,!added));
-  replay(patcher,added);
+  assert(state.display13AltBootReady==!(added||retire) && state.display13PortReady(ddi,!(added||retire)));
+  replay(patcher,added||retire);
  }else {
   // CPU mode models the presence of the native hooks. Only donor mode
   // verifies their actual installation and call-site dispatch.
-  c.tcSupported=state.display13FBTCHooksReady=state.display13AltBootReady=true;
+  c.tcSupported=state.display13FBTCHooksReady=true;
+  state.display13AltBootReady=!retire;
   state.bootModeCaller=1;state.orgAltSetupBoot=uintptr_t(setupBoot);
  }
  state.display13TCBaseMode=uintptr_t(baseMode);
  state.orgFramebufferStart=uintptr_t(start);state.orgAlderLakeNSetupWorkLoop=uintptr_t(setupLoop);
+ if(retire){
+  // The native walk and hotplug events are inputs. Bind the actual
+  // probe policy and recover the stopped TC port as a cold connection.
+  c.controller=f.ctl;c.access=f.access;c.map=&mapping;c.power=power;
+  Display13FBPowerIO io{&mapping};
+  assert(c.bridge.begin(io,1,board.selected()).status==Display13Power::Status::Complete);
+  Fixture hdmi(0,0,1);
+  assert(c.bridge.adoptBootPath(uintptr_t(hdmi.path),0,1).status==Display13Power::Status::Complete);
+  assert(Display13Power::publishObject(c.bridge,power,0x80,f.ctl,sizeof(f.ctl)));
+  assert(!state.display13PortReady(ddi,true) && state.display13PortReady(ddi));
+  assert(state.xelpBindProbe(f.ctl));auto port=getPort(ddi);
+  reg(0x44470)=0;
+  assert(!XE::wrapDisplay13ProbeMode(port) && !(reg(phy.buffer)&64));
+  reg(0xc4000)=1U<<(24+phy.tc);
+  assert(!XE::wrapDisplay13ProbeMode(port) && XE::wrapDisplay13TCMode(port,4)==kIOReturnNotReady);
+  reg(0xc4000)=0;
+  reg(0x44470)=1U<<(16+phy.tc);
+  const auto mode=XE::wrapDisplay13ProbeMode(port);assert(mode==3);
+  assert(!XE::wrapDisplay13TCMode(port,mode) && baseCalls==1 && field<unsigned>(port,0x550)==3);
+  assert(!c.tcMode[phy.tc].inheritedAlt && (reg(phy.buffer)&64) && reg(0x60400)==0x90030500);
+  return;
+ }
  if(added){
   // Model the panel handoff at the power bridge after native route selection.
   c.controller=f.ctl;c.access=f.access;c.map=&mapping;c.power=power;
   state.orgBootModeCompare=uintptr_t(compare);
   attach(f.fb,ddi);
   offline::run(f,phy,pending,true);return;
+ }
+ if(peer==Peer::HDMI && test==Good){
+  // A different, valid TMDS source must not inherit Alt boot approval.
+  auto trans=reg(0x60400),clock=reg(0x46140);
+  reg(0x60400)=0x90030500;reg(0x46140)=0x20000000;reg(0x64100)=0x80000000;
+  assert(!state.prepareDisplay13BootScanout(&pci) && reg(0x70180)==0x84000008);
+  reg(0x60400)=trans;reg(0x46140)=clock;reg(0x64100)=0x80;
  }
  if(test==WrongSource)reg(0x60400)^=1U<<27;
  if(test==NoBase)state.display13TCBaseMode=0;
@@ -606,7 +741,7 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
  assert(bool(irqIO.r[Display13FBIRQ::Master]&Display13FBIRQ::Enable)==success);
  auto &m=c.tcMode[phy.tc];
  assert(c.bridge.bootAdopted==(success || test==AfterTransfer));
- const auto pair=3U<<(2*ddi),request=2U<<(2*ddi);
+ const auto pair=(3U<<(2*ddi))|(mixed?12U:0U),request=2U<<(2*ddi);
  assert(reg(0x45454)==pair);
  assert(bool(c.bridge.state.owned&Display13Power::ddiDomain(ddi))==(exitCase==Exit::OwnDDI));
  assert(c.bridge.bootLinkRequest==(success && exitCase!=Exit::OwnDDI));
@@ -836,6 +971,15 @@ int main(int argc,char **argv){
  for(unsigned d:{3U,4U,5U,6U})for(unsigned i:{0U,1U})
   for(auto t:{Good,NoOwner,WrongMode,BadPTE,Busy,Narrow,ExitDuringMode,MissingPort,Unbound,
               BeforeTransfer,AfterTransfer,Changed,ReadError,Unplug,Lost,NoBase,WrongSource,PowerFailure,NewAux,NoRepresentative,InFlight,NoMode,NoLoop,LostAgain,LostFinal,InvalidFinal,RateChange,LostMode,LostFirst,InvalidFirst})run(d,i,t);
+ for(unsigned d:{3U,6U})for(unsigned i:{0U,1U})for(auto peer:{Peer::HDMI,Peer::Alt}){
+  for(auto test:{Good,NoOwner,WrongMode,BadPTE})run(d,i,test,0,false,peer);
+  for(auto fault:{Fault::Mapper,Fault::Reservation,Fault::Drain,Fault::Source,Fault::Plane})
+   run(d,i,Good,0,false,peer,fault);
+  if(peer==Peer::Alt)for(auto fault:{Fault::Selector,Fault::Buffer,Fault::Owner,Fault::Clock,Fault::Return})
+   run(d,i,Good,0,false,peer,fault);
+  else run(d,i,Lost,0,false,peer);
+ }
+ puts("PASS VBT Alt/HDMI in both pipe orders, peer stop, boot transfer and HPD re-acquisition");
  if(image)for(unsigned d:{3U,4U,5U,6U})for(unsigned n:{4U,5U,19U,20U})
   for(bool added:{false,true})run(d,1,Changed,n,added);
  for(auto e:{Exit::DuringReset,Exit::BusyAfterReset,Exit::StuckAux,Exit::Suspend,Exit::OwnAux,Exit::OwnDDI,Exit::BootHealthLoss,Exit::ResumeHealthLoss,Exit::ResetHealthLoss}){

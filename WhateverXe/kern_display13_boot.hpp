@@ -146,6 +146,18 @@ template<class IO> UnusedTCResult releaseUnusedTC(IO &io,const AlderLakeN::Displ
 // only for a DP source, so TMDS must already satisfy this condition.
 inline bool tcTransportIdle(uint32_t control) {return !(control&0x80000000U);}
 
+// Only routed DP Alt ports affect multi-GOP admission. An unused USB-C
+// connector must not change the prerequisites for fixed external links.
+inline unsigned altPipes(const AlderLakeN::DisplayReadout &boot,const Display13OutputWiring &w) {
+    unsigned mask=0;
+    for(unsigned p=0;p<3;++p)if(boot.activePipes&(1U<<p)) {
+        uint32_t trans=0;
+        if(AlderLakeN::value(boot,0x60400+0x1000*p,trans) &&
+           w.alt(Display13FBTopology::bootDDI(w,trans,true)))mask|=1U<<p;
+    }
+    return mask;
+}
+
 // Caller-owned storage keeps snapshots and per-port witnesses off the nested
 // kernel bootstrap stack. The input remains live until the last peer check.
 struct NormalizeScratch {
@@ -162,6 +174,11 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     if((dsi && w.panel) || !memory.valid || !Display13FBTopology::multiOutputWiring(w) || boot.status!=AlderLakeN::ReadoutStatus::Complete ||
        (dsi ? (w.dsi!=1 || !active || (active&1) || dsi->identity.pipe!=0 || !XELP::DSI::sourceUnchanged(io,*dsi))
             : (w.dsi || !(active&1) || active==1)) || (active&~7U) || (active&~boot.poweredPipes))return r;
+    const auto altMask=altPipes(boot,w);
+    // Preserve existing panel/DSI mirror retirement. Do not extend the
+    // independent external path to several simultaneous Alt links.
+    if(!dsi && (!w.panel || (altMask&1)) && (altMask&(altMask-1)))return r;
+    const bool checkBacking=w.panel || (!dsi && altMask);
     uint32_t ports[3] {},clocks[3] {},transport[3] {},used=0,dpPipes=0;
     auto &tc=scratch.tc;
     for(auto &port:tc)port={};
@@ -190,7 +207,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     for(unsigned p=0;p<3;++p)if(boot.poweredPipes&(1U<<p)) {
         const auto bank=p*0x1000;uint32_t v=0;
         if(!AlderLakeN::value(boot,0x70080+bank,v) || (v&63))return r;
-        for(unsigned n=((active&(1U<<p)) || (dsi && !p)) ? 1 : 0;n<((dsi || w.panel) ? 7U : 5U);++n)
+        for(unsigned n=((active&(1U<<p)) || (dsi && !p)) ? 1 : 0;n<((dsi || checkBacking) ? 7U : 5U);++n)
             if(!AlderLakeN::value(boot,0x70180+bank+n*0x100,v) || (v&0x80000000))return r;
         for(unsigned d=0;d<3;++d) {
             const auto reg=Display13FBIRQ::DSBControl(p,d);
@@ -213,18 +230,12 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         if(port>=3) {
             if(p && !dp && (!AlderLakeN::value(boot,0x60540+bank,transport[p]) ||
                             !tcTransportIdle(transport[p])))return r;
-            // Mode 4 electrical state alone cannot authorize a retained
-            // DP-alt connector: native start still requires DPAltBoot13.
-            if(w.panel && !p && (w.typeC&(1U<<port)))return r;
-            const bool alt=dsi && (w.typeC&(1U<<port));
+            // A fixed DP port may need the legacy ownership workaround.
+            // A wired DP Alt link must already be owned in Mode 3, even
+            // when the only action on it is teardown.
+            const bool alt=w.alt(port);
             if(alt && !dp)return r;
             tc[p]=Display13TC::Boot::capture(io,true,port,p,dp && !alt,alt ? 3 : 4);
-            // A TC capability bit alone does not establish the live mode.
-            // Reuse the owned Mode 3 stop path only for a secondary DP
-            // peer; never infer Mode 3 adoption on pipe A.
-            if(w.panel && p && dp && (w.typeC&(1U<<port)) &&
-               !tc[p].valid())
-                tc[p]=Display13TC::Boot::capture(io,true,port,p,false,3);
             if(!tc[p].valid() || tc[p].power!=power || tc[p].ddiPower!=ddiPower)return r;
             if(tcAUXStatus(io,tc[p].port,auxPower)!=Status::Complete)return r;
         }
@@ -248,6 +259,14 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         clocks[p]=io.read(clock);
         if(clocks[p]==UINT32_MAX || (clocks[p]>>28)!=port+(port>=3?3:1))return r;
     }
+    // An inactive transcoder can still select the retiring TC clock.
+    // Do not turn it off underneath a different consumer.
+    if(!dsi && altMask)for(unsigned p=0;p<3;++p)if((boot.poweredPipes&~active)&(1U<<p)) {
+        uint32_t trans=0,clock=0;
+        if(!AlderLakeN::value(boot,0x60400+0x1000*p,trans) || !AlderLakeN::value(boot,0x46140+4*p,clock))return r;
+        for(unsigned q=1;q<3;++q)if((active&(1U<<q)) && ports[q]>=3 &&
+            (((trans>>27)&15)==ports[q]+1 || (clock>>28)==ports[q]+3))return r;
+    }
     // The ordinary peer check protects the primary pipe, Combo buffer,
     // clocks and the borrowed DDI/AUX power requests. For a retained eDP
     // also require a steady PPS0, backlight and valid GGTT before parking
@@ -258,7 +277,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     uint32_t saved[regCount] {};
     // All newly admitted boards need valid backing on the retained
     // surface, including an external primary with the panel inactive.
-    if(w.panel) {
+    if(checkBacking) {
         uint32_t surface=0,chicken=0,arb=0;
         if(io.read(0x45404)!=power ||
            !AlderLakeN::value(boot,0x42084,chicken) || !AlderLakeN::value(boot,0x70028,arb) ||
@@ -359,7 +378,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         current=p;const auto bank=p*0x1000,bufReg=0x64000+0x100*ports[p];
         uint32_t plane=0,surface=0,conf=0,trans=0,buf=0;
         AlderLakeN::value(boot,0x70180+bank,plane);AlderLakeN::value(boot,0x7019C+bank,surface);
-        AlderLakeN::value(boot,0x70008+bank,conf);AlderLakeN::value(boot,0x60400+bank,trans);buf=io.read(bufReg);
+        AlderLakeN::value(boot,0x70008+bank,conf);AlderLakeN::value(boot,0x60400+bank,trans);
         r.stage=1;r.framesBefore=io.read(0x70040+bank);
         // One preflight for the entire transaction, before the first write.
         // Read the first target last. Once draining, only TCIO needs idle AUX.
@@ -388,7 +407,11 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         }
         r.stage=3;write(0x60404+bank,0);write(0x60400+bank,trans&~(0x80000000U|(15U<<27)|(7U<<24)));
         if(!wait(0x60400+bank,0x80000000,0))return r;
-        r.stage=4;
+        // Do not replay an ownership bit saved before the frame drain.
+        r.stage=4;buf=io.read(bufReg);
+        if(buf==UINT32_MAX || ((altMask&(1U<<p)) && buf!=tc[p].buffer)) {
+            r.status=Status::PeerChanged;return r;
+        }
         if(!XELPGOP::stopBuffer(write,wait,bank,bufReg,buf,transport[p],dpPipes&(1U<<p)))return r;
         r.stage=5;write(0x46140+4*p,clocks[p]&0x0FFFFFFF);
         if(!wait(0x46140+4*p,UINT32_MAX,clocks[p]&0x0FFFFFFF))return r;
@@ -403,17 +426,30 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
                 IO &io;const Display13TC::Boot &boot;Result &result;
                 decltype(peer) &peers;decltype(write) &store;uint32_t auxPower;
                 Display13TC::Ownership ownership {};
+                bool returned {};
+                bool inherited(uint32_t buf) const {
+                    return buf!=UINT32_MAX && (buf&0x800000c0U)==0xc0;
+                }
                 bool readable(uint32_t reg){return io.readable(reg);}
                 uint32_t read(uint32_t reg) {
                     if(!peers()){result.status=Status::PeerChanged;return UINT32_MAX;}
-                    const auto v=io.read(reg);result.lastReg=reg;result.observed=v;return v;
+                    const auto v=io.read(reg);result.lastReg=reg;result.observed=v;
+                    // Do not let the legacy acquire path replace a lost
+                    // owner or treat an external clear as our own release.
+                    if(boot.mode==3 && reg==boot.port.buffer && !returned && !inherited(v)) {
+                        result.status=Status::PeerChanged;return UINT32_MAX;
+                    }
+                    return v;
                 }
                 void write(uint32_t reg,uint32_t value) {
                     // No intervening peer MMIO after the target AUX check.
-                    if(!peers() || tcAUXStatus(io,boot.port,auxPower)!=Status::Complete) {
+                    if(result.status==Status::PeerChanged || !peers() ||
+                       (boot.mode==3 && !inherited(io.read(boot.port.buffer))) ||
+                       tcAUXStatus(io,boot.port,auxPower)!=Status::Complete) {
                         result.status=Status::PeerChanged;return;
                     }
                     store(reg,value);
+                    returned=reg==boot.port.buffer && !(value&64);
                 }
                 // Early bootstrap is serialized, before native clock clients
                 // and IRQ handlers exist. Preserve other ports' gate bits.
