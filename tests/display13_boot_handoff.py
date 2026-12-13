@@ -56,7 +56,7 @@ base=base.replace('struct OSObject {','std::map<const void *,unsigned> objectSiz
  'unsigned getClassSize() const{return size;}', 'unsigned getClassSize() const{auto it=objectSizes.find(this);return it==objectSizes.end()?size:it->second;}')
 base=base.replace('struct Context {','''struct Context {
  IOWorkLoop *workLoop=nullptr;AlderLakeN::DisplayReadout displayScratch;Display13FBMemory::Readout firmwarePlane;
- bool bootAlt=false;void *altRejected=nullptr;
+ unsigned restoreEpoch=0;bool bootAlt=false;void *altRejected=nullptr;
  Display13TC::Mode tcMode[4];unsigned tcBusy[4]{};OSObject *tcObject[4]{};
  bool bootPanel=true;struct {unsigned refKHz=24000;}clock;
  bool bootPanelDSCCheckPending=false,bootPanelCMTGSecondary=false;
@@ -685,6 +685,7 @@ int main(int argc,char **argv){
   put(f.plane,0x100,memoryResult.control);put(f.plane,0x118,memoryResult.stride);put(f.plane,0x11c,memoryResult.size);
   XE::wrapAlderLakeNSetupWorkLoop(reinterpret_cast<IOService*>(f.ctl),&loop);
   const bool valid=mode<2&&!foreign;
+  assert(!c.bridge.bootLinkRequest && !c.bridge.bootAuxRequest);
   assert(c.bridge.bootAdopted==valid && c.bridge.state.faulted==!valid);
   if(valid){
    assert(c.mainLink[ddi].owner==reinterpret_cast<uintptr_t>(f.port)&&!c.mainLink[ddi].bootPending);

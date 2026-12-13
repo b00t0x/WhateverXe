@@ -163,12 +163,21 @@ struct Ownership {
         active=true;r.status=Status::Complete;return r;
     }
     template<class IO> Result release(IO &io,uintptr_t who,uintptr_t object,unsigned ddi) {
+        return release(io,who,object,ddi,nullptr,[]{return true;});
+    }
+    template<class IO,class Unblock> Result release(IO &io,uintptr_t who,uintptr_t object,unsigned ddi,
+                                                    bool *ownerLost,Unblock unblock) {
         Result r;
         if(!owner || owner!=who || identity!=object || port.ddi!=ddi)return r;
         if(!io.powerHeld(who,object,ddi)){r.status=Status::NoPower;return r;}
         if(!io.quiescent(who,object,ddi)){r.status=Status::InUse;return r;}
         if(!io.readable(port.buffer)){r.status=Status::Unavailable;return r;}
-        r.before=io.read(port.buffer);if(r.before==UINT32_MAX){r.status=Status::Unavailable;return r;}
+        if(!unblock()){r.status=Status::NoPower;return r;}
+        r.before=io.read(port.buffer);
+        if(r.before==UINT32_MAX){if(ownerLost)*ownerLost=true;r.status=Status::Unavailable;return r;}
+        // Inherited Alt ownership must last until our own clear. A zero
+        // before that write is a transfer, not a successful readback.
+        if(ownerLost && !(r.before&64)){*ownerLost=true;r.status=Status::Readback;return r;}
         // Never hand the PHY away while the DDI is physically enabled.
         if(r.before&0x80000000U){r.status=Status::InUse;return r;}
         if(r.before&64){io.write(port.buffer,r.before&~64U);++r.writes;}

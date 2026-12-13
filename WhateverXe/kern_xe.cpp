@@ -5142,7 +5142,18 @@ struct Display13FBTCAuxIO {
             map && map->getLength()==0x1000000 && map->getVirtualAddress();
     }
     bool readable(uint32_t r) const {return admitted(tc) && !(r&3) && r<=0xfffffc;}
-    uint32_t read(uint32_t r) const {return *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+r);}
+    uint32_t read(uint32_t r) const {
+        const auto value=*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+r);
+        // Every active buffer sample counts, including quiescence and
+        // accessibility checks. A later set bit may reflect a new owner.
+        // Restore reacquires ownership and cleanup explicitly returns it.
+        if(tc<4 && r==0x64300+0x100*tc && (value==UINT32_MAX || !(value&64))) {
+            auto &mode=display13FBPower.tcMode[tc];
+            if(mode.inheritedAlt && mode.phase==Display13TC::Mode::Phase::Active && !mode.restorePending)
+                mode.ownerLost=true;
+        }
+        return value;
+    }
     void write(uint32_t r,uint32_t v) {*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+r)=v;}
     bool lanesPowered() const {
         if(!admitted(tc))return false;
@@ -5236,7 +5247,7 @@ struct Display13FBTCIO : Display13FBTCAuxIO {
         } else if(c.bridge.nativeDDIRefs(ddi)) {
             if(c.bridge.nativeDDIRefs(ddi)!=1)return false;
             // The protected GOP ref is transferred by adoptBootPath, not us.
-            if(!(c.bridge.bootPort==ddi && c.bridge.bootDDIProtected))r=c.bridge.putDDI(io,ddi);
+            if(!(c.bridge.bootPort==ddi && c.bridge.bootDDIProtected))r=c.bridge.putDDI(io,ddi,true);
         }
         return r.status==Display13Power::Status::Complete &&
             Display13Power::publishObject(c.bridge,c.power,0x80,c.controller,0xC60);
@@ -5281,7 +5292,10 @@ struct Display13FBTCIO : Display13FBTCAuxIO {
     bool quiescent(unsigned ddi) {
         if(ddi!=tc+3 || !accessHeld())return false;
         const auto buffer=read(0x64000+0x100*ddi),power=read(Display13Power::Driver);
-        if(buffer==UINT32_MAX || power==UINT32_MAX || (buffer&0x80000000))return false;
+        auto &mode=display13FBPower.tcMode[tc];
+        // Mode 0 also checks quiescence in Cleanup, before returning the PHY.
+        if(mode.inheritedAlt && mode.ownership.active && (buffer==UINT32_MAX || !(buffer&64)))mode.ownerLost=true;
+        if(mode.ownerLost || buffer==UINT32_MAX || power==UINT32_MAX || (buffer&0x80000000))return false;
         for(unsigned pipe=0;pipe<3;++pipe)if(power&(1U<<(10+2*pipe))) {
             const auto trans=read(0x60400+0x1000*pipe),conf=read(0x70008+0x1000*pipe),clock=read(0x46140+4*pipe);
             if(trans==UINT32_MAX || conf==UINT32_MAX || clock==UINT32_MAX)return false;
@@ -7080,6 +7094,13 @@ uint32_t XE::wrapDisplay13TCMode(OSObject *port,uint32_t wanted) {
             Display13FBPowerIO io{map};return Display13Power::acquire(io,display13FBPower.bridge.state,lease,domains,true);
         }
         Display13Power::Result releaseDomains(Display13Power::Lease &lease) {
+            // Only disconnect returns this exact lease, after the native
+            // reset and the second quiescence check under the owner lock.
+            auto &c=display13FBPower;auto &bridge=c.bridge;
+            if(bridge.bootAuxRequest && bridge.bootPort==tc+3 && &lease==&c.tcMode[tc].auxLease) {
+                bridge.state.owned|=Display13Power::auxDomain(tc+3);
+                bridge.bootAuxRequest=false;
+            }
             Display13FBPowerIO io{map};return Display13Power::release(io,display13FBPower.bridge.state,lease);
         }
         bool powerHeld(uintptr_t controller,uintptr_t port,unsigned d) {
@@ -9358,6 +9379,7 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
             IOLockLock(c.lock);
             result.status=adopted ? Display13Power::Status::Complete : Display13Power::Status::NotReady;
         } else if(valid) {
+            bool inheritDDI=false,inheritAux=false;
 			if(!c.bridge.bootAdopted) {
                 const auto ddi=c.bridge.bootPort;
                 const bool dp=ddi<7 && (callbackXE->adlnOutputWiring.links()&(1U<<ddi));
@@ -9369,6 +9391,16 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
                         Display13FBTCIO tc{port,ddi-3};
                         linked=tc.owned(ddi) && tc.linkHeld() && boot.activePipes==1 &&
                             AlderLakeN::dpSourceUnchanged(io,boot,0,ddi,0,&source);
+                        // The routed TC clock pair is the DDI_IO client for
+                        // this SST. Only the original Mode can transfer the
+                        // firmware request. AUX has a separate lifetime.
+                        const auto &mode=c.tcMode[ddi-3];
+                        const auto &power=c.bridge.state;
+                        if(linked && c.bootAlt && mode.inheritedAlt && !c.restoreEpoch) {
+                            const auto request=2U<<(2*ddi);
+                            inheritDDI=(power.initialDDI&request) && !(power.owned&Display13Power::ddiDomain(ddi));
+                            inheritAux=(power.initialAUX&request) && !(power.owned&Display13Power::auxDomain(ddi));
+                        }
                     } else if(ddi<2) {
                         result=AlderLakeN::adoptDPBootAUX(io,boot,c.bridge,c.mainLink[ddi],reinterpret_cast<uintptr_t>(port),ddi,(callbackXE->adlnOutputWiring.panel&(1U<<ddi))!=0);
                         linked=result.status==Display13Power::Status::Complete;
@@ -9397,6 +9429,10 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
 			else if(c.bridge.bootPath==reinterpret_cast<uintptr_t>(path))result.status=Display13Power::Status::Complete;
 			if(result.status==Display13Power::Status::Complete &&
 				!Display13Power::publishObject(c.bridge,c.power,0x80,controller,0x1C20))result.status=Display13Power::Status::NotReady;
+            if(result.status==Display13Power::Status::Complete) {
+                if(inheritDDI)c.bridge.bootLinkRequest=true;
+                if(inheritAux)c.bridge.bootAuxRequest=true;
+            }
 		}
 		c.pipe[0].memory=r;
 	}
@@ -11229,6 +11265,7 @@ bool XE::restoreDisplay13ResourcesLocked(void *power,bool waking) {
         return display13RetainedEngine(true);
     if(lost && !c.restorePending) {
         c.firmwareLink=nullptr;c.firmwarePlane={};
+        c.bridge.bootLinkRequest=c.bridge.bootAuxRequest=false;
         ++c.restoreEpoch;c.restorePending=true;
         c.dbuf.restorePending|=c.dbuf.selected;
         for(unsigned tc=0;tc<4;++tc) {

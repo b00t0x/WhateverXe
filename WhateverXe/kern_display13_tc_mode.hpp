@@ -118,12 +118,18 @@ struct Mode {
             r.native=io.nativeSetMode(0);
             if(r.native || io.nativeMode()!=0){r.status=Status::Readback;return r;}
         }
-        if(auxLease.owner) {
+        // Native reset drops the owner lock. For a transferred link use
+        // the PHY release's existing second quiescence check *before*
+        // returning the AUX cold block. A new user keeps both leases.
+        auto unblock=[&]() {
+            if(!auxLease.owner)return true;
             r.power=io.releaseDomains(auxLease);
-            if(r.power.status!=Display13Power::Status::Complete){r.status=Status::NoPower;return r;}
-        }
+            return r.power.status==Display13Power::Status::Complete;
+        };
+        if(!inheritedAlt && !unblock()){r.status=Status::NoPower;return r;}
         if(ownership.owner) {
-            r.phy=ownership.release(io,owner,identity,d);
+            r.phy=inheritedAlt ? ownership.release(io,owner,identity,d,&ownerLost,unblock) :
+                                 ownership.release(io,owner,identity,d);
             if(r.phy.status!=Status::Complete){r.status=r.phy.status;return r;}
         }
         if(accessLease.owner) {

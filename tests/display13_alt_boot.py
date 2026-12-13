@@ -40,6 +40,9 @@ raw = '*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+r)'
 read = section('uint32_t read(uint32_t r) const', 'void write(', power)
 assert read.count(raw) == 1 and code.count(power) == 1
 code = code.replace(power, power.replace(read, read.replace(raw, 'bootRead(r,'+raw+')')))
+tc = section('struct Display13FBTCAuxIO {', 'void write(')
+assert tc.count(raw) == 1 and code.count(tc) == 1
+code = code.replace(tc, tc.replace(raw, 'linkRead(r,'+raw+')'))
 code = code.replace("// SST_IO", section("struct Display13FBSSTIO {","struct Display13FBDBUFIO {"))
 code = code.replace('// INSPECT', inspect)
 methods = [

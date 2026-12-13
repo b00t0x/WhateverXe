@@ -5,6 +5,7 @@
 #include <sys/mman.h>
 #include "kern_display13_boot.hpp"
 #include "kern_display13_tc_mode.hpp"
+#include "kern_display13_tc_dp.hpp"
 #include "kern_display13_tc_native.hpp"
 #include "kern_display13_tc_lightup.hpp"
 #include "kern_display13_clock.hpp"
@@ -112,6 +113,7 @@ struct Context {
  void *controller=nullptr,*lock=&simple,*power=nullptr,*access=nullptr,*altRejected=nullptr;
  IOMemoryMap *map=nullptr;IOWorkLoop *workLoop=nullptr;
  IOSimpleLock *tcBankLock=&simple;
+ unsigned restoreEpoch=0;
  bool tcBankFaulted=false,tcSupported=false,bootAlt=false,bootPanel=false,bootDP=false;
  bool bootPanelDSCCheckPending=false,bootPanelCMTGSecondary=false;
  bool clockFaulted=false,memoryFaulted=false,panelFaulted=false,clockStopped=false,watermarkFaulted=false,engineEnabled=false;
@@ -127,6 +129,7 @@ struct Context {
 } display13FBPower;
 namespace Display13WM {struct Status {static constexpr unsigned Complete=1;};}
 unsigned bootRead(unsigned,unsigned);
+unsigned linkRead(unsigned,unsigned);
 // POWER_IO
 // SST_IO
 // INSPECT
@@ -162,7 +165,27 @@ enum Case {Good,NoOwner,WrongMode,BadPTE,Busy,Narrow,ExitDuringMode,MissingPort,
 Case scenario;
 unsigned ddi,starts,attachments,enables,disables,logical,notifies,reads,baseCalls;
 bool comparing,sampledLoss;
+enum class Exit {Normal,DuringReset,BusyAfterReset,StuckAux,Suspend,OwnAux,OwnDDI};
+Exit exitCase;
+unsigned dropSample,bufferSamples;
+enum LinkOperation {Stop,Restart,Prepare,Handback};
+LinkOperation operation;
+bool watchLink;
+unsigned refsAtLoss,pllAtLoss;
+unsigned linkRead(unsigned r,unsigned value){
+ if(watchLink && r==0x64000+256*ddi && ++bufferSamples==dropSample){
+  assert(value&64);
+  refsAtLoss=display13FBPower.bridge.nativeDDIRefs(ddi);
+  pllAtLoss=reg(0x46038+8*(ddi-3));
+  return value&~64U;
+ }
+ return value;
+}
 unsigned bootRead(unsigned r,unsigned value){
+ if(exitCase==Exit::StuckAux && r==0x45444 && !(value&(2U<<(2*ddi)))){
+  assert(locked && display13FBPower.tcMode[ddi-3].auxLease.owner);
+  return reg(r)=value|(2U<<(2*ddi));
+ }
  if(comparing && ((scenario==LostFinal && reads) || (scenario==LostFirst && !reads)) && r==0x64000+256*ddi && !sampledLoss){
   assert(locked && (value&64));
   sampledLoss=true;
@@ -313,6 +336,17 @@ unsigned setupBoot(void *ctl){
 void setupLoop(IOService *ctl,IOWorkLoop *l){put(ctl,0xe00,l);put(ctl,0xe20,&irq);}
 unsigned baseMode(OSObject *p,unsigned mode) {
  assert(!locked);++baseCalls;
+ if(!mode && baseCalls==2){
+  assert(reg(0x45444)&(2U<<(2*ddi)));
+  if(exitCase==Exit::DuringReset){
+   auto &c=display13FBPower;Display13FBPowerIO io{c.map};
+   IOLockLock(c.lock);
+   assert(c.tcBusy[ddi-3] && c.bridge.getAUX(io,ddi).status==Display13Power::Status::Complete);
+   assert(!XE::display13AUXReady(p,true));
+   IOLockUnlock(c.lock);
+  }
+  if(exitCase==Exit::BusyAfterReset)reg(0x64010+256*ddi)=0x80000000;
+ }
  if(scenario==ExitDuringMode)reg(0x44470)=0;
  if(image && mode)return reinterpret_cast<decltype(&baseMode)>(image+0x1b4c8)(p,mode);
  put(p,0x550,mode);return 0;
@@ -474,6 +508,8 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
  reg(phy.laneAssignment())=(test==Narrow?1U:index?12U:3U)<<(8*(phy.tc&1));
  reg(phy.pinAssignment())=(index?4U:2U)<<(4*(phy.tc&1));
  for(unsigned i=0;i<xelpMemory.bytes/4096;++i)put(bar,0x800000+8*i,xelpMemory.pte(uint64_t(i)*4096));
+ if(exitCase==Exit::OwnAux)reg(0x45444)=1U<<(2*ddi);
+ if(exitCase==Exit::OwnDDI)reg(0x45454)=1U<<(2*ddi);
  if(test==NewAux){reg(0x45444)=1U<<(2*ddi);reg(phy.laneAssignment())=0;}
  if(test==NoOwner)reg(phy.buffer)&=~64U;
  if(test==WrongMode)reg(phy.ready)=4;
@@ -536,6 +572,12 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
  assert(bool(irqIO.r[Display13FBIRQ::Master]&Display13FBIRQ::Enable)==success);
  auto &m=c.tcMode[phy.tc];
  assert(c.bridge.bootAdopted==(success || test==AfterTransfer));
+ const auto pair=3U<<(2*ddi),request=2U<<(2*ddi);
+ assert(reg(0x45454)==pair);
+ assert(bool(c.bridge.state.owned&Display13Power::ddiDomain(ddi))==(exitCase==Exit::OwnDDI));
+ assert(c.bridge.bootLinkRequest==(success && exitCase!=Exit::OwnDDI));
+ assert(c.bridge.bootAuxRequest==(success && exitCase!=Exit::OwnAux));
+ if(success)assert(bool(c.bridge.state.owned&Display13Power::auxDomain(ddi))==(exitCase==Exit::OwnAux));
  assert(reg(phy.buffer)==0x80203742 && !c.tcSignalReady[phy.tc]);
  if(!success){
   if(c.bridge.begun) {
@@ -595,11 +637,15 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
  // Neither a lost owner nor a live transcoder may pass clock stop.
  struct StopIO:Display13FBTCIO {
   using Display13FBTCIO::Display13FBTCIO;
+  void write(unsigned r,unsigned value){
+   assert(!watchLink || !display13FBPower.tcMode[tc].ownerLost);
+   Display13FBTCIO::write(r,value);
+  }
   void delayUs(unsigned){
    auto &pll=reg(0x46038+8*tc);
    using Clock=Display13TC::Clock;
-   if(!(pll&Clock::Enable))pll&=~Clock::Locked;
-   if(!(pll&Clock::Power))pll&=~Clock::Powered;
+   if(!(pll&Clock::Enable))pll&=~Clock::Locked;else pll|=Clock::Locked;
+   if(!(pll&Clock::Power))pll&=~Clock::Powered;else pll|=Clock::Powered;
   }
  } stop{getPort(ddi),phy.tc};
  assert(!Display13TC::Clock::stopLink(stop,phy));
@@ -611,18 +657,111 @@ void run(unsigned port,unsigned index,Case test,unsigned pending=0,bool added=fa
  assert(display13DeferredClocks[0].pending==lost && bool(reg(0x46140))==lost);
  display13DeferredClocks[0]={};
  if(lost) {
+  assert(reg(0x45454)==pair);
   assert(!Display13TC::Clock::stopLink(stop,phy) && c.bridge.nativeDDIRefs(ddi)==1);
   assert(XE::wrapDisplay13TCMode(getPort(ddi),0)!=0 && baseCalls==1 && reg(phy.buffer)==0xc0);
  } else {
-  assert(Display13TC::Clock::stopLink(stop,phy) && !c.bridge.nativeDDIRefs(ddi));
+  Display13FBPowerIO powerIO{&mapping};
+  using Display13Power::Status;
+  if(dropSample && operation==Handback){
+   assert(Display13TC::Clock::stopLink(stop,phy));
+   bufferSamples=0;watchLink=true;
+   assert(XE::wrapDisplay13TCMode(getPort(ddi),0)!=0);
+   watchLink=false;
+   assert(bufferSamples>=dropSample && m.ownerLost && reg(phy.buffer)==0xc0);
+   assert(XE::wrapDisplay13TCMode(getPort(ddi),0)!=0 && reg(phy.buffer)==0xc0);
+   assert(m.accessLease.owner && !c.bridge.nativeDDIRefs(ddi) && !reg(phy.pll));
+   assert(reg(0x45454)==(pair&~request));
+   assert(reg(0x45444)==(dropSample==4?(pair&~request):pair));
+   assert(bool(m.auxLease.owner)==(dropSample<4));
+   return;
+  }
+  if(dropSample){
+   // One missing bit, followed immediately by a set bit. Include
+   // signal programming after the PLL and DDI are reacquired.
+   bufferSamples=0;watchLink=true;
+   if(operation==Restart)
+    assert(!Display13TC::DPSignal::startLink(stop,phy,Display13TC::DPClock::calculate(20,24000),
+                                            2,nullptr,m.lanes.pin,m.lanes.mask));
+   else if(operation==Prepare){
+    uint32_t before[2]{},after[2]{};
+    assert(!Display13TC::DPSignal::prepareBuffer(stop,phy,before,after));
+   }else assert(!Display13TC::Clock::stopLink(stop,phy));
+   watchLink=false;
+   assert(bufferSamples>=dropSample && m.ownerLost && reg(phy.buffer)==0xc0);
+   assert(!Display13TC::Clock::stopLink(stop,phy));
+   assert(c.bridge.nativeDDIRefs(ddi)==refsAtLoss);
+   assert(reg(0x45454)==(refsAtLoss?pair:(pair&~request)));
+   assert(reg(0x45444)==pair && reg(phy.pll)==pllAtLoss);
+   return;
+  }
+  // A nested native user prevents spending the initial reference.
+  auto &b=c.bridge;
+  assert(b.getDDI(powerIO,ddi).status==Status::Complete);
+  assert(!Display13TC::Clock::stopLink(stop,phy) && reg(0x45454)==pair && reg(phy.pll)==0xcc000000);
+  assert(b.putDDI(powerIO,ddi).status==Status::Complete && reg(0x45454)==pair);
+  assert(Display13TC::Clock::stopLink(stop,phy) && !b.nativeDDIRefs(ddi));
+  assert(!b.bootLinkRequest && !(reg(0x45454)&request) && reg(0x45444)==pair);
+  assert(stop.linkResult.writes==1 && !reg(phy.pll) && (reg(phy.buffer)&64));
+  if(test==Changed){
+   // Reconfiguration followed by temporary link off without Mode 0.
+   // Model PLL enable/ACK, retaining only state bits in the RAM well.
+   for(unsigned pass=0;pass<2;++pass){
+    reg(phy.pll)=0xcc000000;reg(phy.clock)=0x80000000;
+    assert(stop.linkPower(true) && reg(0x45454)==pair && b.nativeDDIRefs(ddi)==1);
+    assert(stop.linkResult.writes==1 && reg(0x45444)==pair);
+    assert(Display13TC::Clock::stopLink(stop,phy) && !reg(phy.pll));
+    assert(!(reg(0x45454)&request) && reg(0x45444)==pair && (reg(phy.buffer)&64));
+   }
+   // A later request already present at get belongs to a new borrower.
+   XE::wrapAlderLakeNSetupWorkLoop(ctl,&loop);
+   reg(0x45454)=pair;reg(phy.pll)=0xcc000000;reg(phy.clock)=0x80000000;
+   assert(stop.linkPower(true) && !stop.linkResult.writes);
+   assert(Display13TC::Clock::stopLink(stop,phy) && reg(0x45454)==pair);
+  }
+  // An outstanding command must finish before Mode 0 can return the PHY.
+  if(test==Good){
+   assert(b.getAUX(powerIO,ddi).status==Status::Complete && b.beginAUXCommand(powerIO,ddi));
+   assert(XE::wrapDisplay13TCMode(getPort(ddi),0)!=0 && baseCalls==1 && reg(phy.buffer)==0xc0);
+   assert(b.putAUX(powerIO,ddi).status==Status::Unbalanced && b.endAUXCommand(powerIO,ddi));
+   assert(b.putAUX(powerIO,ddi).status==Status::Complete);
+  }
+  if(exitCase==Exit::DuringReset || exitCase==Exit::BusyAfterReset || exitCase==Exit::StuckAux){
+   assert(XE::wrapDisplay13TCMode(getPort(ddi),0)!=0 && baseCalls==2);
+   assert(m.disconnectPending && m.auxLease.owner && m.accessLease.owner && reg(phy.buffer)==0xc0);
+   assert(reg(0x45444)==pair && !field<unsigned>(f.port,0x550));
+   if(exitCase==Exit::StuckAux){
+    assert(b.state.faulted && b.state.refs[12+2*phy.tc]==1 && (b.state.owned&Display13Power::auxDomain(ddi)));
+    assert(XE::wrapDisplay13TCMode(getPort(ddi),0)!=0 && reg(phy.buffer)==0xc0);
+    return;
+   }
+   assert(b.bootAuxRequest && !b.state.faulted);
+   if(exitCase==Exit::DuringReset)assert(b.putAUX(powerIO,ddi).status==Status::Complete);
+   else reg(0x64010+256*ddi)=0;
+   assert(reg(0x45444)==pair);
+  }
+  if(exitCase==Exit::Suspend){
+   assert(b.suspend(powerIO).status==Status::Complete && reg(0x45444)==pair && !b.bootAuxRequest);
+   m.notePowerLoss();
+   assert(Display13Power::restore(powerIO,b.state,true).status==Status::Complete);
+   assert(!XE::wrapDisplay13TCMode(getPort(ddi),3) && !m.restorePending);
+  }
   assert(!XE::wrapDisplay13TCMode(getPort(ddi),0) && baseCalls==2 && reg(phy.buffer)==0x80);
   assert(!m.auxLease.owner && !m.accessLease.owner && !refs[f.port]);
-  Display13FBPowerIO powerIO{&mapping};
+  assert(!b.bootAuxRequest && reg(0x45444)==(exitCase==Exit::Suspend?pair:(pair&~request)));
   assert(c.bridge.putPG(powerIO,1).status==Display13Power::Status::Complete);
   for(auto count:c.bridge.state.refs)assert(!count);
+  // New borrower on the same physical AUX channel after handback.
+  if(test==Changed)reg(0x45444)=pair;
   state.display13AltBootReady=false;
   reg(phy.laneAssignment())=15U<<(8*(phy.tc&1));reg(phy.pinAssignment())=3U<<(4*(phy.tc&1));
   assert(!XE::wrapDisplay13TCMode(getPort(ddi),3) && m.lanes.mask==15 && !m.inheritedAlt);
+  reg(phy.pll)=0xcc000000;reg(phy.clock)=0x80000000;
+  assert(stop.linkPower(true) && reg(0x45454)==pair);
+  assert(Display13TC::Clock::stopLink(stop,phy));
+  assert(bool(reg(0x45454)&request)==(test==Changed) && reg(0x45444)==pair);
+  assert(!XE::wrapDisplay13TCMode(getPort(ddi),0));
+  assert(bool(reg(0x45444)&request)==(test==Changed || exitCase==Exit::Suspend));
  }
 }
 int main(int argc,char **argv){
@@ -638,5 +777,26 @@ int main(int argc,char **argv){
               BeforeTransfer,AfterTransfer,Changed,ReadError,Unplug,Lost,NoBase,WrongSource,PowerFailure,NewAux,NoRepresentative,InFlight,NoMode,NoLoop,LostAgain,LostFinal,LostMode,LostFirst})run(d,i,t);
  if(image)for(unsigned d:{3U,4U,5U,6U})for(unsigned n:{4U,5U,19U,20U})
   for(bool added:{false,true})run(d,1,Changed,n,added);
+ for(auto e:{Exit::DuringReset,Exit::BusyAfterReset,Exit::StuckAux,Exit::Suspend,Exit::OwnAux,Exit::OwnDDI}){
+  exitCase=e;
+  run(3,1,Good);
+ }
+ exitCase=Exit::Normal;
+ // Four samples before PHY return. The readback after our own clear
+ // must still succeed in the normal disconnect tests above.
+ operation=Handback;
+ for(dropSample=1;dropSample<=4;++dropSample)run(6,1,Good);
+ for(auto op:{Prepare,Stop,Restart}){
+  operation=op;
+  // Two buffer reads in PCS preparation, four per clock check,
+  // then three during DP signal setup following a successful restart.
+  const unsigned samples=op==Prepare?2:op==Stop?8:19;
+  for(dropSample=1;dropSample<=samples;++dropSample){
+   run(6,1,Good);
+   assert(refsAtLoss==unsigned(dropSample<=4 || dropSample>16));
+   assert(pllAtLoss==((dropSample<=8 || dropSample>16)?0xcc000000U:0U));
+  }
+  dropSample=0;
+ }
  puts(image?"PASS donor TC routes, representative, base Mode and compare/caller branches":"PASS CPU Alt bootstrap, start, ownership, handoff, resource and mode outcomes");
 }

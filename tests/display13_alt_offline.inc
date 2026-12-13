@@ -81,6 +81,7 @@ void putPortPG(void *p,unsigned pg){powerScope(p,pg,false);}
 void reset(void *p){
  next(10);assert(!locked && p==fixture->port && field<unsigned>(p,0x550)==3);
  assert(!reg(ackPLL) && !display13FBPower.bridge.nativeDDIRefs(ddi));
+ assert((reg(0x45444)&(2U<<(2*ddi))) && (reg(0x64000+256*ddi)&64));
 }
 void detach(void *fb,void *path){
  next(11);assert(fb==fixture->fb && path==fixture->path && !field<void*>(path,0x3648));
@@ -213,7 +214,7 @@ void run(Fixture &f,Display13TC::Port phy,unsigned busyReads,bool added){
  assert(!locked && b.outputHeld(io,0,0) && c.mainLink[0].owner==uintptr_t(panel.port));
  assert(Display13Power::held(io,b.state,Display13Power::auxDomain(0)));
  // State ACKs need not fall with a request. Check only driver bits.
- const unsigned requests=2U|((added && pending!=20?0U:2U)<<(2*ddi));
+ const unsigned requests=2U|((pending==20?2U:0U)<<(2*ddi));
  assert((reg(0x45454)&0xaaaa)==requests && (reg(0x45444)&0xaaaa)==requests);
  assert(requestsAtPLL==(pending==20?~0U:requests));
  checkBinding(inner,0,0);
@@ -238,8 +239,8 @@ void run(Fixture &f,Display13TC::Port phy,unsigned busyReads,bool added){
    assert(!b.pgRefs[2] && b.outputHeld(io,0,0) && Display13Power::held(io,b.state,Display13Power::auxDomain(0)));
   }
  }
- printf("offline DDI%u added=%d pending=%u sleeps=%u port=%x PLL=%x requests=%x A retained\n",
-        ddi,added,pending,sleeps,portStatus,reg(phy.pll),requests);
+ printf("offline DDI%u added=%d pending=%u sleeps=%u port=%x PLL=%x requests=%x/%x A retained\n",
+        ddi,added,pending,sleeps,portStatus,reg(phy.pll),reg(0x45454)&0xaaaa,reg(0x45444)&0xaaaa);
  ackPLL=0;
 }
 }

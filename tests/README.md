@@ -162,6 +162,30 @@ pipe stop, port stop, link power and AUX lifetimes. Linux v6.12
 `intel_tc.c` uses the ADL-P PHY ownership handshake. A transferred
 logical reference alone gives no authority to clear a borrowed driver
 request. Check driver bits separately from state acknowledgements.
+
+For the one running Alt SST, the routed TC clocks take over the firmware
+DDI_IO request after the same Mode, path and power object are published.
+The first stopped link can release it before PLL shutdown, even during
+reconfiguration. The same Mode takes over its legacy AUX request
+independently. It holds the cold block across link stops, through native
+reset and until the last AUX user has finished, before PHY handback.
+Compare both driver masks with a later connection that requested both
+wells. Test a native get and a busy command during unlocked reset, failed
+AUX release, suspend, independent acquisition and a later borrower. A busy pipe keeps both requests. Keep the panel, other ports and
+PW dependencies intact.
+
+`display13_alt_boot` and its native mode also model PLL responses around
+temporary stops, repeated workloop setup, a new borrower and reconnect.
+Test a nested DDI user, an AUX command, failed publication and lost PHY
+ownership. Inject a single missing owner bit on each buffer read during
+stop, restart, PCS preparation and before PHY return. Check that TC writes stop on the
+observed loss and the surviving DDI reference and PLL state are preserved,
+even if the next sample has the bit set again.
+`display13_power_bridge` supplies the handoff decision to test
+sharing across leases, failed posting readback, generic put and suspend.
+`display13_shared_restore` checks expiry on power loss with power restore
+and publication modeled. CPU replay cannot establish firmware inactivity
+or exclude an independent driver writing the same request on a live OS.
 The fixed donor continues after 20 unsuccessful polls. Neither its zero
 return nor its path state authorizes WEX to release a live link.
 
