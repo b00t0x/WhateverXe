@@ -118,6 +118,7 @@ struct Context {
  Display13Transcoder::Bindings transcoders;XELP::DSI::Readout bootDSI;
 } display13FBPower;
 namespace Display13WM {struct Status {static constexpr unsigned Complete=1;};}
+unsigned bootRead(unsigned,unsigned);
 // POWER_IO
 // SST_IO
 // INSPECT
@@ -149,9 +150,18 @@ struct KernelPatcher {
  void clearError(){}
 };
 enum Case {Good,NoOwner,WrongMode,BadPTE,Busy,Narrow,ExitDuringMode,MissingPort,Unbound,BeforeTransfer,
-           AfterTransfer,Changed,ReadError,Unplug,Lost,NoBase,WrongSource,PowerFailure,NewAux,NoRepresentative,InFlight,NoMode,NoLoop,LostAgain};
+           AfterTransfer,Changed,ReadError,Unplug,Lost,NoBase,WrongSource,PowerFailure,NewAux,NoRepresentative,InFlight,NoMode,NoLoop,LostAgain,LostFinal,LostMode,LostFirst};
 Case scenario;
 unsigned ddi,starts,attachments,enables,disables,logical,notifies,reads,baseCalls;
+bool comparing,sampledLoss;
+unsigned bootRead(unsigned r,unsigned value){
+ if(comparing && ((scenario==LostFinal && reads) || (scenario==LostFirst && !reads)) && r==0x64000+256*ddi && !sampledLoss){
+  assert(locked && (value&64));
+  sampledLoss=true;
+  return value&~64U; // Next read already reports the new owner.
+ }
+ return value;
+}
 uint8_t *image=nullptr;
 Display13OutputWiring board;
 struct XE {
@@ -414,7 +424,7 @@ void replay(KernelPatcher &p) {
 std::vector<uint8_t> donor;
 KernelPatcher patcher;
 void run(unsigned port,unsigned index,Case test) {
- ddi=port;scenario=test;starts=attachments=enables=disables=logical=notifies=reads=baseCalls=0;
+ sampledLoss=false;ddi=port;scenario=test;starts=attachments=enables=disables=logical=notifies=reads=baseCalls=0;
  auto &c=display13FBPower;c.~Context();new(&c)Context;
  refs.clear();state={};display13FBIRQ={};irqIO=IRQModel::IO{};memset(bar,0,sizeof(bar));
  Fixture f(index,0,ddi);fixture=&f;
@@ -484,7 +494,8 @@ void run(unsigned port,unsigned index,Case test) {
  if(test==NoBase)state.display13TCBaseMode=0;
  auto ctl=reinterpret_cast<IOService*>(f.ctl);
  const bool started=XE::wrapDisplay13FramebufferStart(ctl,&pci);
- const bool success=test==Good || test==Changed || test==ReadError || test==Unplug || test==Lost || test==LostAgain;
+ const bool lost=test==Lost || test==LostAgain || test==LostFinal || test==LostMode || test==LostFirst;
+ const bool success=test==Good || test==Changed || test==ReadError || test==Unplug || lost;
  const bool attached=success || test==BeforeTransfer || test==AfterTransfer || test==InFlight;
  assert(started==success && !locked);
  assert(starts==unsigned(test!=WrongSource && test!=NoBase));
@@ -511,6 +522,12 @@ void run(unsigned port,unsigned index,Case test) {
  assert(c.firmwareLink==(OSObject*)f.port && refs[f.port]==1 && baseCalls==1 && m.selectedMode==3 && m.lanes.count()==2);
  assert(c.bridge.bootPath==uintptr_t(f.path) && !c.bridge.bootDDIProtected);
  resource(f,index);
+ if(test==LostMode) {
+  reg(phy.buffer)&=~64U;
+  assert(XE::wrapDisplay13TCMode(getPort(ddi),3)==kIOReturnNotReady && m.ownerLost);
+  reg(phy.buffer)|=64U;
+  assert(XE::wrapDisplay13TCMode(getPort(ddi),3)==kIOReturnNotReady && baseCalls==1);
+ }
  state.orgAltSetDisplay=uintptr_t(setDisplay);state.orgAltLogicalBuffer=uintptr_t(logicalBuffer);
  state.orgDisplay13TCSetMode=uintptr_t(setMode);state.display13TCNotify=uintptr_t(notify);
  state.orgBootModeCompare=uintptr_t(compare);
@@ -522,15 +539,18 @@ void run(unsigned port,unsigned index,Case test) {
   assert(!reads);
  }
  unlocks=failures=0;put(f.ctl,0x9b8,&simple);f.fb[0x4229]=1;
+ comparing=true;
  const auto status=XE::wrapAltSetDisplay(f.fb,1,0);
- const bool interrupted=test==Lost || test==Unplug || test==LostAgain;
+ comparing=false;
+ const bool interrupted=test==Unplug || lost;
+ assert(sampledLoss==(test==LostFinal || test==LostFirst));
  if(image)assert(unlocks==unsigned(interrupted) && failures==unlocks && f.fb[0x4229]==!interrupted);
- assert(reads && notifies==2 && logical==unsigned(!interrupted));
+ assert(bool(reads)==(test!=LostMode && test!=LostFirst) && notifies==2 && logical==unsigned(!interrupted));
  assert(status==(interrupted?kIOReturnNotReady:0));
  assert(branch==(interrupted?kIOReturnNotReady:test==Good?0:1));
  assert(bool(c.firmwareLink)==(test==Good));
  if(interrupted) {
-  assert(m.detached && m.ownerLost==(test==Lost || test==LostAgain));
+  assert(m.detached && m.ownerLost==(test!=Unplug));
   reg(phy.buffer)|=64;reg(0x44470)=1U<<(16+phy.tc);
   assert(XE::wrapDisplay13TCMode(getPort(ddi),3)!=0);
   assert(XE::wrapAltSetDisplay(f.fb,1,0)==kIOReturnNotReady && notifies==2);
@@ -553,12 +573,11 @@ void run(unsigned port,unsigned index,Case test) {
  state.orgTGLPathLookup=uintptr_t(lookup);
  reg(phy.buffer)=0xc0;reg(0x70008)=reg(0x60400)=reg(0x60540)=0;
  display13DeferredClocks[0]={f.port,0,true};
- const bool lost=test==Lost || test==LostAgain;
  assert(c.bridge.state.faulted==(test==Lost) && c.bridge.nativeAUXRefs(ddi)==unsigned(test==Lost));
  assert(XE::display13StopTranscoder(f.port)==!lost);
  assert(display13DeferredClocks[0].pending==lost && bool(reg(0x46140))==lost);
  display13DeferredClocks[0]={};
- if(test==Lost || test==LostAgain) {
+ if(lost) {
   assert(!Display13TC::Clock::stopLink(stop,phy) && c.bridge.nativeDDIRefs(ddi)==1);
   assert(XE::wrapDisplay13TCMode(getPort(ddi),0)!=0 && baseCalls==1 && reg(phy.buffer)==0xc0);
  } else {
@@ -583,6 +602,6 @@ int main(int argc,char **argv){
  }
  for(unsigned d:{3U,4U,5U,6U})for(unsigned i:{0U,1U})
   for(auto t:{Good,NoOwner,WrongMode,BadPTE,Busy,Narrow,ExitDuringMode,MissingPort,Unbound,
-              BeforeTransfer,AfterTransfer,Changed,ReadError,Unplug,Lost,NoBase,WrongSource,PowerFailure,NewAux,NoRepresentative,InFlight,NoMode,NoLoop,LostAgain})run(d,i,t);
+              BeforeTransfer,AfterTransfer,Changed,ReadError,Unplug,Lost,NoBase,WrongSource,PowerFailure,NewAux,NoRepresentative,InFlight,NoMode,NoLoop,LostAgain,LostFinal,LostMode,LostFirst})run(d,i,t);
  puts(image?"PASS donor TC routes, representative, base Mode and compare/caller branches":"PASS CPU Alt bootstrap, start, ownership, handoff, resource and mode outcomes");
 }

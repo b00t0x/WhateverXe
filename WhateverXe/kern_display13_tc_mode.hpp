@@ -45,6 +45,10 @@ struct Mode {
                (wanted==3 && !restorePending && !lanes.unchanged(io,ownership.port))){r.status=Status::Readback;return r;}
             r.phy=ownership.acquire(io,owner,identity,d,false,wanted);
             r.status=r.phy.status;
+            // Active revalidation does not acquire a new owner. A missing
+            // bit on either buffer read invalidates this Mode until teardown.
+            if(inheritedAlt && !restorePending && r.status==Status::Readback &&
+               (!(r.phy.before&64) || !(r.phy.after&64)))ownerLost=true;
             if(r.status==Status::Complete && restorePending) {
                 // Restore the retained AUX leaf only after PHY ownership.
                 // A temporary reference rearms hardware without replacing or

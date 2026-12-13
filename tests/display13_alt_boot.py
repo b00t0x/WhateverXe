@@ -32,6 +32,10 @@ code = code.replace('// OBJECTS', (tests/'tgl_fb_binding.cpp').read_text().split
 code = code.replace('// BOOTSTRAP', bootstrap)
 code = code.replace('// POWER_IO', section('struct Display13FBTCAuxIO {','// Panel adapter may') +
                     section('struct Display13FBBootIO :','// Only used after native object/BAR binding'))
+# Sample the boot BAR independently of the TC adapter's access.
+power = section('struct Display13FBPowerIO {','// Panel adapter may')
+raw = '*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+r)'
+code = code.replace(power, power.replace('return '+raw+';', 'return bootRead(r,'+raw+');'))
 code = code.replace("// SST_IO", section("struct Display13FBSSTIO {","struct Display13FBDBUFIO {"))
 code = code.replace('// INSPECT', inspect)
 methods = [

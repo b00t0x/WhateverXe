@@ -7100,8 +7100,9 @@ uint32_t XE::wrapDisplay13TCMode(OSObject *port,uint32_t wanted) {
     const bool dpBoot=ddi==c.bridge.bootPort && (self->adlnOutputWiring.dp&(1U<<ddi));
     const bool continuing=wanted==3 && dpBoot && c.bridge.bootDDIProtected &&
         mode.phase==Display13TC::Mode::Phase::Idle;
-    const auto boot=Display13TC::Boot::source(bootIO,true,ddi,dpBoot,selected==3,true);
-    bool inherited=(selected!=3 || continuing) && ddi==c.bridge.bootPort && c.bridge.retainsDDI(ddi) && boot.valid() &&
+    const bool candidate=selected!=3 || continuing;
+    const auto boot=Display13TC::Boot::source(bootIO,candidate,ddi,dpBoot,selected==3,true);
+    bool inherited=ddi==c.bridge.bootPort && c.bridge.retainsDDI(ddi) && boot.valid() &&
         Display13FBTopology::bootDDI(self->adlnOutputWiring,bootIO.read(0x60400),true)==ddi &&
         (bootIO.read(0x70008)&0xc0000000)==0xc0000000 && boot.unchanged(bootIO);
     if(inherited && dpBoot) {
@@ -7483,7 +7484,12 @@ uint32_t XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const voi
         IOLockUnlock(c.lock);
         return result;
     }
-    const bool source=stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,before,c.bootAlt);
+    auto lost=c.bootAlt ? &c.tcMode[ddi-3].ownerLost : nullptr;
+    const bool source=stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,before,lost);
+    if(lost && *lost) {
+        const auto result=interrupted();
+        IOLockUnlock(c.lock);return result;
+    }
     port->retain();
     IOLockUnlock(c.lock);
     Receiver sink{},confirmed{};
@@ -7501,13 +7507,13 @@ uint32_t XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const voi
     // Failed AUX does not imply unplug. Conversely a failed read must
     // never short-circuit the owner check before either native branch.
     const bool live=(stable || c.bootAlt) && owned();
-    if(c.bootAlt && !live) {
+    const bool same=stable && live && stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,after,lost) &&
+        !memcmp(&before,&after,sizeof(before));
+    if(lost && (!live || *lost)) {
         const auto result=interrupted();
         IOLockUnlock(c.lock);port->release();
         return result;
     }
-    const bool same=stable && live && stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,after,c.bootAlt) &&
-        !memcmp(&before,&after,sizeof(before));
     const bool keep=same && prepareDisplay13RGBMode(ctl,fb,path,proposed,timing,true);
     // normalize preserves the requested transport BPC. On a failed live
     // write retain the full native plan, with its correct MSA depth.

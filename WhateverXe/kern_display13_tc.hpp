@@ -76,7 +76,7 @@ struct Boot {
             clock!=UINT32_MAX && (clock>>28)==8 && pll!=UINT32_MAX &&
             (pll&0xCC000000U)==0xCC000000U && transClock!=UINT32_MAX && (transClock>>28)==port.ddi+3;
     }
-    template<class IO> static Boot capture(IO &io,bool admitted,unsigned ddi,unsigned pipe,bool ownershipOptional=false,unsigned mode=4) {
+    template<class IO> static Boot capture(IO &io,bool admitted,unsigned ddi,unsigned pipe,bool ownershipOptional=false,unsigned mode=4,bool *ownerLost=nullptr) {
         Boot b;
         if(!admitted || pipe>=3 || !Port::resolve(ddi,b.port))return b;
         b.pipe=pipe;b.ownershipOptional=ownershipOptional;b.mode=mode;
@@ -90,13 +90,16 @@ struct Boot {
         for(unsigned i=0;i<5;++i) {
             if(!io.readable(regs[i]))return {};
             *values[i]=io.read(regs[i]);
+            // A rejected snapshot normally carries no data. Preserve a
+            // directly observed transfer even if a later read sees bit 6.
+            if(ownerLost && regs[i]==b.port.buffer && !(b.buffer&64))*ownerLost=true;
         }
         if(io.read(0x45404)!=b.power || io.read(0x45454)!=b.ddiPower || !b.valid())return {};
         return b;
     }
     // Only a fixed DP source may be observed before acquiring ownership.
-    template<class IO> static Boot source(IO &io,bool admitted,unsigned ddi,bool dp,bool alt,bool initial=false) {
-        return capture(io,admitted,ddi,0,initial && dp && !alt,alt?3:4);
+    template<class IO> static Boot source(IO &io,bool admitted,unsigned ddi,bool dp,bool alt,bool initial=false,bool *ownerLost=nullptr) {
+        return capture(io,admitted,ddi,0,initial && dp && !alt,alt?3:4,ownerLost);
     }
     // The access lease can change PW reference bits since the original
     // observation. Revalidate the actual stream, including its destination.

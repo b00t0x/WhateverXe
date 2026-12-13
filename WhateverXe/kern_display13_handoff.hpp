@@ -64,9 +64,9 @@ template<class IO> ComboClock comboClock(IO &io,unsigned ddi,unsigned ref,uint32
     return {select,control,cfg0,cfg1,comboRate(ref,cfg0,cfg1)};
 }
 
-template<class IO> bool stream(IO &io,AlderLakeN::DisplayReadout &scratch,unsigned ddi,bool panel,unsigned ref,Stream &s,bool alt=false) {
+template<class IO> bool stream(IO &io,AlderLakeN::DisplayReadout &scratch,unsigned ddi,bool panel,unsigned ref,Stream &s,bool *altOwnerLost=nullptr) {
     AlderLakeN::readDisplay(io,true,scratch);
-    const auto tc=Display13TC::Boot::source(io,ddi>=3,ddi,true,alt);
+    const auto tc=Display13TC::Boot::source(io,ddi>=3,ddi,true,altOwnerLost!=nullptr,false,altOwnerLost);
     if(!AlderLakeN::dpSource(scratch,0,ddi,ddi>=3?&tc:nullptr,panel))return false;
     if(!AlderLakeN::value(scratch,0x164280,s.mux))return false;
     if(ddi<2) {
