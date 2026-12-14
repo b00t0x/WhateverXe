@@ -28,9 +28,77 @@ TL156MDMP01 record and on the alternative plan for the retained link with
 `-wex-tgl-edp-keep`. Without that argument, an 8 bpc boot mode must allow
 the native initial and repeated 10 bpc request without changing its plan.
 Timing, PLL, M/N and AUX values supplied by the fixture are synthetic.
-Checks cover source changes, receiver lane loss, native forced modesets,
-HDR, DSC, VSC, refresh changes and retirement at the next mode or stop.
+The fixed donor also compares a same-depth RGB8 request whose planned
+PIPE_MISC differs from the running stream. With the argument, an equivalent
+physical mode can retain the link after a dither enable change and a new
+logical mode record. If dithering is disabled, the native compare ignores
+a stale target through the proposed plan while the partial copy records
+the live value. A real raster or refresh change, receiver lane loss,
+native forced modeset, HDR, DSC or VSC still goes to the native full modeset.
+Explicit stop and invalidation retire the boot handoff.
+The one-lane HBR input preserves the standard `0x0a` case observed on Tiger Lake.
 The physical takeover and subsequent scanout require a separate hardware run.
+
+The original-framebuffer job `tgl_edp_training_rate_native` compiles the full
+RELEASE translation unit and runs the production Display12 framebuffer
+backend installer against a RAM copy of a qualified donor. The original
+DPCD probe and port/lane setup feed its
+Combo PLL programming and normal or fast training AUX call. The source PLL
+operands are decoded independently. A model of the sink enforces eDP 1.4's
+selector rule while legacy bandwidth is nonzero. The [Latitude 7420
+table](https://github.com/b00t0x/WhateverXe/issues/21#issuecomment-6779684998)
+and [Sharp table](https://github.com/b00t0x/WhateverXe/issues/154) supply
+the slot and line-rate expectations. Rate admission, shifted slots, a lower
+explicit native request, the board's 3.24 Gbit/s mode, extended caps and
+recovery from base fallback, preservation of a usable base cache when
+refresh reads or table qualification fail, table-only cache hits without AUX
+traffic, requalification after native invalidation, rejection when the port
+configuration changes during qualification, requalification after a board or
+platform limit change or a replacement port configuration, rejection of a stale
+maximum when extended refresh fails after a configuration change, and
+first qualification, requalification and refresh rollback across AUX-time
+owner, transmitter ceiling or native validity changes. Both writers use
+the live slot and preserve an established maximum on a failed table read.
+The donor's `doLinkTraining` issues consecutive explicit RBR requests without
+a capability probe, with and without a selector write error on the first
+request. It also retries RBR after a failed staged DSC read restores the
+same panel's base capabilities and retires an absent HBR2 maximum. A live
+change supplies the next automatic maximum after native training returns,
+while the current clock and receiver writes use the current plan. Before
+any subsequent mode planning, the native `dpta` connection attribute
+reports that same maximum in `IOFBDPLinkConfig.maxBitRate`. The replay
+checks a lower rate after successful explicit training, preservation
+when a table recheck is interrupted, and retirement when the rate disappears.
+After a
+confirmed drop to HBR, a normal probe can recover restored HBR2 and keeps
+the qualified HBR on a transient table read failure. An explicit HBR2
+request can also train from the lower cached maximum. Publication requires
+the same owner, ceiling and valid native caps. An empty or unrepresentable
+table clears the maximum and leaves a previously qualified panel eligible
+to retry an explicit native plan against a later live table. During extended
+capability reacquisition, one-shot and persistent `0x010` faults preserve
+an in-limit HBR ×2 automatic plan and allow a direct native HBR ×2 retry
+in both training paths once AUX recovers. The replay injects ceiling changes
+in both directions as source policy inputs. Warm and staged refresh failures
+keep later qualification pending, while a newly excluded or absent maximum
+is retired. An otherwise valid explicit rate can still train directly. A
+ceiling change while verifying the table or writing the receiver stops the
+affected attempt and permits a later retry on the same endpoint. A failed base
+read during a configuration replacement blocks training only with confirmed
+table ownership. Unknown and known legacy receivers still take native HBR.
+Cached extended caps across a later AUX failure, external DP, AUX probe and
+training failures/retries and donor admission are covered. A native path
+refusal must leave the sink untouched.
+Fast-to-normal fallback tests late commit, reuse of the committed rate, and
+termination before training patterns after a failed transaction. The legacy
+writer keeps the native continuation even on a raw AUX failure. The installer
+also runs with short route placement unavailable, a profiling counter moved,
+and one failed write-site patch.
+The end of the replay supplies the result after the native link setup write.
+MMIO, Lilu routing, AUX transport and physical training need separate
+observation. An optional `--baseline-source` argument to the standalone
+script compiles the predecessor and exercises its AUX and training routes
+with the same donor and panel inputs.
 
 The `tgl_no_edp` CPU job exercises the actual low-level AUX wrapper for the
 explicit `-wex-no-edp` wiring choice proposed in [issue #218](https://github.com/b00t0x/WhateverXe/issues/218).
@@ -43,6 +111,187 @@ packet reads. Five semantic mutations check the DDI, opt-in, role, native path
 and failure result. Upper native power ownership is unchanged; the original
 `tgl_aux_native_native` and TC-lifetime jobs protect that separate boundary.
 This CPU job does not measure boot delay or physical display behavior.
+
+`tgl_combo_aux_firmware_native` takes a RELEASE WhateverXe binary built from
+the matching source (`--wex-release`) and a qualified framebuffer (`--donor`).
+It runs production OpRegion acquisition and Display12 AUX route registration,
+then invokes the donor's port enable and disable. The model supplies kernel
+mapping and the physical ACK for a powered AUX well. It checks the reference
+before the actual buffer write, AUX availability while the buffer is enabled,
+and balanced release after disable. The BDB General Definitions fields from
+[#251](https://github.com/b00t0x/WhateverXe/issues/251) supply an independent
+route case. An external DDI collision leaves the dedicated eDP AUX usable.
+Collisions on the eDP DDI or AUX itself and a mismatched native DDI do not grant
+the reference. The standalone script accepts paired `--opregion` and `--vbt`
+to replay the original attachment. Panel response and physical display require
+hardware observation.
+
+`dp_channel_equalization_native` uses the same RELEASE binary and framebuffer
+inputs. It places the selected source link and a DPCD response trace at the
+normal Apple training entry and executes its real Phase 1/2 loops, native
+training-pattern writes and completion/failure consumers. The
+[#272 trace](https://github.com/user-attachments/files/35687480/wex-ioreg.txt)
+has all lane flags set while the interlane alignment bit is clear. Compare
+one-lane eDP, four-lane external DP, delayed alignment, missing alignment,
+and missing symbol lock, including the last lane of a four-lane link.
+An AUX timeout followed by a valid reply can finish the same training.
+The replay checks the native wait before the next read, preservation of the
+last drive and lane settings after an error, and the shared poll limit for
+transport errors and valid but incomplete replies. Completed-looking data
+from an unsuccessful read cannot complete training. The receiver and
+source PHY are modeled. The installer must reject a loaded donor that skips
+the wait, changes its callee, or drops the poll increment. Physical
+equalization requires a hardware run.
+
+### Scanout exchange in `display13_scanout_native`
+
+Run on x86-64 macOS with the fixed c004fc1a framebuffer, bd1a21f5 graphics
+driver and the matching RELEASE executable in its build directory.
+
+```sh
+python3 tools/test.py --only display13_scanout_native --require display13_scanout_native \
+  --donor "$FB" --accelerator "$GPU" --wex-release "$WEX"
+```
+
+The replay checks both donor hashes and the RELEASE manifest against the
+executable and its sources. It invokes the linked framebuffer installer,
+then the installed initial allocation branch at 6770a and the original
+setDisplayMode at 30f10 in RAM. The C++ fixture uses the build's compiler
+options to supply private layouts, vtable slots and boot state. Allocation,
+release, setup, backing inspection, publication and cleanup run in the
+product and the two donors. Corrupting a callee, import, stack operand,
+status consumer, write or route must prevent the affected installation.
+
+The independent expectations come from the allocation bool consumed at
+6770f, the GPU allocation and map reference lifetimes at 7e5b2 and 7e772,
+and the mode caller's order and logical error branch at 31199. On failed
+exchange neither base selection nor the store may run. A later inspection
+failure can follow one store. Both must skip mode, logical allocation and
+transaction, balance notifications and return failure. A 1920×1080 timing
+with bit 4 at +14 set requests the logical buffer. Failure at 31790 must
+preserve the completed mode call and return its allocation error. Check
+both exchange directions, base zero, unchanged backing, extra slot and
+partial PTE ownership, nested calls, single and multiple outputs, the DSI
+skip and Alt ownership loss. The Alt replay below covers legitimate stops.
+
+Use `--case lifetime` to follow allocation at 31790 through the logical
+GPU path (7e2cc) and AGDC resource release (6ba08). Test both immediate
+release and an intervening mode without a logical buffer. The accelerator
+unwinds failed map creation at 7f77f and increments the record count only
+on success. A rejected private record must be freed once before the closing
+notification. Keep the original error, the configured scanout and any other
+owner. Check the live pointers, reference counts and fault as well as the
+return value. Without that cleanup, multi-output retirement rejects the
+release. The single-output caller clears EAX at 6ba3f even if the GPU
+surface remains. A successfully published logical buffer stays live until
+the next mode releases it. Timing queries, path stop and removal are modeled.
+
+For comparison, run `python3 tests/display13_scanout.py "$FB" "$GPU"
+--product "$WEX" --source-root "$SOURCE" --case ok --case gpu` against
+each matching build. Swapping the two private publication and setup thread
+fields should preserve both results. Forcing setup to report success after
+failed GPU allocation should let mode and transaction run and fail the
+counter check. The original unchecked exchange also selects and stores a
+base on that failure. The separate record shortage case intercepts an
+invalid slot before the table read.
+
+Lilu routes, IOKit objects, successful cursor preparation, disposal,
+platform selector dispatch, locks, interrupts, registers, OS allocation,
+mapping, timing validation, hardware mode and stop operations, transaction
+and notification recipients are modeled. The replay uses synthetic failure
+inputs. It cannot establish real memory pressure, concurrency, physical
+output, GPU operation or recovery.
+
+### Firmware peers in `display13_alt_boot` and `display13_alt_boot_native`
+
+Use VBT child records with HDMI and USB-C on ADL-N and ADL-P, with
+and without eDP wiring. Exchange the two external routes on pipes A/B.
+Linux v6.12 `intel_tc_port_init_mode` describes a legacy-only ownership
+workaround. The WEX DP Alt route requires owned Mode 3 for either role.
+A legacy electrical state on that wiring cannot be reacquired by the
+normal probe in Mode 4. Refuse it before stopping any pipe. Preserve
+fixed DP and DSI controls in `display13_boot`.
+
+Check the bootstrap through idle-port cleanup, GGTT validation and
+normal boot admission. Model the BAR, power responses, frame latches,
+PCI reservation and mapper. Keep the original Alt primary through the
+native adapter tests, including capability loss. For an Alt secondary
+check that the PLL and ownership are returned only after idle, then
+supply an HDMI boot path to the power bridge. Bind the probe policy
+through the production adapter, exercise absent, legacy and Alt HPD
+and use the resulting Mode for cold acquisition. Loss of ownership
+during stop must leave pending resources intact. Inject a single cleared
+owner bit or an all-ones read at the enable check, the buffer disable
+posting read and the idle wait. Require zero writes on the first case
+and no further writes on the other two, even if the next sample would
+report ownership. The native run checks route installation and the base
+Mode store. It does not generate hotplug events, train the retired link
+or prove a second active display.
+
+### First SST comparison in `display13_alt_boot` and `display13_alt_boot_native`
+
+Keep the query caller boolean. At the setting caller, sample the boot
+adapter separately from live TC ownership checks. After both receiver
+reads, a single all-ones DDI_BUF_CTL cannot establish continued ownership,
+even if the next read has bit 6 set. As with a cleared owner bit, require
+an abort before either configuration branch, no logical allocation and
+no later stop or retry under that lease. With ownership intact, preserve
+partial setup on a match and full setup for a changed rate, a native mode
+difference or a receiver read error. Only the native mode executes the
+patched caller branches. Register samples and sink replies are modeled.
+
+### Two active outputs in `display13_alt_boot_native`
+
+Run with the pinned TGL framebuffer. Compare a transferred DP Alt Mode
+with a later connection after eDP boot. Start offline with a running
+external SST on B and a surviving panel on A. Keep the real offline
+selection, controller and plane disable, TRANS_CONF wait, port HAL and
+clock dispatch. Require native bindings for both outputs on the same
+controller and recheck the panel after offline. Sample driver requests
+at the first PLL wait. Check the writes and their order through the WEX
+transcoder, DDI and PLL adapters. After modeled retirement, execute the
+native resource release through PG and Mode 0 and check a later panel RGB
+request at the comparison branch and MSA register. Cover an extra AGDC
+PG3 reference and its later return separately from the port leases.
+
+Intel TGL Display Engine Vol. 12 pp. 147–148 and 408 distinguish the
+pipe stop, port stop, link power and AUX lifetimes. Linux v6.12
+`intel_tc.c` uses the ADL-P PHY ownership handshake. A transferred
+logical reference alone gives no authority to clear a borrowed driver
+request. Check driver bits separately from state acknowledgements.
+
+For the one running Alt SST, the routed TC clocks take over the firmware
+DDI_IO request after the same Mode, path and power object are published.
+The first stopped link can release it before PLL shutdown, even during
+reconfiguration. The same Mode takes over its legacy AUX request
+independently. It holds the cold block across link stops, through native
+reset and until the last AUX user has finished, before PHY handback.
+Compare both driver masks with a later connection that requested both
+wells. Test a native get and a busy command during unlocked reset, failed
+AUX release, suspend, independent acquisition and a later borrower. A busy pipe keeps both requests. Keep the panel, other ports and
+PW dependencies intact.
+
+`display13_alt_boot` and its native mode also model PLL responses around
+temporary stops, repeated workloop setup, a new borrower and reconnect.
+Test a nested DDI user, an AUX command, failed publication and lost PHY
+ownership. Inject a single missing owner bit on each buffer read during
+stop, restart, PCS preparation and before PHY return. Check that TC writes stop on the
+observed loss and the surviving DDI reference and PLL state are preserved,
+even if the next sample has the bit set again.
+`display13_power_bridge` supplies the handoff decision to test
+sharing across leases, failed posting readback, generic put and suspend.
+`display13_shared_restore` checks expiry on power loss with power restore
+and publication modeled. CPU replay cannot establish firmware inactivity
+or exclude an independent driver writing the same request on a live OS.
+The fixed donor continues after 20 unsuccessful polls. Neither its zero
+return nor its path state authorizes WEX to release a live link.
+
+The panel handoff, remap and wake, connection result, interrupt delivery,
+MMIO responses, recursive locks, trigger, scaler, audio, transport,
+backing retirement and path list operations are modeled boundaries. PG
+calls use the production bridge without the kernel gate. This replay
+cannot establish physical power removal, panel visibility, asynchronous
+progress or recovery from a hang.
 
 ## Maintaining test contracts
 
@@ -72,15 +321,41 @@ flags, multiple slices, inactive data and bytewise nonmutation on disagreement.
 B-reference adaptation is not implemented by this conversion; it is not covered
 by I/P qualification. Native binding and hardware pixel fidelity are separate
 boundaries from these synthetic packet tests.
-`tgl_vdenc` executes the production VCS Media end wrapper with a native recording leaf,
-checking conversion before the once-only native call, raw return and native
-cleanup. `tgl_vdenc_native` requires `--accelerator`; it checks the production
-installer against the fixed donor's Media tail and delegated base finalizer,
-every guarded byte, symbol/size failure and route-failure delegation. The Media
-tail contains RIP-relative code, so the replacement calls its guarded base
-delegate directly without constructing a copied-prologue trampoline. RCS
-compute/statistics retain their native finalizer. Kernel routing, resource relocation,
-submission and independently decoded low-latency outputs need hardware tests.
+`tgl_vdenc` compiles the full production `kern_xe.cpp` with the RELEASE build
+command and runs `XE::processTGLAccelerator`, including its preparation,
+admission and framebuffer-only paths, in a RAM image. The replay requires
+an x86-64 macOS process and the build's MacKernelSDK and Lilu headers. The
+fixture supplies Lilu symbol lookup and routing, IOKit property publication
+and the native base-finalizer leaf. Unrelated hardware and kernel services
+are unavailable in the fixture, so accelerator admission is unready.
+
+The pinned Tahoe accelerator assigns distinct end-command-stream entries to
+Media and Main. The optional Media route must be in place after scheduler
+setup and before admission, without a copied-prologue trampoline from the
+RIP-relative Media tail. Dispatch through the Media entry and check the Gen12
+AVC packets and relocated store at packet boundaries in the submitted batch.
+A missing route follows native dispatch and presents the legacy batch. Check
+one native call, unchanged arguments and return value, and descriptor cleanup.
+Main and Media batches outside the conversion contract keep their native bytes.
+Both modes cover scheduler ready and unready and check that Alder Lake-N DSI
+backing setup precedes scheduling. The wrapper preserves the descriptor and
+neighboring segments before native finalization.
+Lookup, size and route failures leave VDEnc unready and preserve accelerator
+initialization. Framebuffer-only mode installs its probe guard without
+attempting the Media route.
+
+`tgl_vdenc_native` requires `--accelerator` and repeats the checks with the
+pinned Tahoe donor. It uses the relocated Media and Main vtable slots,
+executes both original thin tails against the recording base finalizer and
+checks rejection of changes to all 69 guarded bytes. The replay restores
+the original bytes before executing either tail. Kernel patch writes,
+physical accelerator admission, GPU work and video output require separate
+tests. The registration replay uses the kernel object built with RELEASE
+options. The CPU job also repeats the routed descriptor and stream accesses
+with an ASan/UBSan-instrumented build and sanitizer-managed buffers. That
+pass loads the current shared CPython library in the sanitizer host. The
+packet-only `tgl_vdenc_cpp` job separately exercises converter inputs under
+ASan and UBSan.
 
 `tgl_push_wait` executes the production scheduler wrapper and native-layout
 reader through a modeled address space and an independent queue consumer. A
@@ -229,8 +504,28 @@ If a required operation or ABI cannot be established, keep the corresponding
 consumer unready and record the missing capability. Refusal is not completed
 support for that capability.
 
-Use real production code for the dependency decisions and state propagation
-being tested. A direct helper check does not prove its caller reaches it.
+For new CPU behavior tests of this repository's C/C++ code, compile the production
+source directly. Exercise the caller that makes the decision and observe its
+effect at the consumer.
+When a kernel or build dependency requires an adaptation, document what it
+replaces and the assumptions it introduces.
+
+A changed test has a user too. The next maintainer needs it to accept another
+valid implementation and to reject a defect for the right reason. Before
+using it to qualify the product, follow how it obtains the implementation it
+exercises and how it decides the verdict. Identify what must be the same from
+the selected implementation through to the consumer for the test observation
+to apply to the product. Observe that assumption on the product side from its
+own inputs and settings. Compare the two observations for the same input or
+state, and repeat the product observation for a changed control. When the
+assumption concerns compiler selection, use the available
+[definition comparison](#comparing-compiler-selected-definitions) as needed.
+Choose and run controls for both
+ways this process could misclassify a change. Derive each expectation from
+the contract and each variation from a real assumption of the test. Varying
+product inputs covers an assumption of the test only if that comparison
+actually exercises it. Record the prediction, observation and command.
+Reuse existing evidence for the same assumption.
 An explicit `true` prerequisite is still a model assumption: identify how the
 real producer establishes it and test the connection where required. Do not
 auto-enable fields or dependencies discovered in production source. Check the
@@ -279,6 +574,8 @@ python3 tools/test.py --accelerator /path/to/AppleIntelTGLGraphics --only tgl_gt
 `--list` includes modes whose inputs are absent. `--only` is repeatable and
 accepts shell-style patterns; quote patterns to keep the shell from expanding
 them. `--require` also selects its matches and makes missing inputs a failure.
+Always include `--only` to limit a run. With just `--require` the runner
+still selects the full inventory.
 Default CPU checks can succeed with optional binary checks skipped. The result
 records those omissions; that success must not be described as binary replay.
 The `binary-check` kind means an original input was supplied. Individual
@@ -311,30 +608,137 @@ Every standalone Python script has an enumerated mode. `production_source.py`,
 `pmap_kernel_contract.py` and `compat_test_support.py` are shared helpers exercised by registered callers.
 The registry contract checks that newly added scripts are not silently omitted.
 
+### Comparing compiler-selected definitions
+
+When a test conclusion depends on the compiler selecting the same definition as
+the RELEASE build, select the production translation unit and the functions that
+make the decision.
+
+```sh
+python3 tools/test.py --only 'check-name*' \
+    --verify-production WhateverXe/source.cpp --production-function 'Class::entry'
+```
+
+Repeat `--production-function` for other definitions in that translation unit.
+This diagnostic uses the default RELEASE build settings and the usual
+`MacKernelSDK` and `Lilu.kext` paths. The RELEASE compiler uses the environment
+from before the test starts and the repository root as its working directory.
+The observed test compiler uses its own working directory and environment.
+Supply any original-input arguments and
+`--require` needed for the selected modes. For a fault-control copy, add
+`--production-source /path/to/control.cpp` and arrange for the test to compile
+that exact file. The selected product build command uses that file too.
+
+Each executed job records `production_selection` in `results.json`. Its
+`test.log` shows the observed compiler invocation, the RELEASE invocation and
+definition differences. Differences or insufficient evidence fail the selected
+job. The diagnostic observes direct Clang object compilation by the runner or
+by the Python test's subprocess calls. Extracted implementation text, an already
+built object, a shell build that hides Clang, or an ambiguous definition leaves
+insufficient evidence. When an observed compile differs, comparison stops that
+invocation. A test without an observed compile can run before the diagnostic
+reports missing evidence.
+
+The comparison covers Clang's printed definition of each named function. A
+harmless difference in the printed definition can require inspection. A match
+covers those definitions under the two observed compiler settings. Consumers,
+linkage, generated machine code, fixture assumptions, and hardware behavior
+require their own evidence.
+
 ## Independent expectations and boundaries
+
+Display13 panel selection and boot handoff have independent inputs.
+`firmware_readout` and `display_contract_adapter` retain Display12 external
+startup on a complete miss, including unsupported PWM controllers.
+`display13_tiling` carries a VBT result and a separate active transcoder
+through the pre-native start wrapper. It distinguishes optional panel hook
+loss from a missing common operation and a changed boot selector.
+`display13_boot` compares ordered external-only writes with an idle panel
+present. It also models a retained eDP on either Combo port with external
+peers, including a TC link with Mode 3 ownership. Inject an invalid last
+pipe, changed PPS/PWM, invalid backing or a secondary panel. With the
+other Combo AUX on, a missing panel AUX status must leave all peers
+untouched. Keep the write history from dual-GOP entry through idle TC
+release. Reject missing PW1 ownership, an unexpected fourth well, and
+persistently busy AUX or a live PLL on an unused port before HDMI shutdown.
+On an external-only board, simulate AUX completion during the former
+frame drain. Require the same writes as idle, no writes before completion,
+a bounded timeout and no AUX reads after power loss. Recheck
+the idle port after the GGTT walk and again after parking in case an
+AUX command has started.
+For a routed TC HDMI, fixed DP or Mode 3 DP secondary, start AUX during
+the GGTT walk, while draining frames, at PLL shutdown or at the final
+buffer read before ownership release. With a
+busy last port, even the first secondary must remain untouched before
+the first write. Compare HDMI and fixed DP secondaries with a command
+that finishes during the normal frame drain against the idle write trace
+and the retained DP reserved-prefix certificate. Include a command that
+spans two secondary drains in a three-GOP boot. A command still busy at
+clock shutdown must leave the TC gate and PHY ownership intact.
+With two TC peers, inject a command on the retiring DDI during each
+possible AUX read of the other DDI after PLL shutdown. A command on
+a returned PHY must not block the next teardown. Also check the
+handoff boundary when gating an unused TC port.
+A TC HDMI peer with DP transport still enabled must prevent all stops,
+even in the last slot. Retain the primary and exercise the DP shutdown sequence.
+Run accepted links through NativeBridge and holdDPBootAUX
+with and without an inherited AUX request. The MMIO
+fixture models frame progress and hardware acknowledgements. Physical
+link survival and a subsequent lid-open are hardware checks.
+
+`display13_training_lease_native` runs the c004fc1a fixed FB0 path
+request through the production add hook and the donor's path pool. It
+checks both the FB path list and pipe map with zero to three busy pipes.
+A simulated lid callback updates the cached state before allocation.
+Both allocator calls run through the production hooks. Exercise a
+pre-existing panel reservation and reuse of A after a panel on B or C,
+including the external training reservation and its adoption. Preserve
+native preference and reject stale, joined and mismatched panel owners.
+Run the donor AGDC configuration test before allocation, including both
+single-path branches, a two-path request and a wide joined mode. Check
+the returned eligibility field, the native reservation and adoption.
+The fixture installs the production call replacements via local stubs
+and models port-index lookup. Lilu routing remains a hardware check.
+Panel activation, HDMI retirement, the lid callback and plane programming
+are modeled or outside the native allocation check. Check physical HDMI before opening the lid as well as after it.
+An unconditional retry can produce a black output while macOS reports
+the display online.
+
+`display13_cursor_resize` runs cursor watermark enablement for each pipe
+and DBUF update mask. The native FB mutex, register writer and packet
+append are modeled. Require all nine writes and the surface trigger with
+only peers updating, and no writes during a same-pipe update. Exercise
+primary and cursor flush through latch and retirement while a peer expands
+its primary. Advancing only the peer frame, withholding the live surface,
+changing the watermark or updating the target must prevent retirement.
+Clock, binding, frame progression and native flush are modeled.
+`display13_dbuf` checks that one frame ACK preserves a peer's pending
+allocation and power. Real overlapping callbacks require hardware evidence.
 
 | Check | Expectation and source | Boundary and exclusions |
 | --- | --- | --- |
 | `compat_exports.py` | Fixed `c004fc1a` donor imports, native DSB caller/field producers, mapped-memory extent, contiguous Gen12 PTE address encoding, DSB manager dispatch and zero-success return | Compiles the complete Compat translation unit with kernel/IOKit boundary mocks, retaining export asm names. Executes MMIO, DSB allocation/zeroing/PTE installation/publication, failure/retry, clock and lifecycle. Hardware DMA, the system mapper and actual DSB queue execution are outside this check |
 | Graphics activation (`compat_exports.py`, `host_publication.py`) | Either component alone must preserve firmware graphics; native drivers may start only with an active, compatible WEX plugin. Activation ABI 1 is a runtime registry token, independent of EFI/AuxKC linking | Executes the actual accepted pluginStart body, token publisher and complete Compat start consumer. Missing, malformed and incompatible tokens reject start. The early callback may copy read-only firmware facts after PCI publication; it must not initialize/configure the GPU. Actual host dispatch ignores unrelated notifications until a Graphics image arrives, then initializes once. Lilu's shouldLoad decision, OSKext dependency failure propagation, AuxKC construction and GOP scanout require separate loader/hardware validation |
-| `firmware_readout.py`, `firmware_panel_identity.cpp` | Intel OpRegion mailbox 5 and Linux v6.12 `intel_bios.c` BDB 41/42 PNP identity: exact-date match precedes an undated match; no blind profile-zero fallback. Identical child records have the same ownership; conflicting records do not | Actual early acquisition, inline/external VBT, owner cache, wiring, PPS delay and PWM consumers. Explicit indices and LFP2 are retained. Equivalent consumed facts remain usable without claiming an index; divergent candidates, malformed pointers/EDID and conflicting children cannot supply panel routing. Mapping and MMIO are modeled. Snapshot loss, foreign ownership and disconnected EDID mutations fail. Physical mailbox availability and output remain hardware boundaries |
+| `firmware_readout.py`, `firmware_panel_identity.cpp` | Intel OpRegion mailbox 5 and Linux v6.12 `intel_bios.c` BDB 41/42 PNP identity: exact-date match precedes an undated match; for panel type 0xff, on Display13 use the i915 profile-zero fallback only after a complete lookup finds no match and the 16 profiles differ. Identical child records have the same ownership; conflicting records do not | Actual early acquisition, inline/external VBT, owner cache, wiring, PPS delay and PWM consumers. Explicit indices and LFP2 are retained. Equivalent consumed facts remain usable without claiming an index; divergent matches, malformed pointers/EDID and conflicting children cannot supply panel routing. Mapping and MMIO are modeled. Snapshot loss, foreign ownership and disconnected EDID mutations fail. Physical mailbox availability and output remain hardware boundaries |
 | ADL-S initial panel mode (`adls_panel_pwm.py`) | Fixed donor reset starts Combo mode0 before mode1 publication. The bound internal panel, controller/access association and PG1 witness independently establish PWM ownership | Production LightUpEDP wrapper captures PWM in mode0/1, then delegates once. Native mode checks the reset producer and executes the PWM tail for the first mode0 cycle and subsequent mode1 cycles. Restoring mode1-only admission fails semantically. No claim of a complete ADL-S cold engine reset or physical panel training |
 | Deferred Display13 clock (`display13_training_frontend.py`) | Exact donor stop caller defers clock removal until DDI buffer/transcoder stop. Reentry with the same owner/value is the same pending operation | Actual deferred request and stop consumer with the real power bridge and mocked MMIO. Identical repetition stays pending without a fault; conflicting values stay suppressed without overwriting the request; running DDI prevents clock removal. Physical disable timing remains outside the model |
 | `compat_producer.py` | Immutable ABI3 binding and port modes from the exact donor/Compat contract. Legacy ABI3 rejects a nonzero Alt mask | Real WEX bind, port state, direct HAL mode and both HPD dispatchers. A mixed eDP/TC board retains its panel path when a TC hook is absent and uses the same pinned provider after the TC path becomes available. A pre-Alt provider gets the representable subset. Complete Compat is executed. Native state/HPD leaves, hook installation and hardware are boundaries |
-| `display13_tiling.py` | Shared IRQ/power/clock and multi-output retirement precede native startup. The firmware transcoder identifies the boot output | Actual start prelude, provider properties and deferred boot selector. A missing TC hook permits eDP boot and blocks fixed TC boot before TC capture; restoring it reaches the existing handoff. DP-alt GOP stays unqualified. Readout, final boot-memory preparation and native start are boundary models |
+| `display13_tiling.py` | Shared IRQ/power/clock and multi-output retirement precede native startup. The firmware transcoder identifies the boot output | Actual start prelude, provider properties and deferred boot selector. A missing TC hook permits eDP boot and blocks fixed TC boot before TC capture; restoring it reaches the existing handoff. A missing DP Alt boot capability still rejects an active Alt GOP. The supplied capability permits preparation. Readout, final boot-memory preparation and native start are boundary models |
+| `display13_alt_boot`, `display13_alt_boot_native` | A single pipe A SST on an owned DP Alt port must keep its PHY through transfer. Refuse failed setup before attaching a boot path, return only unused Mode references before transfer, and abort both SST branches on loss during receiver comparison. | Production bootstrap and deferred preparation, power, TC, memory, workloop, resource and first mode adapters with modeled PCI, MMIO, IRQ delivery, AUX and IOKit. The native variant checks the fixed donor, runs the route installers with RAM jumps, executes boot selection and the base mode store, and follows the patched comparator and caller branches to their first destinations. The comparator result, initial plane programming, notifications and GPU allocation are modeled here. The native offline replay below also covers two active pipes. See the separate handoff and resource replays for native bodies. Physical output and acceleration require hardware. |
 | Display13 boot link depth (`display13_linear_dp.cpp`, `display13_fb_memory.cpp`, `display13_boot.cpp`) | Linux v6.12 `i915_reg.h` TRANS_DDI_BPC encodes 8/10/6/12 bpc as 0/1/2/3; lane width is a different field. The four-byte RGB plane does not require an 8-bpc output link | Actual source readout, plane conversion, GGTT backing inspector and multi-output parking retain the firmware depth. Reserved depths fail before writes/PTE reads; drift is refused. This preserves a firmware link, not HDR or native deep-color modeset support |
 | `display13_boot_handoff.py`, `display13_training_frontend.py`, `display13_sst.py` | Fixed donor `resetSoftwareState` initializes Combo mode to 0 before `setPortMode`; exact physical config, access owner and TC modes remain required | Production setup-workloop -> SST selection -> boot AUX adoption -> port stop/re-enable, and training wrappers. Prequalified framebuffer memory and provider IRQ registration are boundaries. `display13_sst_native` checks producer bytes and replays existing native port operations; full native startup and physical link training are outside the model |
+| Current eDP link rate (`display13_boot_handoff`, `display13_aux_native`, `tgl_boot_depth`) | [#20](https://github.com/b00t0x/WhateverXe/issues/20#issuecomment-6858884522) and [#236](https://github.com/b00t0x/WhateverXe/issues/236#issuecomment-7297259054) supply the selected-table HBR2 case. The fixed donor accepts `0x14` as 540 MHz and `0x0a` as 270 MHz. | The handoff publishes the matched rate to the partial plan and rejects the same table with a 270 MHz source. The AUX fixture installs the replacement addresses from the production route requests into the fixed donor, then executes its `getCurrentDisplayMode` and `GetStreamAccessAUX`. Registering the raw reader causes mode selection to fail. Controls check the adjacent bytes, raw AUX reads from other callers, PLL lock loss, selection drift, an unreadable entry and a rate with no legacy code. The fixture supplies the AUX leaves, PLL and receiver state, mode list, and RAM jumps that stand in for Lilu routing. AGDP policy execution and physical output require separate evidence. |
 | `display13_boot_handoff_native`, `display13_boot_resource_native`, `dsi_aperture_adapter` | Same wired port, matching or incompatible stream. Same GPU base, initial linear or subsequent tiled owner. Partial last page must belong to the pool and BAR. | Workloop adoption, actual mode decision, donor comparator and plane setup, accelerator layout producer and destroy, exact-length descriptor and balanced references. `dsi_aperture_adapter_native` returns the actual stolen-pool slot with a peer slot active and a client still retaining the descriptor. AUX replies, allocation and register transitions are modeled. Physical panel and WindowServer output need separate evidence. |
 | Display13 retained resources (`display13_shared_restore`) | A retained PW1 request can authorize using a live clock and buffers only after their actual enable and acknowledgement bits agree. | Exercises a stopped clock with PW1 still on, an active peer, a lost slice with its request dropped, retry, and healthy retained peers. PLL, PCODE, DBUF acknowledgements and the interrupt guard boundary are modeled. |
 | Display13 retained RGB SST depth (`display13_boot_handoff`, original-input variant) | On a partial mode, the MSA on the wire and the next native color plan must both describe the surviving transport depth. Display13 PIPE_MISC encodes the output depth. | Exercises the firmware and subsequent native partial decisions, six through twelve bits per component, an already-correct live MSA with stale cached depth, delegated VSC signaling, and an unacknowledged write. The native variant executes the donor mode comparator. AUX and MMIO are modeled. |
-| `display13_boot_handoff` and `display13_boot_handoff_native` | Native DSC teardown can skip the sink or ignore a failed write. The next plain eDP link needs decompression off before training. An unreadable DSC register permits writing zero only on a direct panel, with the source stopped and an AUX ACK. | Physical Combo-panel adoption owns the next stopped plain-link DSC check independently of fastset eligibility. Source expiry, config/lock/alignment loss, AUX failure, ownership loss and a port stopped before comparison retain that duty. A stable firmware CMTG A secondary on a single internal eDP A may remain enabled when the source scanout and DSC blocks have stopped and the receiver positively advertises no DSC. Tests retain the stop requirement for an unknown or DSC-capable receiver. A fresh post-stop capability read prevents optional DSC access on non-supporting sinks; unknown identity refuses training without writing. Native DSC training retains its own consumer and the plain-link duty. The full-mode decision reaches the production training wrapper. Native mode also replays the final connector dispatch in `hwSetMode`, patched `LightUpEDP`, `disableDisplay`, sink DSC writes, and the native port and Combo clock bodies through their production adapters. It checks failure before scanout, ordered shutdown, restored power reference counts and clock allocation, a live peer PLL, and retry through the scanout and brightness calls. The fixture models MMIO completion, power callback environment, AUX replies and electrical training. |
+| `display13_boot_handoff` and `display13_boot_handoff_native` | Native DSC teardown can skip the sink or ignore a failed write. The next plain eDP link needs decompression off before training. An unreadable DSC register permits writing zero only on a direct panel, with the source stopped and an AUX ACK. | Physical Combo-panel adoption owns the next stopped plain-link DSC check independently of fastset eligibility. Source expiry, config/lock/alignment loss, AUX failure, ownership loss and a port stopped before comparison retain that duty. With a qualified firmware CMTG A secondary and the source scanout and DSC blocks stopped, training may proceed if the receiver lacks DSC or a successful read of DPCD 0x160 confirms decompression off. The read tests include the #253 report and an off value with the passthrough bit set. Active decompression or unreadable enable retains the pending check without training or either DSC write path. Both write paths still require a completely stopped source. Losing the path during a successful read leaves the check pending, and restoring the association allows a read-only retry. A fresh post-stop capability read prevents optional DSC access on non-supporting sinks; unknown identity refuses training without writing. Native DSC training retains its own consumer and the plain-link duty. The full-mode decision reaches the production training wrapper. Native mode also replays the final connector dispatch in `hwSetMode`, patched `LightUpEDP`, `disableDisplay`, sink DSC writes, and the native port and Combo clock bodies through their production adapters. It checks failure before scanout, ordered shutdown, restored power reference counts and clock allocation, a live peer PLL, and retry through the scanout and brightness calls. The fixture models MMIO completion, power callback environment, AUX replies and electrical training. |
 | `display13_clock_runtime.py` | Cold CDCLK has no live consumers; all powered planes/cursors/DSB/transcoders must be stopped under the display owner lock and IRQ guard. A caller-owned FB mutex must not wait for a potentially dependent workloop gate | Actual dual-clock dispatcher, IRQ guard and clock state machine with MMIO/mailbox/locks modeled. Gate contention, clock publication, no-write refusals and partial-write IRQ containment are checked. Active-clock success certificates and real scheduler races are outside this fixture |
 | `display13_panel_runtime.py` | Fixed donor `LightUpEDP` powers the panel before clock setup/training. Linux `intel_pps.c` and CNP PWM use PCH rawclk, independent of CDCLK | Actual panel power/brightness wrappers run with CDCLK stopped or running, retain PG1 and owner/fault guards. Native mode replays patched `LightUpEDP` into the real power wrapper; clock/training leaves are mocked there. Physical PPS timing, brightness and panel link remain unqualified |
 | `provider_binding.py` | Physical owner/ABI identity, immutable binding lifetime, port record ownership and semantic transport classification | Complete Compat translation unit; preserves physical ID/spoof and ABI1 history, pinning/idempotence and foreign/stale rejection. Replaces a mirrored capability truth table and tuple-bit rejection loop with consumer capability checks and named semantic violations/positive flag variation. Does not model arbitrary kernel scheduling |
 | `profile_admission.py` | Physical PCI family classifications from Linux `i915_pciids.h`, supported Darwin families and documented opt-outs; fixed mobile identities also preserve prior selections | Executes the complete production selector using real `Profile` values; checks selected backend/driver and noaccel behavior. Does not qualify physical fuses or native start |
 | `tgl_display_retention` | Native Display12 HWDC6 transitions on TGL and ADL-S/RPL-S | Compares the loaded donor clock table with nine reference-clock settings. Runs the production entry and exit wrappers with modeled PLL and buffer loss, the 200 µs lock timeout, PCODE ownership, prepare and final vote failures, retained state, a released power reference, nested and negative native reference counts, and an unasserted hardware permission. Physical wake and visible scanout require hardware. |
 | `dp_training_interval_native` | DP receiver capability byte 0x0e, bits 6:0 (8b/10b training) | Executes the production patch installer and the donor's base/extended selection, stack spill/reload, interval store and setupPort delay arithmetic. Covers conflicting blocks, failed extended and later base reads, neighboring capability bits and rejection of an unexpected instruction site. AUX transactions are modeled. |
-| `xelp_video_irq_native` | Gen11+ shared bank1 DATA_VALID/W1C and locked bank snapshot (Linux v6.12 `intel_gt_irq.c`); fixed TGL donor event tables and class-enable mask writes | Installs the production parent bank owner, executes the exact native `processInterrupts` and `serviceInterrupts`, and runs the production timer/lifecycle wrappers on boundary models. Checks VCS masks 1/4/5, VECS and bank0 peers, delayed/stalled/foreign identities, late peer dispatch, native fuse-driven enumeration rejecting an absent foreign consumer, bounded quarantine/retry, mask restoration, delivery across disable/re-enable on both the permanently attached private timer and the thread call used if attachment fails, a retry crossing stop during forcewake, late bank0/bank1 IRQs during disable, and native class enable when neither retry source can be prepared. Semantic mutants detect lost obligations, wrong or absent consumers, missing ACK, an unmasked storm, lost retry delivery, lost fallback scheduling, retry/IRQ admission after stop, and acquisition of the native accelerator gate during lifecycle. The latter is forbidden by the native stop/GART-collector lock order; retry uses a private WEX loop or a serialized kernel thread call. Lilu byte routing, electrical IRQ/mask behavior, workloop scheduling and GPU waiter/recovery results require hardware qualification; no completion is inferred from a timeout. |
+| `xelp_video_irq_native` | Gen11+ shared bank 1 DATA_VALID/W1C and locked snapshot (Linux v6.12 `intel_gt_irq.c`); fixed Big Sur donor symbols, event tables and class-enable mask writes | Compiles the full production host IRQ registrar, class enable/disable wrappers and bank owner. Drives the callbacks selected by registration and executes the fixed donor's `processInterrupts` and `serviceInterrupts` through to event consumers. Covers native fallback when neither retry source can be prepared, VCS masks 1/4/5 and bank peers, delayed/stalled/foreign identities, absent engines, ACK, quarantine and mask restoration. Both retry backends check exactly-once delayed delivery after reconnect, no new media work after admission closes during forcewake or native disable, and completion of an already acquired notification before native disable. Semantic faults include loss of the bank route and of retry scheduling after reconnect. The fixture models Lilu routing, native class enable/disable and bank 0 leaves, MMIO/clock, forcewake and IOKit scheduling/locking. Physical IRQs, GPU effects and kernel scheduling require hardware qualification. |
 | `adlp_video_route_native` | TGL GT2 (48 EU) and ADL-P/U (64 EU), both 6 L3 banks, with VCS masks 1, 4 and 5; invalid fuse words and mismatched donor bytes | Uses the production GT readout, admission and patch installer with a bounded Lilu stand-in. Runs original x86 blocks from the media fuse load through enumeration, system/media selection, ring preparation, scheduler binding and EL descriptor stores into RAM. Allocation, interrupts, stamp retirement and hardware execution are outside this replay. |
 | `gen12_resource_cases.hpp`, `adlp_resources.cpp`, `tgl_gt2_urb.py` | Positive resource capacities and Gen12 SSEU bit meanings; Intel TGL PRM Vol. 4 and Linux `intel_sseu.c` | Separate EU/DSS/L3 populations and position permutations; native URB stores use independent expected capacities, including eight native subslices. Unlisted encodings are not automatically negative specifications |
 | `accelerator_resources.py` | Explicit capacities, forcewake ownership/readout prerequisites, resource failure visibility and refusal of native probe | Complete production profile selection, qualification, reporting and probe on the same object. Readout acquisition and other installers are explicit fixture prerequisites; their producers and the remainder of native start are outside this check |

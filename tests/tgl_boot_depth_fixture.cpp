@@ -26,7 +26,7 @@ struct XE {
     // This fixture exercises boot adoption's publication boundary. The
     // retained-depth suite exercises the actual register transaction.
     static bool prepareDisplay12RGBMode(void*,void*,uint32_t*,bool) {return fault==13;}
-    static bool selectTGLBootDepth(bool,void*,void*,void*,void*,const void*,void*);
+    static bool keepTGLBootLink(void*,void*,void*,void*,const void*,void*);
 } self,*callbackXE=&self;
 #define FunctionCast(fn,p) (p)
 // PRODUCTION_DECISION
@@ -39,7 +39,7 @@ unsigned XE::wrapTGLReadAUX(void*,unsigned r,void *data,unsigned len) {
         case 0: out[0]=0x14;break;
         case 0x60: out[0]=1;break;
         case 0x160: out[0]=fault==2;break;
-        case 0x100: out[0]=20;out[1]=0x84;break;
+        case 0x100: out[0]=fault==14?0x0a:0x14;out[1]=fault==14?0x81:0x84;break;
         case 0x202: out[0]=0x77;out[1]=fault==1?0x07:0x77;out[2]=1;break;
         case 0x10a: break;
         default: assert(false);
@@ -64,7 +64,7 @@ int main(int argc,char **argv) {
         redirect(donor+0x30de2,reinterpret_cast<uintptr_t>(noMode));
         redirect(donor+0x4eefc,reinterpret_cast<uintptr_t>(noSDP));
     }
-    for(fault=0;fault<14;++fault) {
+    for(fault=0;fault<=14;++fault) {
         // Actual TL156MDMP01 DDI and PIPE values. Rate, timings, precision
         // bounds and lane status are compatible synthetic inputs.
         registers={{0x45404,5},{0x70008,0xc0000000},{0x60400,0x8a230006},{0x60404,0},
@@ -74,6 +74,13 @@ int main(int argc,char **argv) {
             {0x6001c,3199U<<16|1999U},{0x60030,27},{0x60034,40},
             {0x60040,6},{0x60044,5},{0x70030,0x01000050},{0x60410,1}};
         for(unsigned i=0;i<6;++i)registers[0x60000+4*i]=0x10203040+i;
+        const bool l13=fault==14; // L13's observed HBR code and single lane.
+        if(l13) {
+            registers[0x60400]&=~6U;registers[0x64000]&=~6U;
+            registers[0x164288]=(2<<2)|(2<<6);
+            registers[0x60030]=3;registers[0x60034]=4;
+            registers[0x60040]=1;registers[0x60044]=3;
+        }
         auto &boot=tglBootPanels[0];boot={};
         // Capture under the same boot policy as the framebuffer entry.
         bootArgument="-wex-tgl-edp-keep";
@@ -90,11 +97,11 @@ int main(int argc,char **argv) {
             };
         if(donor)put(donor,0x138c50+0x120,uintptr_t(fault==3));
         IODetailedTimingInformationV2 timing{}; timing.pixelEncoding=1;timing.bitsPerColorComponent=2;
-        timing.pixelClock=648000000;timing.dynamicRange=fault==4?2:1;
+        timing.pixelClock=l13?90000000:648000000;timing.dynamicRange=fault==4?2:1;
         plan[1]=boot.firmware.func;plan[12]=0x01000050;plan[3]=1;
         memcpy(plan+4,boot.firmware.timings,24);plan[10]=boot.firmware.source;
         memcpy(path+0x128,plan,sizeof(plan));
-        plan[1]=0x8a030006;plan[12]=0x01800010;plan[3]=0x21;
+        plan[1]=l13?0x8a030000:0x8a030006;plan[12]=0x01800010;plan[3]=0x21;
         if(fault==5)plan[4]++;
         if(fault==6)registers[0x60040]++;
         if(fault==7)timing.pixelClock--;
@@ -109,21 +116,22 @@ int main(int argc,char **argv) {
         if(fault==13)plan[3]=1;
         uint32_t old[60];memcpy(old,plan,sizeof(plan));
         assert(self.orgTGLRetainedMode(ctl,fb,path,plan,&timing,nullptr));
-        bool full=XE::selectTGLBootDepth(true,ctl,fb,path,plan,&timing,nullptr);
-        bool eligible=fault==0 || fault==7;
+        bool full=!XE::keepTGLBootLink(ctl,fb,path,plan,&timing,nullptr);
+        bool eligible=fault==0 || fault==7 || l13;
         assert(full!=eligible);
         if(full) {
             if(fault==13)old[3]=0x21; // original 8 bpc, not the rejected 6-bpc plan
             assert(!memcmp(old,plan,sizeof(plan)));continue;
         }
-        assert(plan[1]==0x8a230006 && plan[12]==0x01800050 && plan[3]==1);
-        assert(plan[14]==6 && plan[15]==5 && plan[16]==27 && plan[17]==40);
+        assert(plan[1]==(l13?0x8a230000:0x8a230006) && plan[12]==0x01800050 && plan[3]==1);
+        assert(plan[14]==(l13?1U:6U) && plan[15]==(l13?3U:5U) &&
+               plan[16]==(l13?3U:27U) && plan[17]==(l13?4U:40U));
         memcpy(plan,old,sizeof(plan));
-        assert(!XE::selectTGLBootDepth(true,ctl,fb,path,plan,&timing,nullptr));
-        assert(Display13FBMemory::field<uint64_t>(fb,0x4358)==540000000);
-        if(fault==0)invalidateTGLBootPanels();else put(fb,0x4250,1U);
+        assert(XE::keepTGLBootLink(ctl,fb,path,plan,&timing,nullptr));
+        assert(Display13FBMemory::field<uint64_t>(fb,0x4358)==(l13?270000000:540000000));
+        if(fault==0)invalidateTGLBootPanels();else timing.pixelClock += 1000000;
         memcpy(plan,old,sizeof(plan));
-        assert(XE::selectTGLBootDepth(true,ctl,fb,path,plan,&timing,nullptr) && !memcmp(old,plan,sizeof(plan)));
+        assert(!XE::keepTGLBootLink(ctl,fb,path,plan,&timing,nullptr) && !memcmp(old,plan,sizeof(plan)));
     }
     if (!donor) return 0;
     fault=0;
@@ -166,7 +174,42 @@ int main(int argc,char **argv) {
     for (unsigned attempt=0; attempt<2; ++attempt) {
         memcpy(returned,desired,sizeof(returned));
         bool full=self.orgTGLRetainedMode(ctl,fb,path,returned,&timing,nullptr);
-        assert(full && XE::selectTGLBootDepth(full,ctl,fb,path,returned,&timing,nullptr));
+        assert(full && !XE::keepTGLBootLink(ctl,fb,path,returned,&timing,nullptr));
         assert(!memcmp(returned,desired,sizeof(returned)));
     }
+
+    // A stale but disabled dither target may have been copied from the GOP.
+    // It can differ from the donor plan even when both links are RGB8.
+    existing[12]=0x01000040;
+    memcpy(path+0x128,existing,sizeof(existing));
+    desired[1]=existing[1];
+    timing.bitsPerColorComponent=2;
+    registers[0x70030]=0x01000050;
+    bootArgument="-wex-tgl-edp-keep";
+    captureTGLBootPanels([](auto r){return reg(nullptr,r);});
+    registers[0x70030]=existing[12];
+
+    memcpy(returned,desired,sizeof(returned));
+    assert(self.orgTGLRetainedMode(ctl,fb,path,returned,&timing,nullptr));
+    assert(XE::keepTGLBootLink(ctl,fb,path,returned,&timing,nullptr));
+    assert(returned[1]==existing[1] && returned[12]==0x01800040 && returned[16]==18);
+    assert(Display13FBMemory::field<uint64_t>(fb,0x4358)==540000000);
+
+    // Change only the inactive dither target on the live stream. The donor
+    // compares against the old target, while the partial copy must use RGB8.
+    registers[0x70030]=0x01000000;
+    memcpy(returned,desired,sizeof(returned));
+    assert(XE::keepTGLBootLink(ctl,fb,path,returned,&timing,nullptr));
+    assert(returned[12]==0x01800000 && returned[16]==18);
+
+    // Logical mode information can change while the owned pipe and raster
+    // stay constant. A changed raster must still go to the full modeset.
+    put(fb,0x4250,0x80002000U);
+    ++timing.horizontalScaledInset;
+    memcpy(returned,desired,sizeof(returned));
+    assert(XE::keepTGLBootLink(ctl,fb,path,returned,&timing,nullptr));
+    ++desired[4];
+    memcpy(returned,desired,sizeof(returned));
+    assert(!XE::keepTGLBootLink(ctl,fb,path,returned,&timing,nullptr));
+    assert(!memcmp(returned,desired,sizeof(returned)));
 }

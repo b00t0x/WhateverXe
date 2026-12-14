@@ -19,6 +19,25 @@ static constexpr Entry entries[]={
  {"__ZN21AppleIntelDisplayPath18getFirstPathByPortEP14AppleIntelPort",0x91bca,{0x55,0x48,0x89,0xe5,0x53,0x50,0x48,0xff,0x05,0xc1,0xa4,0x05,0x00,0x48,0x85,0xff}},
  {"__ZN14AppleIntelPort12getPortByDDIEj",0x1b1ea,{0x55,0x48,0x89,0xe5,0x48,0xff,0x05,0x53,0xb0,0x0b,0x00,0x44,0x8b,0x05,0xbc,0xd8}},
 };
+// Pinned donor: only these callers test a single free path (test eax,eax).
+struct SinglePathCalls {
+    struct Call {uint32_t offset;uint8_t bytes[5];};
+    Call sites[2] {{0x6B97D,{}},{0x6B98F,{}}};
+    bool prepare(uintptr_t image,uintptr_t target) {
+        for(auto &site:sites) {
+            const auto pc=image+site.offset;
+            const auto code=reinterpret_cast<const uint8_t *>(pc);
+            int32_t rel=0;__builtin_memcpy(&rel,code+1,4);
+            if(code[0]!=0xE8 || pc+5+rel!=image+0x91672 ||
+               code[5]!=0x85 || code[6]!=0xC0 || code[7]!=0x74)return false;
+            const int64_t delta=static_cast<int64_t>(target)-static_cast<int64_t>(pc+5);
+            if(delta<INT32_MIN || delta>INT32_MAX)return false;
+            rel=static_cast<int32_t>(delta);
+            site.bytes[0]=0xE8;__builtin_memcpy(site.bytes+1,&rel,4);
+        }
+        return true;
+    }
+};
 struct Span {uint32_t offset;uint8_t length;uint8_t bytes[40];};
 static constexpr Span spans[]={
  {0x6ac66,12,{0x48,0x8d,0x73,0x08,0x4c,0x89,0xff,0xe8,0xaa,0x08,0xfb,0xff}},

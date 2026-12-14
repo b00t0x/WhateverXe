@@ -43,6 +43,10 @@ struct NativeBridge {
     bool bootPGProtected {}, bootDDIProtected {};
     uintptr_t bootPath {};
     bool bootAdopted {}; // Handoff history survives removal of the boot path identity.
+    // Only the published Alt SST can transfer these DRIVER requests.
+    // Keep them out of owned until the stopped clock or the final Mode
+    // lease returns them. Suspend alone must not cut the cold block.
+    bool bootLinkRequest {}, bootAuxRequest {};
 
     // Preserve the native 5-slot accounting ABI: slot0 is always-on; the
     // other slots represent hierarchical *native scopes*. Hardware requests
@@ -81,7 +85,9 @@ struct NativeBridge {
     }
     template<class IO> Result suspend(IO &io) {
         if(auxBusy())return {};
-        return Display13Power::suspend(io,state);
+        auto result=Display13Power::suspend(io,state);
+        if(result.status==Status::Complete)bootLinkRequest=bootAuxRequest=false;
+        return result;
     }
 
     // Require the native resource leases, not merely another consumer's
@@ -181,13 +187,20 @@ struct NativeBridge {
         ++ddiRefs[port]; r.status = Status::Complete;
         return r;
     }
-    template<class IO> Result putDDI(IO &io, unsigned port) {
+    template<class IO> Result putDDI(IO &io, unsigned port, bool stoppedTC=false) {
         Result r;
         if (!begun || state.faulted || state.suspended) return r;
         if (!acceptsPort(port)) { r.status = Status::InvalidDomains; return r; }
         if (!ddiRefs[port]) { r.status = Status::Unbalanced; return r; }
         if (port == bootPort && ddiRefs[port] == 1 && bootDDIProtected) { r.status = Status::Unbalanced; return r; }
         if (ddiRefs[port] == 1) {
+            if (port == bootPort && bootLinkRequest) {
+                if (stoppedTC) {
+                    state.borrowed &= ~ddiDomain(port);
+                    state.owned |= ddiDomain(port);
+                }
+                bootLinkRequest = false;
+            }
             r = release(io,state,ddiLease[port]);
             if (r.status != Status::Complete) return r;
         }

@@ -345,6 +345,7 @@ int main() {
      io.r[0x7127C]=0x07FF0028U;assert(finishPrimary(io,s,1)==Status::Complete && s.pipe[1].unretired==12 && s.pipe[0].consumers==3);
      assert(prepareCursor(io,s,1)==Status::Complete && preparePrimary(io,s,40,2047)==Status::Complete && s.updating==3);
      io.r[0x7027C]=0x07FF0028;assert(finishPrimary(io,s)==Status::Complete && s.updating==2);
+     assert(stableForWatermarks(s,0) && !stableForWatermarks(s,1));
      assert(retire(io,s,0x07FF0028,0,10,11)==Status::Complete && s.pipe[1].unretired==12 && s.updating==2 && s.owned==12);
      io.r[0x7117C]=0x00270000U;assert(finishCursor(io,s,1)==Status::Complete && !s.updating);
      assert(retire(io,s,0x07FF0028U,0x00270000U,20,21,1)==Status::Complete && !s.unretired && s.consumers==15);

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.0
+
+Use with WhateverXe Graphics 0.4.6.
+
+### Added
+
+- Support startup on a USB-C DisplayPort Alt Mode display on compatible Alder Lake and Raptor Lake systems, including laptops with the lid closed.
+- Handle more startup configurations where the firmware mirrors the boot screen to USB-C and another display. These mirrored configurations remain unverified on hardware.
+- Use the panel’s link rate table to set up the internal eDP display on Tiger Lake laptops.
+
+### Fixed
+
+- Fix internal display detection on some Alder Lake and Raptor Lake laptops when the firmware does not identify the active panel profile.
+- Fix cases where opening the lid after starting on an external display left the internal screen off. Improve display updates with multiple screens connected.
+- With `-wex-tgl-edp-keep` enabled, avoid resetting a working Tiger Lake eDP link at startup when the display mode and color depth already match. Keep the last verified panel capabilities if a later read fails.
+- Retry transient DisplayPort communication errors during link training and check that all lanes are aligned before enabling video.
+- Report failed display buffer allocations to macOS and stop using incomplete buffers during mode changes.
+
 ## 0.8.7
 
 Use with WhateverXe Graphics 0.4.6.

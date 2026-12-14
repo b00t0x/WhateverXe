@@ -63,7 +63,7 @@ struct DPSignal {
     // This is independent of the current USB-C orientation and pin mask.
     template<class IO> static bool prepareBuffer(IO &io,const Port &p,uint32_t before[2],uint32_t after[2]) {
         if(!io.powerHeld() || !io.linkHeld() || !io.owned(p.ddi) || !io.readable(p.buffer))return false;
-        const auto buffer=io.read(p.buffer);if(buffer==UINT32_MAX)return false;
+        const auto buffer=io.read(p.buffer);if(buffer==UINT32_MAX || !(buffer&64))return false;
         for(unsigned group=0;group<2;++group) {
             if(!PHY::access(io,p,group*0x1000+0x14,UINT32_MAX,before[group],false))return false;
             after[group]=before[group];

@@ -28,6 +28,7 @@ struct Ports {
     Status status {Status::Missing};
     uint32_t version {},bytes {},present {},unmapped {},ambiguous {};
     uint32_t checksum {};
+    uint32_t isolatedTGLPanelAUX {}; // Direct Combo eDP AUX routes in a conflicting table.
     struct Panel {
         bool valid {},lowSwing {},hobl {};
         uint32_t type {},ddi {PortCount};
@@ -36,6 +37,7 @@ struct Ports {
         // BDB 43 is optional and independent of the signal-policy facts.
         bool backlightValid {},pwmPresent {},activeLowPWM {};
         uint32_t backlightType {},controller {},pwmHz {};
+        bool inferred {}; // A complete miss, distinct from explicit profile 0.
     } panel;
     Port port[PortCount];
     bool valid() const {return status==Status::Valid;}
@@ -105,7 +107,8 @@ inline const uint8_t *panelEDID(const void *data,size_t size) {
 // Only identity is consumed here, never the firmware mode timing. Validate the
 // complete pointer layout, including the historical six-byte FP size hole.
 inline uint16_t panelMatches(const uint8_t *b,const uint8_t *ptr,size_t ptrSize,
-                             const uint8_t *data,size_t dataSize,const uint8_t *edid) {
+                             const uint8_t *data,size_t dataSize,const uint8_t *edid,bool &complete) {
+    complete=false;
     if(!edid || !data)return 0;
     size_t stride=66,fp=38;
     if(ptr) {
@@ -131,6 +134,7 @@ inline uint16_t panelMatches(const uint8_t *b,const uint8_t *ptr,size_t ptrSize,
         if(!memcmp(id,edid+8,10))exact|=1U<<n;
         else if(!memcmp(id,edid+8,8) && !u16(id+8))undated|=1U<<n;
     }
+    complete=true;
     return exact?exact:undated;
 }
 inline bool samePanelFacts(const Ports::Panel &a,const Ports::Panel &b) {
@@ -143,7 +147,7 @@ inline bool samePanelFacts(const Ports::Panel &a,const Ports::Panel &b) {
 }
 // Optional panel facts must never weaken General Definitions admission or
 // make an unrelated malformed firmware tail reject usable connector facts.
-inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,const uint8_t *identity,uint16_t handle) {
+inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,const uint8_t *identity,uint16_t handle,Family family) {
     const uint8_t *options=nullptr,*edp=nullptr,*power=nullptr,*backlight=nullptr;
     size_t optionsSize=0,edpSize=0,powerSize=0,backlightSize=0,ptrSize=0,dataSize=0;
     const uint8_t *ptr=nullptr,*data=nullptr;bool identityDuplicate=false;
@@ -176,12 +180,12 @@ inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,c
     if(internal==PortCount)return;
     const auto requested=options[handle==0x80?1:0];
     if(requested>=16 && requested!=0xff)return;
-    // No blind profile-zero fallback. Missing identity is usable only if all
-    // profiles agree on every fact consumed by WEX. Ambiguous identity follows
-    // the same equivalence rule; UINT32_MAX reports that no index was selected.
-    uint16_t candidates=requested<16?uint16_t(1U<<requested):
-        identityDuplicate?0:panelMatches(b,ptr,ptrSize,data,dataSize,identity);
-    if(!candidates)candidates=0xffff;
+    // Only a complete PNP search can establish a miss. Keep the shared
+    // facts of equivalent profiles without claiming a particular index.
+    bool complete=false;
+    const uint16_t matches=requested<16?uint16_t(1U<<requested):
+        identityDuplicate?0:panelMatches(b,ptr,ptrSize,data,dataSize,identity,complete);
+    const uint16_t candidates=matches?matches:0xffff;
     bool found=false;unsigned count=0;
     for(unsigned type=0;type<16;++type)if(candidates&(1U<<type)) {
         Ports::Panel p;p.type=type;p.ddi=internal;
@@ -196,8 +200,19 @@ inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,c
             p.backlightType=backlight[113+type]&15;
             p.controller=backlight[113+type]>>4;p.backlightValid=true;
         }
-        if(found && !samePanelFacts(ports.panel,p)){ports.panel={};return;}
-        ports.panel=p;found=true;++count;
+        if(found && !samePanelFacts(ports.panel,p)) {
+            // i915's last resort is profile zero. On a miss the loop
+            // starts at zero; retain that first profile on disagreement.
+            // Display12 consumes panel.valid during early controller
+            // admission. Never add inferred requirements to that path.
+            const auto adapter=displayAdapter(family);
+            if(complete && !matches && (adapter==DisplayAdapter::ADLP || adapter==DisplayAdapter::ADLN))
+                ports.panel.inferred=true;
+            else ports.panel={};
+            return;
+        }
+        if(!found)ports.panel=p;
+        found=true;++count;
     }
     if(count>1)ports.panel.type=UINT32_MAX;
 }
@@ -251,25 +266,47 @@ inline Ports parse(const void *data,size_t length,Family family,const uint8_t *i
     const auto stride=children[4];
     if(stride<38 || stride>64 || (childBytes-5)%stride)return r;
     const uint8_t *records[PortCount] {};uint16_t panelHandle=0;
+    uint32_t conflictingDDIs=0;
+    uint32_t comboAUXClaims[2] {};
+    // VBT AUX selector encodings, indexed by physical Tiger Lake Combo DDI.
+    constexpr uint8_t comboAUXSelector[]={0x40,0x10};
     for(size_t at=5;at<childBytes;at+=stride) {
         const auto c=children+at;const auto type=u16(c+2);
         // Non-digital placeholders have no DVO association. ADL-S firmware
         // includes TV/CRT entries with DVO0 alongside the real digital A.
         if(!(type&2))continue;
         const auto d=ddi(family,c[16]);
+        if(displayAdapter(family)==DisplayAdapter::TGL) {
+            for(unsigned i=0;i<2;++i)
+                if(c[25]==comboAUXSelector[i])comboAUXClaims[i]|=1U<<d;
+        }
         if(d==PortCount){++r.unmapped;continue;}
         if(r.present&(1U<<d)) {
             // Identical wire records carry no competing ownership. Preserve
             // every byte (including the native handle) when deciding equality.
             if(!memcmp(records[d],c,stride))continue;
-            r.status=Status::Conflict;return r;
+            conflictingDDIs|=1U<<d;
+            continue;
         }
         records[d]=c;if((type&0x1004)==0x1004)panelHandle=u16(c);
         auto &q=r.port[d];q.type=type;q.dvo=c[16];q.ddc=c[19];q.aux=c[25];q.flags=c[23];q.capabilities=c[33];q.hdmiPreset=c[7]&31;
         r.present|=1U<<d;
         if(!q.fixedTMDS())r.ambiguous|=1U<<d;
     }
-    r.status=Status::Valid;panelFacts(b,bh,bs,r,identity,panelHandle);return r;
+    if(conflictingDDIs) {
+        // Whole-board facts still require a consistent table. An eDP AUX
+        // hold can use a unique native Combo DDI and its unshared AUX channel.
+        for(unsigned d=0;d<2;++d) {
+            const uint32_t bit=1U<<d;
+            const auto &q=r.port[d];
+            if((r.present&bit) && !(conflictingDDIs&bit) && q.internal() && q.dp() &&
+               q.aux==comboAUXSelector[d] && comboAUXClaims[d]==bit)
+                r.isolatedTGLPanelAUX|=bit;
+        }
+        r.status=Status::Conflict;
+        return r;
+    }
+    r.status=Status::Valid;panelFacts(b,bh,bs,r,identity,panelHandle,family);return r;
 }
 // OpRegion acquisition descriptor, kept pure for malformed/overflow testing.
 struct Region {uint64_t address {};uint32_t bytes {},inlineBytes {};bool valid {};};

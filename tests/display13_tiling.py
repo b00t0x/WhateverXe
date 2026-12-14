@@ -16,6 +16,8 @@ code=r'''
 #include <cstdint>
 #include <cstring>
 #include "kern_display13_fb_topology.hpp"
+#include "kern_display13_firmware.hpp"
+#include "firmware_panel_fixture.hpp"
 #include "kern_xelp_display_contract.hpp"
 using C=XELP::DisplayContract;
 Display13OutputWiring board;
@@ -83,8 +85,8 @@ namespace AlderLakeN {
 }
 namespace Display13TC {
  struct Boot {
-  template<class IO> static Boot capture(IO &,bool admitted,unsigned ddi,unsigned pipe,bool){
-   assert(pipe==0);if(admitted){assert(ddi>=3);++tcCaptures;}return {};
+  template<class IO> static Boot source(IO &,bool admitted,unsigned ddi,bool dp,bool alt,bool initial){
+   assert(initial && alt==board.alt(ddi));if(admitted){assert(ddi>=3);++tcCaptures;}return {};
   }
  };
 }
@@ -114,8 +116,9 @@ struct XE {
  bool adlnWorkLoopInGate=true,adlnWorkLoopTryClose=true,adlnWorkLoopOpen=true;
  XELP::Profile xeProfile=XELP::identify(0x46A68086,1);
  struct {bool complete(){return true;}} dsiBoot;
- unsigned xelpMemory=0,display13PreparedDDI=UINT32_MAX;
+ unsigned display13AltDDI=UINT32_MAX,xelpMemory=0,display13PreparedDDI=UINT32_MAX;
  void *tglObservationController=nullptr;
+ Display13BootSelection display13Selection;
  Display13OutputWiring adlnOutputWiring;
  Display13OutputWiring display13BoardWiring(IOService *){return board;}
  C::Mask installed=~C::DPAltBoot13;
@@ -143,7 +146,44 @@ void check(bool oldFeatures,bool oldKey,uint32_t keyValue,unsigned failure,bool 
  auto data=dynamic_cast<OSData *>(provider.getProperty("AAPL,GfxYTile"));assert(data);
  assert(oldKey ? data==&key && data->value==keyValue : data->value==1);
 }
+void externalStart(){
+ for(bool match:{false,true})for(bool mobile:{false,true})for(unsigned fault=0;fault<10;++fault){
+  PanelFixture::Input f;
+  if(!match){f.op[0x1c0c]^=1;f.edidChecksum();}
+  auto family=mobile?XELP::Family::AlderLakeP:XELP::Family::AlderLakeN;
+  auto ports=XELP::VBT::parse(f.vbt.data(),f.vbt.size(),family,XELP::VBT::panelEDID(f.op.data(),f.op.size()));
+  board=XELP::VBT::display13Fixed(ports,0x7b,family);
+  assert(board.panel==1 && board.hdmi==2);
+  IOService that;IOPCIDevice pci;handoff=XE{};handoff.adlpDisplaySelected=mobile;
+  if(fault==3 || fault==4){board.dp=8;board.typeC=8;}
+  const bool panelBoot=fault==5;
+  if(panelBoot)pci.trans=0x8a000000;
+  const unsigned ddi=Display13FBTopology::bootstrapDDI(board,true,1,1,pci.trans,true);
+  handoff.adlnOutputWiring=board;
+  const auto early=handoff.display13Selection.select(board,ddi);
+  assert(early.panel==unsigned(panelBoot));
+  const bool deferred=Display13FBTopology::deferredBootPrepare(early,mobile);
+  if(!deferred)handoff.display13PreparedDDI=ddi;
+  if(fault==1 || fault==4 || fault==5)handoff.adlnScanoutDisableFB=false;
+  if(fault==2 || fault==3)handoff.installed&=~C::PanelTiming;
+  if(fault==6)handoff.installed&=~C::IRQ13;
+  if(fault==7 && deferred)pci.trans=0x8a000000;
+  if(fault==8 || fault==9) {
+   assert(handoff.display13Selection.singleExternal(handoff.adlnOutputWiring));
+   if(fault==9)board.panel=0; // Actual wiring changed after preflight.
+  }
+  step=failAt=maps=preparations=nativeStarts=0;
+  const bool ok=fault!=9 && fault!=4 && fault!=5 && fault!=6 && !(fault==7 && deferred);
+  assert(XE::wrapDisplay13FramebufferStart(&that,&pci)==ok);
+  assert(nativeStarts==unsigned(ok) && preparations==unsigned(ok && deferred));
+  assert(handoff.adlnOutputWiring.hdmi==2 && handoff.adlnOutputWiring.dp==board.dp);
+  assert(handoff.adlnOutputWiring.panel==unsigned(fault<8 && fault!=1 && fault!=2 && fault!=3));
+  if(ok)assert(handoff.display13PreparedDDI==1);
+ }
+ handoff=XE{};step=failAt=maps=preparations=nativeStarts=0;
+}
 int main(){
+ externalStart();
  board.valid=true;
  for(bool mobile:{false,true})for(unsigned mask:{2U,8U}){
   board={};board.valid=true;board.hdmi=mask;board.ddc[mask==2?1:3]=mask==2?2:9;
@@ -171,7 +211,9 @@ int main(){
  run(3,false,0,0);assert(root->bootMissing==C::TCNative && root->bootDDI==3 && maps==1);
  handoff.installed |= C::TCNative;
  run(3,true,1,1);assert(root->bootMissing==0 && root->bootDDI==3);
+ handoff.display13AltDDI=4;
  run(4,false,0,0);assert(root->bootMissing==C::DPAltBoot13 && root->bootDDI==4);
+ handoff.installed |= C::DPAltBoot13;run(4,true,1,1);
  for(auto missing:{C::IRQ13,C::PowerRefs13,C::ClockSet13}){
   handoff.installed &= ~missing;
   run(0,false,0,0);assert(!maps);
@@ -189,6 +231,6 @@ int main(){
 '''.replace('PRODUCTION',methods)
 with tempfile.TemporaryDirectory() as tmp:
     p=Path(tmp);(p/'test.cpp').write_text(code)
-    subprocess.run(['clang++','-std=c++17','-fsanitize=address,undefined','-I'+str(root/'WhateverXe'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
+    subprocess.run(['clang++','-std=c++17','-fsanitize=address,undefined','-I'+str(root/'WhateverXe'),'-I'+str(root/'tests'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
     subprocess.run([str(p/'test')],check=True)
 print('PASS: shared startup/retirement, provider properties, Combo/fixed TC boot selection and no-call refusals')

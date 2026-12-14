@@ -174,7 +174,47 @@ struct Runtime : IO {
     void unlock(unsigned){assert(locked);locked=false;}
     void bankFault(){assert(false);}
 };
+// An AUX command can start and finish while a secondary plane drains.
+// Compare the retained DP handoff and the entire write trace to idle.
+static void routedDrainAUX() {
+    struct Drain : IO {
+        unsigned ticks {},start {},finish {};
+        void delay() {
+            IO::delay();++ticks;
+            if(ticks==start)regs[0x64410]=1U<<31;
+            if(ticks==finish)regs[0x64410]=1U<<30;
+        }
+    };
+    // DDI 4 either drains alone or after Combo B. In the latter case
+    // its command spans the transition from the first drain to the next.
+    for(unsigned count:{2U,3U})for(unsigned dpMask:{1U<<5,(1U<<5)|(1U<<4)}) {
+        const unsigned ports[]={5,count==2?4U:1U,4};
+        std::vector<AlderLakeN::Register> idle;
+        for(unsigned finish:{0U,count,UINT32_MAX}) {
+            Drain io;io.start=finish?count-1:0;io.finish=finish;
+            const auto w=multiGOP(io,ports,count,dpMask);
+            const auto gate=io.regs[Display13TC::Clock::Gate];
+            const auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+            const auto after=AlderLakeN::readDisplay(io,true);
+            const auto tc=Display13TC::Boot::capture(io,true,5,0,true);
+            const bool prefix=Display13Boot::reservedPrefix(io,after,r.status==Display13Boot::Status::Complete,
+                5,memory,&tc,AlderLakeN::GOPProtocol::DP);
+            if(finish==UINT32_MAX) {
+                assert(r.status!=Display13Boot::Status::Complete && !prefix);
+                assert((io.regs[0x64400]&64) && io.regs[Display13TC::Clock::Gate]==gate);
+                continue;
+            }
+            assert(io.ticks>=count && r.status==Display13Boot::Status::Complete && r.after==1 && prefix);
+            assert(!(io.regs[0x64400]&64));
+            if(!finish)idle=io.writes;
+            assert(idle.size()==io.writes.size());
+            for(unsigned i=0;i<idle.size();++i)
+                assert(idle[i].offset==io.writes[i].offset && idle[i].value==io.writes[i].value);
+        }
+    }
+}
 static void tcComposition() {
+    routedDrainAUX();
     struct Case {unsigned ports[3],count,dp;};
     const Case cases[]={{{5,3,0},2,1U<<5},{{3,5,0},2,1U<<5},
         {{0,4,0},2,0},{{6,1,0},2,1U<<6},{{1,6,0},2,1U<<6},
@@ -285,7 +325,51 @@ static void scaledBoot() {
     assert(n.status==Display13Boot::Status::PeerChanged && drift.writes.size()==2);
     puts("PASS scaled multi-GOP: binding, full destination, primary preservation, secondary detach and drift rejection");
 }
+// The previously accepted external-only path may finish an AUX transaction
+// while a peer drains. Model progress on delay(), independently of writes.
+static void pendingUnusedAUX() {
+    struct Pending : IO {
+        unsigned ticks{},finish{},firstWrite{UINT32_MAX},powerLoss{},lostReads{};
+        void delay() {
+            IO::delay();++ticks;
+            if(ticks==finish)regs[0x64310]=1U<<30;
+            if(ticks==powerLoss)regs[0x45444]&=~(3U<<6);
+        }
+        uint32_t read(uint32_t reg) {
+            if(reg==0x64310 && !(regs[0x45444]&(1U<<6)))++lostReads;
+            return IO::read(reg);
+        }
+        void write(uint32_t reg,uint32_t v) {
+            if(writes.empty())firstWrite=ticks;
+            IO::write(reg,v);
+        }
+    };
+    const unsigned ports[]={5,4};
+    std::vector<AlderLakeN::Register> idle;
+    for(unsigned ticks:{0U,1U,2U,300U,UINT32_MAX})for(bool lose:{false,true}) {
+        Pending io;auto w=multiGOP(io,ports,2,1U<<5);
+        w.hdmi|=8;w.ddc[3]=9;
+        io.regs[0x64300]=0xC0;io.regs[0x161500]=0xC;
+        io.regs[0x45444]|=3U<<6;
+        if(lose || ticks)io.regs[0x64310]=0x80000000;
+        io.finish=ticks;io.powerLoss=lose?1:0;
+        auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        if(lose || ticks==UINT32_MAX) {
+            assert(r.status!=Display13Boot::Status::Complete && io.writes.empty() && !io.lostReads);
+            assert(io.ticks>0 && io.ticks<=1000);
+            continue;
+        }
+        assert(r.status==Display13Boot::Status::Complete && r.after==1 && io.firstWrite>=ticks);
+        auto u=Display13Boot::releaseUnusedTC(io,AlderLakeN::readDisplay(io,true),true,w);
+        assert(u.status==Display13Boot::Status::Complete && u.cleared==8);
+        if(!ticks)idle=io.writes;
+        assert(idle.size()==io.writes.size());
+        for(unsigned i=0;i<idle.size();++i)
+            assert(idle[i].offset==io.writes[i].offset && idle[i].value==io.writes[i].value);
+    }
+}
 static void unusedTCBoot() {
+    pendingUnusedAUX();
     const unsigned ports[] {5,4};
     const auto setup=[&](IO &io) {
         auto w=multiGOP(io,ports,2,1U<<5);w.hdmi|=1U<<3;w.ddc[3]=9;
@@ -295,6 +379,24 @@ static void unusedTCBoot() {
         io.regs[0x45444]|=3U<<6;
         return w;
     };
+    // An unused TC port can also start an AUX command while the inherited
+    // clock gate closes. Do not clear PHY ownership after that transition.
+    struct GateIO : IO {
+        bool busyOnGate {};
+        void write(uint32_t reg,uint32_t v) {
+            IO::write(reg,v);
+            if(busyOnGate && reg==Display13TC::Clock::Gate)regs[0x64310]=1U<<31;
+        }
+    };
+    for(bool busy:{false,true}) {
+        GateIO t;auto wiring=setup(t);
+        t.regs[Display13TC::Clock::Gate]&=~Display13TC::Clock::gateBit(0);
+        t.busyOnGate=busy;
+        auto result=Display13Boot::releaseUnusedTC(t,AlderLakeN::readDisplay(t,true),true,wiring);
+        if(busy)assert(result.status!=Display13Boot::Status::Complete && !result.cleared &&
+                       (t.regs[0x64300]&64) && t.writes.size()==1);
+        else assert(result.status==Display13Boot::Status::Complete && result.cleared==8);
+    }
     IO io;auto w=setup(io);const auto before=io.regs;
     auto r=Display13Boot::releaseUnusedTC(io,AlderLakeN::readDisplay(io,true),true,w);
     assert(r.status==Display13Boot::Status::Complete && r.cleared==8 && r.writes==1 && io.regs[0x64300]==0x80);
@@ -386,7 +488,253 @@ static void dsiMirror() {
         io.pteReads=0;assert(boot.clipped && XELP::DSI::verifyBootPrefix(io,boot,io.memory));
     }
 }
+static void panelAndExternalGOP() {
+    // An independent fixed TC peer uses its own PLL and gate bit, even
+    // when both firmware links carry DP and only one is USB-C.
+    for(bool keepAlt:{true,false})for(bool both:{false,true}) {
+        IO io;const unsigned ports[]={5,4};
+        auto w=multiGOP(io,ports,2,0x30);
+        w.typeC=both ? 0x30 : keepAlt ? 0x20 : 0x10;
+        if(w.alt(5))io.regs[0x161508]=0x1d;
+        if(w.alt(4))io.regs[0x161504]=0x1d;
+        const auto before=io.regs;
+        const auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        if(both){assert(r.status==Display13Boot::Status::Topology && io.writes.empty());continue;}
+        assert(r.status==Display13Boot::Status::Complete && r.after==1 && !(io.regs[0x64400]&64));
+        for(auto reg:{0x64500U,0x46048U,0x46114U,0x60400U,0x70180U})
+            assert(io.regs.at(reg)==before.at(reg));
+        assert(io.regs[Display13TC::Clock::Gate]==(before.at(Display13TC::Clock::Gate)|Display13TC::Clock::gateBit(1)));
+    }
+    for(bool swap:{false,true})for(bool fixedDP:{false,true}) {
+        const unsigned outputs[]={swap?3U:1U,swap?1U:3U};
+        IO control,withPanel;
+        auto w=multiGOP(control,outputs,2,fixedDP?8:0);
+        withPanel=control;
+        auto original=normalize(control,AlderLakeN::readDisplay(control,true),true,w,memory);
+        w.panel=1;
+        auto replay=normalize(withPanel,AlderLakeN::readDisplay(withPanel,true),true,w,memory);
+        assert(original.status==Display13Boot::Status::Complete && replay.status==original.status);
+        assert(!control.pteReads && withPanel.pteReads==memory.bytes/4096 && !withPanel.regs.count(0xC7200));
+        assert(withPanel.writes.size()==control.writes.size());
+        IO bad;multiGOP(bad,outputs,2,fixedDP?8:0);bad.badPTE=0x800008;
+        auto rejected=normalize(bad,AlderLakeN::readDisplay(bad,true),true,w,memory);
+        assert(rejected.status==Display13Boot::Status::Topology && bad.writes.empty());
+        if(fixedDP && swap) {
+            IO alt;multiGOP(alt,outputs,2,8);w.typeC=8;
+            auto mismatched=normalize(alt,AlderLakeN::readDisplay(alt,true),true,w,memory);
+            assert(mismatched.status==Display13Boot::Status::Topology && alt.writes.empty());
+        }
+        for(unsigned i=0;i<control.writes.size();++i)
+            assert(control.writes[i].offset==withPanel.writes[i].offset && control.writes[i].value==withPanel.writes[i].value);
+    }
+    const auto setupPanel=[](IO &io,unsigned panel,unsigned count,bool tcHDMI=false) {
+        const unsigned outputs[]={panel,tcHDMI && count==2 ? 3U : 1-panel,3};
+        auto w=multiGOP(io,outputs,count,tcHDMI?0:8);
+        w.panel=1U<<panel;w.hdmi&=~w.panel;w.ddc[panel]=0;
+        dp(io,0,panel,4,true);io.regs[0x60540]|=64; // eDP alternate scrambler reset
+        io.regs[0xC7200]=0x80000008;io.regs[0xC7204]=5;
+        // Supply a live Combo PLL independently of the TC peer's clock.
+        const auto pll=1-panel;
+        io.regs[0x164280]=(io.regs[0x164280]&~0xC0FU)|(pll<<(2*panel))|(panel<<(2*(1-panel)));
+        io.regs[0x46010+4*pll]=0xCC000000;
+        io.regs[0x164284+8*pll]=(0x4000U<<10)|0x151;
+        io.regs[0x164288+8*pll]=(2U<<2)|(1U<<6);
+        // Power is indexed by physical DDI, even when the panel owns pipe A.
+        io.regs[0x45454]|=15;
+        io.regs[0x45444]|=15;
+        return w;
+    };
+    const auto adopt=[](IO &io,unsigned panel,const Display13OutputWiring &w) {
+        using namespace Display13Power;
+        const auto source=AlderLakeN::readDisplay(io,true);
+        io.pteReads=0;
+        assert(Display13Boot::reservedPrefix(io,source,true,panel,memory,nullptr,AlderLakeN::GOPProtocol::EDP));
+        NativeBridge bridge;
+        MainLinkAUX link;
+        assert(bridge.begin(io,panel,w.selected()).status==Status::Complete);
+        assert(AlderLakeN::holdDPBootAUX(io,source,bridge,link,panel,true).status==Status::Complete);
+        assert(link.bootPending && link.port==panel && link.lease.owner==&bridge.state);
+    };
+    // Releasing a secondary must not require the retained TC HDMI
+    // transport to be idle or change its control word.
+    {
+        IO io;const unsigned ports[]={3,1};
+        auto w=multiGOP(io,ports,2,0);
+        io.regs[0x60540]=0x80000300;
+        auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        assert(r.status==Display13Boot::Status::Complete && r.after==1 && io.regs[0x60540]==0x80000300);
+    }
+    // An enabled transport on the last TC HDMI peer cannot be retired
+    // by the TMDS sequence. Do not even start parking earlier peers.
+    for(unsigned panel:{0U,1U})for(unsigned count:{2U,3U})for(bool enabled:{false,true}) {
+        IO io;auto w=setupPanel(io,panel,count,true);
+        auto tp=0x60540+0x1000*(count-1);
+        io.regs[tp]=enabled?0x80000300U:0x300U;
+        auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        if(enabled)assert(r.status!=Display13Boot::Status::Complete && io.writes.empty());
+        else {
+            assert(r.status==Display13Boot::Status::Complete && r.after==1 && io.regs[tp]==0x300U);
+            adopt(io,panel,w);
+        }
+    }
+    // Firmware can start another AUX transaction after the link snapshot.
+    // The AUX engine belongs to the physical DDI, not the retiring pipe.
+    enum class Start {Idle, Walk, Drain, Clock, Owner};
+    struct Routed : IO {
+        Start start {};
+        void busy(Start at) {if(start==at)regs[0x64310]=1U<<31;}
+        uint64_t readPTE(uint32_t reg) {
+            if(pteReads==127)busy(Start::Walk);
+            return IO::readPTE(reg);
+        }
+        uint32_t read(uint32_t reg) {
+            if(reg==0x64300 && !regs[0x46038] && (regs[reg]&64))busy(Start::Owner);
+            return IO::read(reg);
+        }
+        void delay() {IO::delay();busy(Start::Drain);}
+        void write(uint32_t reg,uint32_t v) {
+            IO::write(reg,v);
+            if(reg==0x46038)busy(Start::Clock);
+        }
+    };
+    for(unsigned panel:{0U,1U})for(unsigned count:{2U,3U})
+    for(unsigned mode:{0U,4U,3U})for(auto start:{Start::Idle,Start::Walk,Start::Drain,Start::Clock,Start::Owner}) {
+        Routed io;io.start=start;
+        auto w=setupPanel(io,panel,count,true);
+        if(mode) {
+            w.hdmi&=~8U;w.ddc[3]=0;w.dp=8;
+            dp(io,count-1,3,4,true);io.regs[0x64300]|=64;
+            if(mode==3){w.typeC=8;io.regs[0x161500]=0x1d;}
+        }
+        const auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        if(start==Start::Idle) {
+            assert(r.status==Display13Boot::Status::Complete && r.after==1 && !(io.regs[0x64300]&64));
+            adopt(io,panel,w);
+        } else {
+            assert(io.regs[0x64310]>>31);
+            assert(r.status!=Display13Boot::Status::Complete && (io.regs[0x64300]&64));
+            if(start==Start::Walk)assert(io.writes.empty());
+            for(auto x:io.writes)if(x.offset==0x64300)assert(x.value&64);
+        }
+    }
+    // Arm the current port on each possible read of its peer after PLL
+    // shutdown. Sweep the window instead of relying on a fixed read count.
+    struct PairIO : IO {
+        unsigned inject{},samples{};
+        bool triggered{},afterRelease{};
+        void write(uint32_t reg,uint32_t value) {
+            IO::write(reg,value);
+            if(afterRelease && reg==0x64400 && !(value&64)) {
+                regs[0x64410]=1U<<31;
+                triggered=true;
+            }
+        }
+        uint32_t read(uint32_t reg) {
+            if(reg==0x64610 && !regs[0x46040] && (regs[0x64400]&64) && ++samples==inject) {
+                regs[0x64410]=1U<<31;
+                triggered=true;
+            }
+            return IO::read(reg);
+        }
+    };
+    for(bool panel:{false,true})for(unsigned n=0;;++n) {
+        PairIO io;io.inject=n;io.afterRelease=!n;
+        const unsigned ports[]={1,4,6};
+        auto w=multiGOP(io,ports,3,1U<<6);
+        if(panel)w.panel=1;
+        auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        if(io.afterRelease) {
+            assert(io.triggered && r.status==Display13Boot::Status::Complete && r.after==1);
+            continue;
+        }
+        if(!io.triggered) {
+            assert(r.status==Display13Boot::Status::Complete && r.after==1);
+            break;
+        }
+        assert(r.status!=Display13Boot::Status::Complete && (io.regs[0x64400]&64));
+        for(auto x:io.writes)if(x.offset==0x64400)assert(x.value&64);
+    }
+    // Exercise both sides of the first write. Port 3 is wired but not
+    // driving a GOP. Its ownership is released only after HDMI stops.
+    struct PanelIO : IO {
+        bool lateAUX{};
+        uint64_t readPTE(uint32_t reg) {
+            if(lateAUX && pteReads==128)regs[0x64310]=0x80000000;
+            return IO::readPTE(reg);
+        }
+    };
+    enum class Condition {Idle, MissingRequest, ExtraWell, BusyAUX, LivePLL, LateAUX, Drift};
+    for(unsigned panel:{0U,1U})for(auto state:{Condition::Idle,Condition::MissingRequest,
+        Condition::ExtraWell,Condition::BusyAUX,Condition::LivePLL,Condition::LateAUX,Condition::Drift}) {
+        PanelIO io;auto w=setupPanel(io,panel,2);
+        io.lateAUX=state==Condition::LateAUX;
+        io.regs[0x64300]=0xC0;io.regs[0x161500]=0xC;
+        io.regs[0x45444]|=3U<<6;
+        if(state==Condition::MissingRequest)io.regs[0x45404]&=~2U;
+        if(state==Condition::ExtraWell)io.regs[0x45404]|=1U<<16;
+        if(state==Condition::BusyAUX)io.regs[0x64310]=0x80000000;
+        if(state==Condition::LivePLL)io.regs[0x46038]=0xCC000000;
+        auto result=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        if(state!=Condition::Idle && state!=Condition::Drift) {
+            assert(result.status!=Display13Boot::Status::Complete && io.writes.empty());
+            continue;
+        }
+        assert(result.status==Display13Boot::Status::Complete && result.after==1 && !io.writes.empty());
+        for(auto x:io.writes)assert(x.offset!=0x64300 && x.offset!=Display13TC::Clock::Gate);
+        const auto parked=io.writes.size();
+        if(state==Condition::Drift)io.regs[0x64310]=0x80000000;
+        auto unused=Display13Boot::releaseUnusedTC(io,AlderLakeN::readDisplay(io,true),true,w);
+        if(state==Condition::Drift) {
+            assert(unused.status!=Display13Boot::Status::Complete && io.writes.size()==parked);
+            continue;
+        }
+        assert(unused.status==Display13Boot::Status::Complete && unused.cleared==8 && io.regs[0x64300]==0x80);
+        adopt(io,panel,w);
+    }
+    for(unsigned panel:{0U,1U})for(unsigned fault=0;fault<18;++fault) {
+        IO io;auto w=setupPanel(io,panel,3);
+        const auto pll=1-panel;
+        if(fault>=15)io.regs[0x45444]&=~((fault==15?3U:fault==16?1U:2U)<<(2*panel));
+        if(fault==1)io.regs[0xC7200]|=1U<<28;
+        if(fault==2)io.badPTE=0x800008;
+        if(fault==3)io.regs[0x62400]=0xffffffff;
+        if(fault==4)io.changeRegister=0xC8254;
+        if(fault==5)io.regs[0x60404]=8; // No independent sync proof.
+        if(fault==6)io.regs[0x62400]=io.regs[0x61400];
+        if(fault==7)io.regs[0x72780]=0x80000000;
+        if(fault==11)io.regs[0x164280]|=1U<<(10+panel);
+        if(fault==12)io.regs[0x46010+4*pll]&=~(1U<<30);
+        if(fault==13)io.changeRegister=0x46010+4*pll;
+        if(fault==14)io.changeRegister=0x164284+8*pll;
+        if(fault>=8 && fault<=10) {
+            w.typeC=8;if(fault!=10)io.regs[0x161500]=0x1d;
+            if(fault==9)io.regs[0x64300]&=~64U;
+        }
+        const auto before=io.regs;
+        auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        // Fault 10 has a legacy TCSS mode on DP Alt wiring. The normal
+        // probe cannot reconnect it as Mode 4. Refuse before any stop.
+        if(!fault || fault==8 || fault==17) {
+            assert(r.status==Display13Boot::Status::Complete && r.after==1 && io.pteReads==memory.bytes/4096);
+            for(auto reg:{0x60400U,0x60540U,0x64000U+panel*256,0x46140U,0x70180U,0xC7204U})
+                assert(io.regs.at(reg)==before.at(reg));
+            for(auto write:io.writes)assert(write.offset<0xC7200 || write.offset>0xC8258);
+            adopt(io,panel,w);
+        } else if(fault==4 || fault==13 || fault==14)assert(r.status==Display13Boot::Status::PeerChanged && io.writes.size()==2);
+        else assert(r.status!=Display13Boot::Status::Complete && io.writes.empty());
+    }
+    // A panel on a secondary pipe must not reach external teardown,
+    // even when its transport bits also describe ordinary SST.
+    for(unsigned last:{1U,2U}) {
+        IO io;const unsigned outputs[]={1,last==1?0U:3U,0};
+        auto w=multiGOP(io,outputs,last+1,0);w.panel=1;w.hdmi&=~1U;w.ddc[0]=0;
+        dp(io,last,0,4,true);
+        auto r=normalize(io,AlderLakeN::readDisplay(io,true),true,w,memory);
+        assert(r.status==Display13Boot::Status::Topology && io.writes.empty());
+    }
+}
 int main() {
+    panelAndExternalGOP();
     dsiMirror();
     // Repeated normalizations must reset old witnesses and read a fresh final
     // snapshot. Aliasing that storage with the live input must fail before IO.

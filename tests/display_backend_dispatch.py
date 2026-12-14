@@ -84,6 +84,7 @@ void certificates() {
   const bool renderRequested=RENDER_REQUEST;
   const bool renderReady=renderRequested && (RENDER);
   const bool memoryReady=MEMORY;
+  const auto memoryAvailable=[&]{return memoryReady;};
   const bool display13BootReady=DISPLAY;
   const bool adlnNativeReady=COMBINED;
   // Display needs every memory prerequisite, independently of GT or noaccel.

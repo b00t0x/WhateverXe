@@ -96,14 +96,29 @@ void snapshotLifetime(){
 // Production capture -> owner cache -> wiring/PPS/PWM consumers. MMIO is
 // modeled; these checks do not establish that a firmware provides mailbox 5.
 void automaticPanel(){
- for(unsigned id:{0x9a498086U,0x46808086U,0xa7808086U,0x46a68086U,0xa7a88086U,0x46d18086U})for(bool external:{false,true})for(bool pointers:{false,true}) {
-  PanelFixture::Input f(pointers,true);opregion=f.op;externalVBT=f.vbt;
+ for(unsigned id:{0x9a498086U,0x46808086U,0xa7808086U,0x46a68086U,0xa7a88086U,0x46d18086U})for(bool external:{false,true})for(bool pointers:{false,true})
+ for(bool unmatched:{false,true}) {
+  PanelFixture::Input f(pointers,true);
+  if(unmatched){f.op[0x1c0c]^=1;f.edidChecksum();}
+  opregion=f.op;externalVBT=f.vbt;
   if(external){opregion[23]=2;PanelFixture::w32(opregion,0x58,0x14);PanelFixture::w32(opregion,0x3ba,0x200000);PanelFixture::w32(opregion,0x3c2,externalVBT.size());memset(opregion.data()+0x400,0,externalVBT.size());}
   XE x;IOPCIDevice pci;pci.asls=0x100000;x.xeProfile=XELP::identify(id,12);
-  x.xelpReadFirmware(&pci);assert(x.firmwarePorts.panel.type==9 && x.firmwarePorts.panel.valid);
+  x.xelpReadFirmware(&pci);
+  const bool display12=id==0x9a498086U || id==0x46808086U || id==0xa7808086U;
+  const bool inferred=unmatched && !display12;
+  assert(x.firmwarePorts.panel.valid==(!unmatched || inferred));
+  assert(x.firmwarePorts.panel.inferred==inferred);
+  if(!unmatched || inferred)assert(x.firmwarePorts.panel.type==(unmatched?0U:9U));
   // Reclaim both source mappings before consuming the copied facts.
   opregion.assign(8192,0);externalVBT.clear();pci.asls=0;x.xelpReadFirmware(&pci);
   const auto &v=x.firmwarePorts;assert(pci.reads==1);
+  if(unmatched && display12) {
+   assert(!v.panel.valid && !XELP::PanelPower::nativePPS0(v,x.xeProfile.family));
+   if(id==0x9a498086U)assert(v.hdmi(3).hdmi==2 && !TGLComboDP::fromFirmware(v,2));
+   else {const auto w=AlderLakeS::Wiring::fromFirmware(v);assert(!w.panel && w.hdmi==8);}
+   IOPCIDevice foreign;foreign.id=2;x.xelpReadFirmware(&foreign);assert(!x.firmwarePorts.panel.valid);
+   continue;
+  }
   const auto adapter=XELP::displayAdapter(x.xeProfile.family);
   if(adapter==XELP::DisplayAdapter::TGL) {
    assert(v.hdmi(3).hdmi==2 && XELP::PanelPower::nativePPS0(v,x.xeProfile.family));
@@ -115,10 +130,11 @@ void automaticPanel(){
    assert(wiring.panel==1 && wiring.hdmi==2);
   }
   const uint32_t native[5]={};auto timing=XELP::PanelPower::select(v.panel,native,0,0,0);
-  assert(timing.valid && timing.fields[0]==911 && timing.fields[2]==910 && timing.fields[4]==2);
+  assert(timing.valid && timing.fields[0]==(unmatched?11U:911U) &&
+         timing.fields[2]==(unmatched?10U:910U) && timing.fields[4]==2);
   struct IO {uint32_t read(uint32_t r){return r==0xc2014?256:0;}} io;
-  Display13Panel::State panel;assert(panel.capture(io,v.panel) && panel.pwm.period==114833);
-  uint32_t duty=0;assert(panel.pwm.duty(32768,duty) && duty==57417);
+  Display13Panel::State panel;assert(panel.capture(io,v.panel) && panel.pwm.period==(unmatched?120000U:114833U));
+  uint32_t duty=0;assert(panel.pwm.duty(32768,duty) && duty==(unmatched?60000U:57417U));
   IOPCIDevice foreign;foreign.id=2;x.xelpReadFirmware(&foreign);assert(!x.firmwarePorts.panel.valid);
  }
 }
@@ -149,7 +165,7 @@ with tempfile.TemporaryDirectory(prefix='firmware-readout-') as d:
  p=Path(d);(p/'test.cpp').write_text(code)
  subprocess.run(['clang++','-std=c++17','-O1','-fsanitize=address,undefined','-I'+str(r/'WhateverXe'),'-I'+str(r/'tests'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test'),*sys.argv[1:]],check=True)
- for name,before,after in [('lost-snapshot','if(owner && firmwareOwnerID==owner','if(false && firmwareOwnerID==owner'),
+ for name,before,after in [('lost-snapshot','if(sameOwner && firmwarePorts.valid())','if(false && firmwarePorts.valid())'),
                            ('foreign-owner','firmwareOwnerID==owner','true'),
                            ('lost-edid','profile.family,identity','profile.family,nullptr')]:
   assert before in code

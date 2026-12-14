@@ -8,7 +8,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 s = (root / 'WhateverXe/kern_xe.cpp').read_text()
 state = s[s.index('enum TGLBootPhase'):s.index('\n}\n',s.index('void endTGLBootMode'))+2]
-decision = s[s.index('bool XE::selectTGLBootDepth'):s.index('// hwSetMode copies CRTCParams')]
+decision = s[s.index('bool XE::keepTGLBootLink'):s.index('// hwSetMode copies CRTCParams')]
 fixture = (root/'tests/tgl_boot_depth_fixture.cpp').read_text()
 with tempfile.TemporaryDirectory() as d:
     path = Path(d)

@@ -7,8 +7,13 @@
 #include <stdint.h>
 namespace XELPVideoIRQ {
 constexpr uint32_t Selector=0x190074,Identity=0x190064,Valid=1U<<31;
-constexpr uint32_t Bank=0x19001c,Owned=5U|(1U<<31);
-constexpr uint32_t bits[3]={1,4,1U<<31};
+constexpr uint32_t Bank=0x19001c;
+constexpr uint64_t IdentityPollTimeoutNS=100000;
+// Slot order follows the fixed donor's event columns. Bank 1 selector bits
+// and identity class/instance fields use separate hardware encodings.
+enum EngineSlot : int { VCS0Slot, VCS2Slot, VECS0Slot };
+constexpr uint32_t selectorBits[]={1U<<0,1U<<2,1U<<31};
+constexpr uint32_t Owned=selectorBits[VCS0Slot]|selectorBits[VCS2Slot]|selectorBits[VECS0Slot];
 constexpr uint32_t masks[3]={0x1900a8,0x1900ac,0x1900d0};
 struct State {
     uint32_t pending {},saved[3] {},delayMS {1},present {Owned};
@@ -17,8 +22,8 @@ struct State {
 };
 inline int slot(uint32_t identity) {
     const auto cls=(identity>>16)&7,instance=(identity>>20)&63;
-    return cls==1 && instance==0 ? 0 : cls==1 && instance==2 ? 1 :
-        cls==2 && instance==0 ? 2 : -1;
+    return cls==1 && instance==0 ? VCS0Slot : cls==1 && instance==2 ? VCS2Slot :
+        cls==2 && instance==0 ? VECS0Slot : -1;
 }
 inline void dispatch(unsigned n,uint32_t identity,uint64_t &events) {
     if(identity&1)events|=1ULL<<(3+n);
@@ -36,48 +41,48 @@ template<class IO> void service(IO &io,State &s,uint32_t snapshot,uint64_t &even
     const auto old=s.pending;
     if(retry) {
         ++s.retries;
-        for(unsigned n=0;n<3;++n)if(old&bits[n])
+        for(unsigned n=0;n<3;++n)if(old&selectorBits[n])
             io.write(masks[n],(io.read(masks[n])&0xffff0000U)|s.saved[n]);
     }
     uint32_t todo=(snapshot&Owned)|old,completed=0;
     if(!retry)todo&=~old; // The timer owns quarantined selectors.
     for(unsigned n=0;n<3;++n) {
-        if(!(todo&bits[n]) || (completed&bits[n]))continue;
-        const auto start=io.now();
+        if(!(todo&selectorBits[n]) || (completed&selectorBits[n]))continue;
+        const auto startNS=io.nowNS();
         unsigned reads=0,identities=0;
         bool matched=false;
         while(reads<4096 && identities<4) {
-            io.write(Selector,bits[n]);
+            io.write(Selector,selectorBits[n]);
             uint32_t identity=0;
             do {
                 identity=io.read(Identity);++reads;
-            } while(!(identity&Valid) && reads<4096 && io.now()-start<100000);
-            s.lastIdentity=identity;s.lastSelector=bits[n];
+            } while(!(identity&Valid) && reads<4096 && io.nowNS()-startNS<IdentityPollTimeoutNS);
+            s.lastIdentity=identity;s.lastSelector=selectorBits[n];
             if(!(identity&Valid)) {++s.timeouts;break;}
             io.write(Identity,Valid);++identities;
             int actual=slot(identity);
-            if(actual>=0 && !(s.present&bits[actual]))actual=-1;
+            if(actual>=0 && !(s.present&selectorBits[actual]))actual=-1;
             if(actual>=0) {
                 // A late/stale peer identity still belongs to its actual
                 // consumer. Never reinterpret it as the selected engine.
                 dispatch(actual,identity,events);
-                completed|=bits[actual];
-                if(s.pending&bits[actual]) {
+                completed|=selectorBits[actual];
+                if(s.pending&selectorBits[actual]) {
                     io.write(masks[actual],(io.read(masks[actual])&0xffff0000U)|s.saved[actual]);
-                    s.pending&=~bits[actual];++s.resolved;
+                    s.pending&=~selectorBits[actual];++s.resolved;
                 }
             } else ++s.unknown;
             if(actual==int(n)) {matched=true;break;}
             ++s.foreign;
-            if(io.now()-start>=100000)break;
+            if(io.nowNS()-startNS>=IdentityPollTimeoutNS)break;
         }
-        if(!matched && !(completed&bits[n])) {
-            if(!(s.pending&bits[n]))s.saved[n]=io.read(masks[n])&0xffff;
-            s.pending|=bits[n];
+        if(!matched && !(completed&selectorBits[n])) {
+            if(!(s.pending&selectorBits[n]))s.saved[n]=io.read(masks[n])&0xffff;
+            s.pending|=selectorBits[n];
         }
     }
     // Reapply quarantine after peer handling, before the parent bank unlock.
-    for(unsigned n=0;n<3;++n)if(s.pending&bits[n])
+    for(unsigned n=0;n<3;++n)if(s.pending&selectorBits[n])
         io.write(masks[n],io.read(masks[n])|0xffffU);
     // The bank read locks its snapshot. Always release that snapshot, including
     // faults, AFTER taking responsibility for every unresolved owned selector.
@@ -85,7 +90,7 @@ template<class IO> void service(IO &io,State &s,uint32_t snapshot,uint64_t &even
     s.delayMS=s.pending ? (retry && s.delayMS<100 ? (s.delayMS<50?s.delayMS*2:100) : s.delayMS) : 1;
 }
 inline void retire(State &s) {
-    for(auto bit:bits)if(s.pending&bit)++s.retired;
+    for(auto bit:selectorBits)if(s.pending&bit)++s.retired;
     s.pending=0;s.delayMS=1;
 }
 }

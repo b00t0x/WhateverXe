@@ -17,7 +17,10 @@ LIMITS = {
     '_ZN2XE13processKernelER13KernelPatcherP10DeviceInfo': 2048,
     '_ZN2XE13adlnBootstrapEP11IOPCIDevice': 5120,
     '_ZN2XE11processKextER13KernelPatchermym': 256,
-    '_ZN2XE21processTGLAcceleratorER13KernelPatchermym': 6144,
+    # The entry keeps its preparation results on the stack across the tail
+    # installer. Their combined budget stays below the old 6144-byte frame.
+    '_ZN2XE21processTGLAcceleratorER13KernelPatchermym': 256,
+    '_ZN2XE20finishTGLAcceleratorER13KernelPatchermymRKNS_25TGLAcceleratorPreparationE': 5120,
     '_ZN2XE15processKextFullER13KernelPatchermym': 6144,
     '_ZL22tglStartOrderSerializePvS_P11OSSerialize': 3328,
     '_ZN2XE20display13WMArmUpdateEP9IOService': 2816, # Existing body behind the DSI entry guard.
@@ -43,6 +46,8 @@ REQUIRED = {
     '_ZN2XE13adlnBootstrapEP11IOPCIDevice',
     '_ZN2XE11processKextER13KernelPatchermym',
     '_ZN2XE21processTGLAcceleratorER13KernelPatchermym',
+    '_ZN2XE21prepareTGLAcceleratorER13KernelPatchermymRNS_25TGLAcceleratorPreparationE',
+    '_ZN2XE20finishTGLAcceleratorER13KernelPatchermymRKNS_25TGLAcceleratorPreparationE',
 }
 
 

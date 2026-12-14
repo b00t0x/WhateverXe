@@ -64,13 +64,13 @@ void IODelay(unsigned){assert(false && "preserved DSI handoff must not poll or r
 #define OSDynamicCast(T,p) dynamic_cast<T*>(p)
 struct XE {
  OSData *dsiFirmware=nullptr;Profile dsiProfile;Boot dsiBoot;bool display13BootReady=true;uint32_t dsi60HzClockKHz=0;
- XELPMemory::Layout xelpMemory;Display13OutputWiring adlnOutputWiring;
+ XELPMemory::Layout xelpMemory;Display13OutputWiring adlnOutputWiring;Display13BootSelection display13Selection;
  bool xelpDisplay13Device(IOPCIDevice *){return deviceOK;}
  bool xelpMemoryMatches(IOPCIDevice *){return memoryOK;}
  void auditDSIBoot(IOPCIDevice *,volatile const uint8_t *,uint64_t,const AlderLakeN::DisplayReadout &,bool);
  bool prepareDSIFirmware(IOService *);
  bool display13PortReady(unsigned,bool){assert(false);return false;}
- unsigned display13PreparedDDI=UINT32_MAX;
+ unsigned display13PreparedDDI=UINT32_MAX,display13AltDDI=UINT32_MAX;
  bool prepareDisplay13BootScanout(IOPCIDevice *);
 };
 FUNCTIONS

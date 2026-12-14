@@ -21,8 +21,9 @@ void XE::captureFirmware(IOPCIDevice *pci,const XELP::Profile &profile) {
     // a borrowed DeviceInfo pointer. Never replace a valid early snapshot with
     // a later missing/reclaimed OpRegion, or reuse it for a different device.
     const auto owner=pci->getRegistryEntryID();
-    if(owner && firmwareOwnerID==owner && firmwareFamily==profile.family && firmwarePorts.valid())return;
-    firmwarePorts={};firmwareOwnerID=0;
+    const bool sameOwner=owner && firmwareOwnerID==owner && firmwareFamily==profile.family;
+    if(sameOwner && firmwarePorts.valid())return;
+    XELP::VBT::Ports snapshot;
     const uint32_t asls=pci->configRead32(0xFC);
     uint32_t source=0;
     if(asls && asls<=0xFFFFE000U) {
@@ -41,24 +42,33 @@ void XE::captureFirmware(IOPCIDevice *pci,const XELP::Profile &profile) {
                     auto vbtMap=vbtMemory ? vbtMemory->map(kIOMapReadOnly) : nullptr;
                     if(vbtMap && vbtMap->getVirtualAddress() && vbtMap->getLength()>=region.bytes) {
                         const auto data=reinterpret_cast<const void *>(vbtMap->getVirtualAddress());
-                        firmwarePorts=XELP::VBT::parse(data,region.bytes,profile.family,identity);
-                        if(firmwarePorts.valid()){source=2;publishBytes(pci,"TGLVBT",data,firmwarePorts.bytes);}
+                        snapshot=XELP::VBT::parse(data,region.bytes,profile.family,identity);
+                        if(snapshot.valid()){source=2;publishBytes(pci,"TGLVBT",data,snapshot.bytes);}
+                        else if(snapshot.status==XELP::VBT::Status::Conflict)source=2;
                     }
                     if(vbtMap)vbtMap->release();
                     if(vbtMemory)vbtMemory->release();
                 }
-                if(!firmwarePorts.valid()) {
+                if(!snapshot.valid()) {
                     const auto embedded=XELP::VBT::parse(bytes+0x400,region.inlineBytes,profile.family,identity);
                     if(embedded.valid()) {
-                        firmwarePorts=embedded;source=1;
-                        publishBytes(pci,"TGLVBT",bytes+0x400,firmwarePorts.bytes);
-                    } else if(firmwarePorts.status==XELP::VBT::Status::Missing)firmwarePorts=embedded;
+                        snapshot=embedded;source=1;
+                        publishBytes(pci,"TGLVBT",bytes+0x400,snapshot.bytes);
+                    } else if(!source && embedded.status==XELP::VBT::Status::Conflict) {
+                        snapshot=embedded;source=1;
+                    } else if(snapshot.status==XELP::VBT::Status::Missing)snapshot=embedded;
                 }
             }
         }
         if(mapping)mapping->release();
         if(memory)memory->release();
     }
+    // A partial snapshot can retain a proven local AUX route while the same
+    // owner's OpRegion is unavailable. A later complete or conflicting
+    // connector table still supersedes it.
+    if(!source && sameOwner && firmwarePorts.isolatedTGLPanelAUX)return;
+    firmwarePorts=snapshot;
+    firmwareOwnerID=0;
     const auto hdmi=firmwarePorts.hdmi(3); // physical Combo A/B on both admitted families
     uint32_t summary[]={1,static_cast<uint32_t>(firmwarePorts.status),source,firmwarePorts.version,
         firmwarePorts.present,firmwarePorts.unmapped,firmwarePorts.ambiguous,hdmi.valid,hdmi.hdmi,
@@ -69,7 +79,9 @@ void XE::captureFirmware(IOPCIDevice *pci,const XELP::Profile &profile) {
     const auto &panel=firmwarePorts.panel;
     uint32_t panelFacts[]={panel.valid,panel.type,panel.ddi,panel.lowSwing,panel.hobl};
     pci->setProperty("WhateverXeFirmwarePanel",panelFacts,sizeof(panelFacts));
-    if(firmwarePorts.valid()){firmwareOwnerID=owner;firmwareFamily=profile.family;}
+    if(firmwarePorts.valid() || firmwarePorts.isolatedTGLPanelAUX) {
+        firmwareOwnerID=owner;firmwareFamily=profile.family;
+    }
     if(checkKernelArgument("-wex-dsi-audit")) {
         // Synchronous audit of the existing copied firmware property. Never
         // retain borrowed sequence pointers, acquire power, or authorize IO.

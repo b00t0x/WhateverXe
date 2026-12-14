@@ -5,6 +5,8 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,7 +18,7 @@ import test as runner
 
 class RunnerContract(unittest.TestCase):
     def args(self):
-        return argparse.Namespace(donor=None,accelerator=None,ioaccel=None,kernels={},host=[],hde_source=None,ccs_records=None,outer_source=None,linux_tables=None,pcode_donor=None)
+        return argparse.Namespace(donor=None,accelerator=None,ioaccel=None,kernels={},host=[],hde_source=None,ccs_records=None,outer_source=None,linux_tables=None,pcode_donor=None,wex_release=None)
 
     def test_every_registered_script_exists_and_names_are_unique(self):
         jobs = runner.make_jobs(self.args(),ROOT,Path('unused'))
@@ -77,6 +79,66 @@ class RunnerContract(unittest.TestCase):
                 ('compile',[sys.executable,'-c','pass']),
                 ('execute',[sys.executable,'-c','raise SystemExit(9)'])]),Path(tmp))
             self.assertEqual(result['failed_stage'],'execute')
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'requires Apple Clang')
+    def test_production_comparison_observes_the_compiled_input(self):
+        if subprocess.run(['xcrun', '--find', 'clang++'], capture_output=True).returncode:
+            self.skipTest('Apple Clang toolchain unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            unit = ROOT/'AppleIntelTGLCompat/AppleIntelTGLCompat.cpp'
+            headers = directory/'test-headers'
+            headers.mkdir()
+            (headers/'wex_production_selection_probe.hpp').write_text('#define TEST_ROUTE 29\n')
+            source = directory/'control.cpp'
+            source.write_text('''
+#if __has_include(<wex_production_selection_probe.hpp>)
+#include <wex_production_selection_probe.hpp>
+#endif
+namespace Probe {
+int entry() {
+#ifdef DISABLE_ROUTE
+    return 0;
+#elif defined(TEST_ROUTE)
+    return TEST_ROUTE;
+#else
+    return 17;
+#endif
+}
+int consumer() { return entry(); }
+}
+''')
+            fixture = directory/'fixture.cpp'
+            fixture.write_text('int main() { return 0; }\n')
+            wrong_source = directory/'unobserved.cpp'
+            wrong_source.write_text(source.read_text())
+            for name, selected_source, flags, environment, expected in [
+                ('match', source, [], '', 'matched'),
+                ('difference', source, ['-DDISABLE_ROUTE'], '', 'different'),
+                ('inherited-cpath', source, [], f'os.environ["CPATH"] = {str(headers)!r}', 'different'),
+                ('explicit-cpath', source, [], f'env = dict(os.environ, CPATH={str(headers)!r})', 'different'),
+                ('insufficient', wrong_source, [], '', 'insufficient'),
+            ]:
+                with self.subTest(name=name):
+                    command = ['xcrun', 'clang++', *flags, source.name, fixture.name, '-o', name+'-exe']
+                    script = directory/(name+'.py')
+                    script.write_text(f'import os\nimport subprocess\nenv = None\n{environment}\n'
+                                      f'os.chdir({str(directory.parent)!r})\n'
+                                      f'subprocess.run({command!r}, cwd={directory.name!r}, env=env, check=True)\n')
+                    job = runner.Job(name, 'cpu', [('script', [sys.executable, str(script)])])
+                    production = (unit, selected_source.resolve(), ['Probe::entry', 'Probe::consumer'])
+                    _, result = runner.run_job(job, directory, production)
+                    report = result['production_selection']
+                    self.assertEqual(report['status'], expected)
+                    self.assertEqual(result['status'], 'passed' if expected == 'matched' else 'failed')
+                    if expected == 'different':
+                        self.assertFalse((directory/(name+'-exe')).exists())
+                        self.assertEqual(report['comparisons'][0]['functions'],
+                                         {'Probe::entry': 'different', 'Probe::consumer': 'matched'})
+                    if environment:
+                        log = (directory/name/'test.log').read_text()
+                        self.assertRegex(log, r'(?m)^-\s+return 17;$')
+                        self.assertRegex(log, r'(?m)^\+\s+return 29;$')
 
     def test_existing_output_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as tmp:

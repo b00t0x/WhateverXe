@@ -9,12 +9,13 @@ using namespace Display13Power;
 struct IO {
     std::map<uint32_t,uint32_t> regs {{0x45404,0xFC0F},{0x45454,0xC},{0x45444,0},{0x42000,0x8E380000}};
     std::vector<std::pair<uint32_t,uint32_t>> writes;
-    bool failAUX {};
+    bool failAUX {}, rejectDDI {};
     uint32_t failAUXState {}, failDDIState {};
     bool readable(uint32_t r) { return regs.count(r); }
     uint32_t read(uint32_t r) { return regs.at(r); }
     void write(uint32_t r,uint32_t value) {
         assert(r==0x45404 || r==0x45454 || r==0x45444); writes.emplace_back(r,value);
+        if(r==DDI && rejectDDI)return;
         const uint32_t states = r==0x45404 ? 0x5405 : 21;
         const uint32_t requests = r==0x45404 ? 0xA80A : 42;
         regs[r]=(value&~states)|((value&requests)>>1);
@@ -132,6 +133,46 @@ int main() {
     { IO io; NativeBridge b; io.regs[0x45454]=8;
       auto r=b.begin(io); assert(r.status==Status::StateTimeout && b.state.faulted && !b.begun &&
           b.pgLease[0].owner && b.pgRefs[0]==1 && !b.ddiLease[1].owner && !b.ddiRefs[1] && io.writes.empty()); }
+    for(unsigned d=3;d<=6;++d) {
+      IO io;NativeBridge b;io.regs[DDI]=2U<<(2*d); // borrowed request, no DDI ACK
+      assert(b.begin(io,d,1U<<d).status==Status::StateTimeout);
+      assert(b.state.faulted && b.bootPGProtected && b.pgRefs[0]==1 && b.pgLease[0].owner);
+      assert(!b.bootDDIProtected && !b.ddiLease[d].owner && !b.nativeDDIRefs(d) && io.writes.empty());
+    }
+    // The workloop supplies the transfer decision (display13_alt_boot).
+    // Here a second raw lease shares the well independently of native refs.
+    enum Transfer {Borrowed, Shared, Stuck, Suspended, GenericPut};
+    for(unsigned d=3;d<=6;++d)for(auto which:{Borrowed,Shared,Stuck,Suspended,GenericPut}) {
+        IO io;NativeBridge b;const auto pair=3U<<(2*d),req=2U<<(2*d);
+        io.regs[DDI]=pair|3;io.regs[AUX]=pair|3;
+        assert(ok(b.begin(io,d,(1U<<d)|1)) && ok(b.adoptBootPath(1,0,d)));
+        assert(!b.bootLinkRequest && io.writes.empty());
+        b.bootLinkRequest=which!=Borrowed;
+        const auto domain=ddiDomain(d);
+        Lease other;
+        if(which==Shared)assert(ok(acquire(io,b.state,other,domain)));
+        if(which==Stuck)io.rejectDDI=true;
+        if(which==Suspended){
+            assert(ok(b.suspend(io)) && io.writes.empty() && !b.bootLinkRequest);
+            assert(ok(restore(io,b.state,true)));
+        }
+        auto r=b.putDDI(io,d,which!=GenericPut);
+        if(which==Stuck){
+            assert(r.status==Status::ReleaseFailed && r.writes==1 && b.state.faulted);
+            assert(b.retainsDDI(d) && b.state.refs[11+2*(d-3)]==1 && (b.state.owned&domain));
+            assert(!ok(b.getDDI(io,d)) && io.regs[DDI]==(pair|3));
+        }else{
+            assert(ok(r) && !b.nativeDDIRefs(d) && !b.bootLinkRequest && io.writes.empty());
+            if(which==Shared){
+                assert(ok(release(io,b.state,other)) && io.writes.size()==1);
+                assert(io.writes[0].first==DDI && io.writes[0].second==((pair|3)&~req));
+            }else{
+                assert(ok(b.getDDI(io,d)) && ok(b.putDDI(io,d,true)));
+                assert(io.regs[DDI]==(pair|3) && io.writes.empty());
+            }
+        }
+        assert(io.regs[AUX]==(pair|3) && io.regs[Driver]==0xfc0f);
+    }
     // Native PowerWell object publication touches only the exact owner's
     // fields and reference arrays, preserving OSObject/vtable storage.
     { IO io; NativeBridge b;

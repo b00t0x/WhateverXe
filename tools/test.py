@@ -33,7 +33,7 @@ display13_cursor_resize dsi_presentation dsi_native_mode dsi_backing_adapter dsi
 dsi_path_disposal dsi_clock dsi_quiesce_adapter dsi_quiesce dsi_surface dsi_ggtt
 dsi_lifecycle_dispatch dsi_boot_adoption dsi_native_cache dsi_boot_probe dsi_resources
 dsi_boot_adapter dsi_port_adapter dsi_apple_adapter fatal_log_storage boot_stack_limits
-xelp_combo_clock_guard display13_tc_preparation display13_tc_disconnect display13_dbuf_setup
+xelp_combo_clock_guard display13_tc_preparation display13_alt_boot display13_tc_disconnect display13_dbuf_setup
 display13_retirement display13_trial_retirement display13_port_wait display13_agdc
 display13_boot_handoff display13_clock_runtime display13_training_frontend framebuffer_donor_runtime compat_bundle_version dsi_backlight_adapter
 dsi_restart dsi_panel dsi_command_adapter dsi_irq_live dsi_surface_adapter dsi_aperture_adapter
@@ -42,9 +42,9 @@ accelerator_resources display13_power_dispatch tgl_recovery test_runner_contract
 """.split()
 FAMILIES = {'BigSur':'bigsur', 'Monterey':'monterey', 'Ventura':'ventura',
             'Sonoma':'sonoma', 'Sequoia':'sequoia', 'Tahoe':'tahoe'}
-DONOR_TESTS = """dsi_aperture_adapter display13_boot_handoff tgl_aux_native tgl_boot_power tgl_disable_native display13_agdc display13_shutdown dsi_update_dispatch dsi_path_disposal
+DONOR_TESTS = """tgl_edp_training_rate dsi_aperture_adapter display13_boot_handoff tgl_aux_native tgl_boot_power tgl_disable_native display13_agdc display13_shutdown dsi_update_dispatch dsi_path_disposal
 dsi_surface dsi_native_cache dsi_native_mode dsi_boot_probe dsi_port_adapter
-dsi_apple_adapter dsi_apple_timing_native adls_ddi_power_native display13_tc_preparation
+dsi_apple_adapter dsi_apple_timing_native adls_ddi_power_native display13_tc_preparation display13_alt_boot
 display13_retirement display13_port_wait framebuffer_training_registration
 framebuffer_common tgl_hdmi_wiring framebuffer_donor_runtime display13_training_lease
 display13_tc_native display13_ddc tgl_power_fuses display13_aux display13_sst
@@ -95,9 +95,12 @@ def make_jobs(args, root, output):
     # Replays with additional evidence or a distinct original input. Their
     # dependencies are visible even when these modes cannot be selected yet.
     for name, requirements, values in [
+        ('tgl_combo_aux_firmware',('donor','wex_release'),[args.donor,'--product',args.wex_release]),
+        ('dp_channel_equalization',('donor','wex_release'),[args.donor,'--product',args.wex_release]),
         ('tgl_ccs_alignment',('accelerator','ccs_records'),[args.accelerator,args.ccs_records]),
         ('tgl_outer_flush',('accelerator',),[args.accelerator,args.outer_source or root/'WhateverXe/kern_xe.cpp']),
         ('tgl_dkl_signal',('donor','linux_tables'),[args.donor,'--linux-tables',args.linux_tables]),
+        ('display13_scanout',('donor','accelerator','wex_release'),[args.donor,args.accelerator,'--product',args.wex_release]),
         ('display13_boot_resource',('donor','accelerator'),[args.donor,args.accelerator]),
         ('tgl_pcode_edram',('pcode_donor',),[args.pcode_donor,'--audit-copy',output/'tgl_pcode_edram_native/audit-copy'])]:
         command = [sys.executable,str(root/'tests'/(('display13_boot_handoff' if name=='display13_boot_resource' else name)+'.py'))]+[str(v) for v in values if v is not None]
@@ -134,7 +137,7 @@ def missing_inputs(job, args):
     return [key for key in job.requires if not (args.kernels.get(key) if key in FAMILIES else getattr(args,key))]
 
 
-def run_job(job, output):
+def run_job(job, output, production=None):
     directory = output/job.name
     directory.mkdir()
     result = {'kind':job.kind,'requires':list(job.requires),'status':'passed','stages':[]}
@@ -142,10 +145,23 @@ def run_job(job, output):
     with (directory/'test.log').open('w') as log:
         for stage, command in job.steps:
             log.write('STAGE '+stage+'\n');log.flush()
+            verify = production and stage in {'compile', 'script'}
+            if verify:
+                unit, source, functions = production
+                options = [part for function in functions for part in ('--function', function)]
+                command = [sys.executable, str(ROOT/'tools/production_selection.py'), *options,
+                           str(directory), str(unit), str(source), stage, '--', *command]
             try:
                 rc = subprocess.run(command,stdout=log,stderr=log).returncode
             except OSError as error:
                 log.write(str(error)+'\n');rc = 127
+            if verify:
+                report = directory/'production-selection.json'
+                if report.is_file():
+                    result['production_selection'] = json.loads(report.read_text())
+                else:
+                    result['production_selection'] = {'status':'insufficient','detail':'No compiler comparison report'}
+                    rc = rc or 1
             result['stages'].append({'stage':stage,'returncode':rc})
             if rc:
                 result.update(status='failed',failed_stage=stage)
@@ -162,23 +178,39 @@ def main(argv=None):
     parser.add_argument('--kernel',action='append',default=[],metavar='FAMILY=PATH')
     parser.add_argument('--host',action='append',type=Path,default=[])
     parser.add_argument('--hde-source',type=Path)
-    for option in ['ccs-records','outer-source','linux-tables','pcode-donor']:
+    for option in ['ccs-records','outer-source','linux-tables','pcode-donor','wex-release']:
         parser.add_argument('--'+option,type=Path)
     parser.add_argument('--list',action='store_true',help='list every job and missing input, without running')
     parser.add_argument('--only',action='append',default=[],metavar='GLOB',help='select jobs; repeatable')
     parser.add_argument('--require',action='append',default=[],metavar='GLOB',help='also select these jobs and fail if inputs are absent')
+    parser.add_argument('--verify-production',type=Path,metavar='TU',help='compare the selected tests with the RELEASE compile of this repository-relative translation unit')
+    parser.add_argument('--production-function',action='append',default=[],metavar='FUNCTION',help='fully qualified function to compare; repeatable')
+    parser.add_argument('--production-source',type=Path,metavar='PATH',help='alternate translation unit file observed in the test and supplied to both compilers')
     parser.add_argument('--output',type=Path,help='new output directory; existing directories are never reused')
     parser.add_argument('--jobs',type=int,default=4)
     args = parser.parse_args(argv)
     if args.jobs < 1:
         parser.error('--jobs must be positive')
+    production = None
+    if args.verify_production:
+        unit = args.verify_production
+        if not args.only or not args.production_function:
+            parser.error('--verify-production requires --only and at least one --production-function')
+        if unit.is_absolute() or '..' in unit.parts or not (ROOT/unit).is_file():
+            parser.error('--verify-production requires a repository-relative translation unit')
+        source = args.production_source or ROOT/unit
+        if not source.is_file():
+            parser.error('--production-source requires a file')
+        production = (ROOT/unit, source.resolve(), list(dict.fromkeys(args.production_function)))
+    elif args.production_function or args.production_source:
+        parser.error('--production-function and --production-source require --verify-production')
     args.kernels = {}
     for value in args.kernel:
         family, separator, path = value.partition('=')
         if not separator or family not in FAMILIES or family in args.kernels or not Path(path).is_file():
             parser.error('expected unique supported FAMILY=existing-kernel path')
         args.kernels[family] = Path(path).resolve()
-    for key in ['donor','accelerator','ioaccel','hde_source','ccs_records','outer_source','linux_tables','pcode_donor']:
+    for key in ['donor','accelerator','ioaccel','hde_source','ccs_records','outer_source','linux_tables','pcode_donor','wex_release']:
         value = getattr(args,key)
         if value:
             if not value.is_file():parser.error('--'+key.replace('_','-')+' requires a file')
@@ -213,7 +245,7 @@ def main(argv=None):
         else:
             runnable.append(job)
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        results.update(pool.map(lambda job:run_job(job,output),runnable))
+        results.update(pool.map(lambda job:run_job(job,output,production),runnable))
     failed = [name for name,result in results.items() if result['status']=='failed']
     skipped = {name:result['missing'] for name,result in results.items() if result['status']=='skipped'}
     summary = {'passed':sum(r['status']=='passed' for r in results.values()),'failed':failed,

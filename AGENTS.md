@@ -1,8 +1,12 @@
 # WhateverXe
 
 This repository owns WhateverXe, AppleIntelTGLCompat, their shared contracts and
-standalone CPU tests. Preserve exact driver and physical identity guards. Keep
-refactoring separate from adding support for new hardware.
+standalone CPU tests. When adding or changing a guard, identify what must match. Check
+the exact file identity for a pinned donor and the actual resource and owner
+for a hardware access. At a loaded instruction site, verify the instructions
+and ABI the operation requires. If it depends on a specific callee, admit
+relocations that resolve to that callee and reject a different or unverifiable
+target. Keep refactoring separate from adding support for new hardware.
 
 ## Next-release development
 
@@ -52,6 +56,52 @@ when their work informed a change.
 
 Before implementation or test changes, read and apply the
 [contract maintenance rules](tests/README.md#maintaining-test-contracts).
+
+**Plan the comparison.** Separate the reported observation, proposed cause
+and intended result. Record the baseline, existing uses to preserve and
+observations that would change the decision. When explanations imply
+different fixes, choose a comparison that distinguishes them. Reuse earlier
+measurements and check relevant reports and callers before assigning the
+fault to a particular configuration.
+Trace the affected consumer result to the production decision. Clarify units,
+numbering or ownership on the changed path wherever ambiguity could lead a
+later change to alter the wrong behavior.
+Before adding a dependency or failure condition at a shared entry, identify
+which operation needs it. If another caller or use of the same entry worked
+without that operation, use it to check the old path, including side effects
+from loading the dependency.
+
+**Investigate and confirm the fix during implementation.** Keep trials on
+the task branch. Use focused reproductions, working controls and direct
+regression checks. Use diagnostic builds and real hardware as needed to
+distinguish causes and confirm the fix. Once the normal candidate commit,
+artifacts and supporting evidence are fixed, run the full applicable
+automated suite.
+
+**Review the fixed candidate.** Before broader hardware regression, conduct
+one independent technical review in a fresh desktop session with no inherited
+conversation history. Skip any separate pre-handoff review. Give the reviewer
+the goal, acceptance criteria, base, candidate, replay inputs and instructions.
+Have them choose and run their own counterexamples. Keep the checks and
+results auditable in the desktop session. Record who found each issue,
+how to reproduce it and what remains open.
+
+For corrections, reproduce the finding and verify the fix with focused
+checks. Repeat the full applicable suite on the revised normal candidate.
+Give the same reviewer the original criteria, both candidates and the
+response to each finding. The author and reviewer reassess changed
+assumptions and affected paths, including previously working uses.
+Choose evidence that distinguishes a complete fix from a partial one.
+Reuse matching evidence for unaffected criteria.
+
+**Verify and decide.** After technical clearance, run broader hardware
+regression where applicable. Verify the loaded components against the
+reviewed artifacts. The coordinator checks the results against the original
+criteria and decides adoption without another full review if the candidate,
+scope and evidence supporting clearance still match. Record the decision
+and remaining limits. Independently review and qualify the integrated
+release candidate, including unchanged components.
+
 Use independent expectations, preserve valid admission and test production
 entry-to-consumer behavior. A target excluded from one handler must reach
 another correct WEX handler or native behavior with an explicit compatibility
