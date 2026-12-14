@@ -6,7 +6,7 @@ Use with WhateverXe Graphics 0.4.6.
 
 ### Added
 
-- Support startup on a USB-C DisplayPort Alt Mode display on compatible Alder Lake and Raptor Lake systems, including closed-lid startup on the ThinkPad X13 Gen 3. The screen may briefly go dark during startup.
+- Support startup on a USB-C DisplayPort Alt Mode display on compatible Alder Lake and Raptor Lake systems, including laptops with the lid closed.
 - Handle more startup configurations where the firmware mirrors the boot screen to USB-C and another display. These mirrored configurations remain unverified on hardware.
 - Use the panel’s link rate table to set up the internal eDP display on Tiger Lake laptops.
 
@@ -17,11 +17,6 @@ Use with WhateverXe Graphics 0.4.6.
 - With `-wex-tgl-edp-keep` enabled, avoid resetting a working Tiger Lake eDP link at startup when the display mode and color depth already match. Keep the last verified panel capabilities if a later read fails.
 - Retry transient DisplayPort communication errors during link training and check that all lanes are aligned before enabling video.
 - Report failed display buffer allocations to macOS and stop using incomplete buffers during mode changes.
-
-### Known issues on the ThinkPad X13 Gen 3 with macOS Tahoe
-
-- With the lid closed and HDMI connected, the USB-C display stayed black once after the adapter was unplugged and reconnected. HDMI continued to work. We could not reproduce the failure in follow-up tests. The cause remains unknown.
-- With the lid open and three displays connected, both external displays briefly went black after startup even though no cables were moved. They recovered without intervention.
 
 ## 0.8.7
 

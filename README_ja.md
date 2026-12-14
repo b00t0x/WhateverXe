@@ -24,7 +24,7 @@ SequoiaとTahoeは同じOS系列内の互換性のある更新に対応します
 - Alder Lake-N：16 EU・24 EU構成。
 - Twin Lake：32 EU構成。
 - Alder Lake-H：シングルチャネルを含む96 EU構成。
-- Alder Lake-Pの96 EU構成。
+- Alder Lake-P：96 EU構成。
 - Alder Lake-S：UHD Graphics 770。
 - Raptor Lake-U：48 EU構成。
 
@@ -99,7 +99,7 @@ BIOS/UEFIで設定できる場合は、**DVMT Pre-Allocatedを96MB**にします
 | Alder Lake-N / Twin Lakeラップトップ | Big Sur・Tahoe：MicroPC 2・MiniBook X N100のMIPI DSI・輝度・回転・消灯復帰・HDMI/USB-C共存。MicroPC 2はHiDPI・最大3画面、MiniBook X N100は任意設定の60 Hzも確認 |
 | Raptor Lake-Uラップトップ | Big Sur・Tahoe：MiniBook X U300の内蔵MIPI DSI・輝度・回転・HiDPI・USB-C外部2画面。内蔵は50 Hz、Big Surでは任意設定の60 Hzも確認 |
 | Alder Lake-H | Big Sur〜Tahoe：96 EU、HDMIとDP→HDMI変換器による3画面。シングルチャネル構成の`4626`でもBig Surの加速を確認 |
-| Alder Lake-Pラップトップ | ThinkPad X13 Gen 3のSequoia・Tahoeで内蔵eDP（1920×1200）、輝度調整、消灯復帰、HDMI・USB-C併用で最大3画面。Tahoeでは蓋を閉じてHDMIまたはUSB-Cで起動し、開くと内蔵画面が追加されることも確認 |
+| Alder Lake-Pラップトップ | Sequoia・Tahoe：ThinkPad X13 Gen 3の内蔵eDP（1920×1200）・輝度調整・消灯復帰・HDMI/USB-C併用で最大3画面。TahoeではHDMIまたはUSB-Cでの閉蓋起動と開蓋時の内蔵画面の点灯も確認 |
 | Alder Lake-S | Big Sur〜Tahoe：UHD 770、HDMI/DP/USB-C、最大3画面、Safari動画。WidevineはBig Sur/Tahoeで確認 |
 
 MIPI DSI対応は**試験的**で、検証したGPD MicroPC 2・CHUWI MiniBook X N100/U300の内蔵パネルに限ります。他の機器での動作を期待しないでください。
@@ -108,7 +108,8 @@ MIPI DSI対応は**試験的**で、検証したGPD MicroPC 2・CHUWI MiniBook X
 
 ### 既知の問題と制限
 
-- DisplayPortの再接続で黒画面・停止が起きる場合があります。Tiger LakeのUSB-C再接続にも未解決の問題があり、Alder Lake-SのDP表示開始・再接続は時間がかかる場合があります。
+- USB-C接続のディスプレイは、ケーブルを抜き差しすると映らなくなることがあります。
+- DisplayPortの再接続で黒画面・停止が起きる場合があります。Alder Lake-SではDisplayPortの表示開始・再接続に時間がかかる場合があります。
 - 一部の画像変換でアプリがクラッシュすることがあります。
 - 一部のCompute負荷や動画の並列処理でGPUが停止する問題が残っています。
 - Big Surの低遅延ハードウェアH.264エンコードでは、フレームが欠落する場合があります。
