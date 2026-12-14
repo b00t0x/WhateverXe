@@ -18,6 +18,11 @@ Use with WhateverXe Graphics 0.4.6.
 - Retry transient DisplayPort communication errors during link training and check that all lanes are aligned before enabling video.
 - Report failed display buffer allocations to macOS and stop using incomplete buffers during mode changes.
 
+### Known issues on the ThinkPad X13 Gen 3 with macOS Tahoe
+
+- With the lid closed and HDMI connected, the USB-C display stayed black once after the adapter was unplugged and reconnected. HDMI continued to work. We could not reproduce the failure in follow-up tests. The cause remains unknown.
+- With the lid open and three displays connected, both external displays briefly went black after startup even though no cables were moved. They recovered without intervention.
+
 ## 0.8.7
 
 Use with WhateverXe Graphics 0.4.6.
